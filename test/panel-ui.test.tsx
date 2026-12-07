@@ -481,4 +481,128 @@ describe("panel UI", () => {
       (globalThis as unknown as { chrome?: unknown }).chrome = prevChrome;
     }
   });
+
+  test("switching from API key to Sign in with Executor while connected exits edit mode and offers Disconnect in header", async () => {
+    const base = makeStatus();
+    let current = base;
+    const listenerBox: { current: (() => void) | null } = { current: null };
+    const layer = Layer.succeed(ExtensionClient, {
+      call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
+        Effect.sync(() => {
+          const result = Match.value(request as RuntimeRequest).pipe(
+            Match.tagsExhaustive({
+              GetStatus: () => current,
+              SaveSettings: ({ settings }) => ({
+                ok: true as const,
+                settings: { ...current.settings, ...settings },
+              }),
+              SaveSecrets: () => ({ ok: true as const, hasApiKey: current.settings.hasApiKey }),
+              DisconnectExecutor: () => {
+                current = {
+                  ...current,
+                  settings: {
+                    ...current.settings,
+                    hasApiKey: false,
+                    authMethod: "none",
+                    hasCredential: false,
+                  },
+                  channel: { ...current.channel, running: false, mode: "idle", sessionId: null },
+                };
+                return { ok: true as const, hasApiKey: false };
+              },
+              DetectExecutor: () => ({ ok: false, verdict: "unreachable", tried: [] }),
+              ProbeExecutor: () => current.executor,
+              DiscoverOAuth: () => current.oauth,
+              StartDeviceSignIn: ({ executorUrl }) => {
+                const pending = {
+                  status: "pending" as const,
+                  executorUrl,
+                  userCode: "WXYZ-1234",
+                  verificationUri: `${executorUrl}/device`,
+                  verificationUriComplete: `${executorUrl}/device?user_code=WXYZ-1234`,
+                  expiresAt: Date.now() + 600_000,
+                };
+                current = { ...current, deviceSignIn: pending };
+                return { ok: true as const, state: pending };
+              },
+              CancelDeviceSignIn: () => ({ ok: true as const }),
+              VerifyExecutorAuth: () => ({ ok: true, invalid: false, status: 200 }),
+              StartControlSession: () => ({
+                ok: true as const,
+                session: {
+                  id: "s1",
+                  mode: "limited",
+                  actor: "User",
+                  startedAt: Date.now(),
+                  expiresAt: Date.now() + 60_000,
+                },
+              }),
+              EndControlSession: () => ({ ok: true as const }),
+              OpenAgentTab: () => ({ ok: true as const, tabId: 1 }),
+              RemoveActivity: () => ({ ok: true as const, activity: [] }),
+              ClearActivity: () => ({ ok: true as const }),
+            }),
+          );
+          return result as RuntimeResponses[K];
+        }),
+      openOptionsPage: () => Effect.void,
+      openSidePanel: () => Effect.void,
+      onStorageChange: (listener) => {
+        listenerBox.current = listener;
+        return () => {
+          listenerBox.current = null;
+        };
+      },
+    });
+    const atoms = createExtensionAtoms(layer);
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("API key")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Sign in with Executor" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    });
+
+    // API key disclosure stays collapsed by default when OAuth is supported.
+    const apiKeyDetails = screen.getByText("Or use an API key").closest("details");
+    expect(apiKeyDetails?.open).toBe(false);
+
+    // Start OAuth device sign-in while already live on API key.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with Executor" }));
+    await waitFor(() => {
+      expect(screen.getByText("WXYZ-1234")).toBeTruthy();
+    });
+
+    // Background completes OAuth sign-in while channel stays live.
+    current = {
+      ...current,
+      deviceSignIn: null,
+      settings: {
+        ...current.settings,
+        hasApiKey: false,
+        authMethod: "oauth",
+        hasCredential: true,
+        registeredAt: Date.now() + 5_000,
+      },
+    };
+    listenerBox.current?.();
+
+    // Panel exits edit mode automatically and displays Executor sign-in.
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Sign in with Executor" })).toBeNull();
+      expect(screen.getByText("Executor sign-in")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    });
+  });
 });

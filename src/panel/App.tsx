@@ -199,6 +199,8 @@ export function PanelApp({
   const [now, setNow] = useState(() => Date.now());
   const bootedRef = useRef(false);
   const wasLiveRef = useRef(false);
+  const wasDeviceSignInActiveRef = useRef(false);
+  const editAuthBaselineRef = useRef<string | null>(null);
   const statusFailed = AsyncResult.isFailure(statusResult) && status === undefined;
 
   const settings = status?.settings;
@@ -207,6 +209,9 @@ export function PanelApp({
   const deviceSignInActive =
     deviceSignIn?.status === "pending" || deviceSignIn?.status === "verifying";
   const live = Boolean(channel?.mode === "reverse" && channel.running && settings?.hasCredential);
+  const authSignature = settings
+    ? `${settings.authMethod}:${settings.registeredAt}:${settings.executorUrl}`
+    : "";
   const effectiveUrl = urlDirty ? urlInput : (settings?.executorUrl ?? urlInput);
   const oauthSupported =
     oauthOverride !== null && oauthOverride.url === effectiveUrl.trim()
@@ -218,14 +223,22 @@ export function PanelApp({
 
   useEffect(() => {
     const wasLive = wasLiveRef.current;
+    const wasSigningIn = wasDeviceSignInActiveRef.current;
     wasLiveRef.current = live;
-    if (!wasLive && live && forceEdit) {
+    wasDeviceSignInActiveRef.current = deviceSignInActive;
+    const authReplaced =
+      editAuthBaselineRef.current !== null &&
+      authSignature !== "" &&
+      authSignature !== editAuthBaselineRef.current;
+    if (forceEdit && live && !deviceSignInActive && (!wasLive || wasSigningIn || authReplaced)) {
+      editAuthBaselineRef.current = null;
       setForceEdit(false);
       setUrlDirty(false);
       setKeyInput("");
+      setShowApiKeyForm(false);
       setConnectHint("");
     }
-  }, [forceEdit, live]);
+  }, [authSignature, deviceSignInActive, forceEdit, live]);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -438,9 +451,11 @@ export function PanelApp({
       return;
     }
     if (exit.value.ok) {
+      editAuthBaselineRef.current = null;
       setKeyInput("");
       setUrlDirty(false);
       setForceEdit(false);
+      setShowApiKeyForm(false);
       setConnectHint("");
     } else {
       setConnectHint(exit.value.error || "Could not connect");
@@ -458,18 +473,29 @@ export function PanelApp({
 
   const handleDisconnect = async () => {
     await runDisconnect();
+    editAuthBaselineRef.current = null;
     setKeyInput("");
-    setForceEdit(true);
+    setShowApiKeyForm(false);
+    setForceEdit(false);
     setConnectHint("Disconnected");
+  };
+
+  const handleOpenEdit = () => {
+    editAuthBaselineRef.current = authSignature;
+    setShowApiKeyForm(false);
+    setConnectHint("");
+    setForceEdit(true);
   };
 
   const handleCancelEdit = () => {
     if (deviceSignInActive) {
       void runCancelDeviceSignIn();
     }
+    editAuthBaselineRef.current = null;
     setForceEdit(false);
     setUrlDirty(false);
     setKeyInput("");
+    setShowApiKeyForm(false);
     setConnectHint("");
     setFoundCandidates([]);
   };
@@ -587,6 +613,16 @@ export function PanelApp({
                 >
                   <span className="size-2 rounded-full bg-live" aria-hidden />
                   <span>{glance.text}</span>
+                  {settings?.authMethod && settings.authMethod !== "none" && (
+                    <>
+                      <span className="text-muted-foreground" aria-hidden>
+                        ·
+                      </span>
+                      <span className="font-normal text-muted-foreground">
+                        {settings.authMethod === "oauth" ? "Executor sign-in" : "API key"}
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
               <Button
@@ -594,7 +630,7 @@ export function PanelApp({
                 variant="ghost"
                 size="xs"
                 className="text-muted-foreground hover:text-foreground"
-                onClick={() => setForceEdit(true)}
+                onClick={handleOpenEdit}
               >
                 Edit
               </Button>
@@ -658,18 +694,47 @@ export function PanelApp({
                     aria-hidden
                   />
                 )}
-                <span>{glance.text}</span>
+                <span className="flex flex-wrap items-baseline gap-x-1.5">
+                  <span>{glance.text}</span>
+                  {live && settings?.authMethod && settings.authMethod !== "none" && (
+                    <>
+                      <span className="font-normal text-muted-foreground" aria-hidden>
+                        ·
+                      </span>
+                      <span className="text-xs font-normal text-muted-foreground">
+                        {settings.authMethod === "oauth" ? "Executor sign-in" : "API key"}
+                      </span>
+                    </>
+                  )}
+                </span>
               </p>
-              {live && forceEdit && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  className="shrink-0 text-muted-foreground hover:text-foreground"
-                  onClick={handleCancelEdit}
-                >
-                  Cancel
-                </Button>
+              {(settings?.hasCredential || (live && forceEdit)) && (
+                <div className="flex shrink-0 items-center gap-1">
+                  {settings?.hasCredential && (
+                    <Button
+                      type="button"
+                      id="btnDisconnect"
+                      variant="ghost"
+                      size="xs"
+                      disabled={disconnecting}
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() => void handleDisconnect()}
+                    >
+                      {disconnecting ? "Disconnecting…" : "Disconnect"}
+                    </Button>
+                  )}
+                  {live && forceEdit && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      className="text-muted-foreground hover:text-foreground"
+                      onClick={handleCancelEdit}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -808,7 +873,7 @@ export function PanelApp({
 
                   {oauthSupported ? (
                     <details
-                      open={showApiKeyForm || Boolean(settings?.hasApiKey) || keyInput.length > 0}
+                      open={showApiKeyForm || keyInput.length > 0}
                       onToggle={(event) => setShowApiKeyForm(event.currentTarget.open)}
                       className="group border-t border-border pt-2.5"
                     >
@@ -1389,7 +1454,7 @@ export function PanelApp({
         <span id="versionLabel" className="font-mono">
           {status?.manifestVersion ?? ""}
         </span>
-        {live ? (
+        {live && !forceEdit ? (
           <button
             type="button"
             id="btnDisconnect"
@@ -1400,6 +1465,7 @@ export function PanelApp({
             {disconnecting ? "Disconnecting…" : "Disconnect"}
           </button>
         ) : (
+          !live &&
           settings?.executorUrl &&
           settings?.hasCredential && (
             <button
