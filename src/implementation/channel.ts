@@ -1,4 +1,4 @@
-import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Ref } from "effect";
+import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Ref, Semaphore } from "effect";
 import type { ActiveUse, ActivityEntry } from "../contracts/activity.ts";
 import {
   BRIDGE_TRANSPORT,
@@ -8,15 +8,21 @@ import {
   type WireJob,
 } from "../contracts/protocol.ts";
 import { ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
-import type { ExtensionSettings } from "../contracts/settings.ts";
+import {
+  activeAuthMethod,
+  activeBearerToken,
+  type ExtensionSettings,
+} from "../contracts/settings.ts";
 import { accessAdvertisement } from "./access-policy.ts";
 import { browserActivityEntry, buildActiveUse } from "./activity.ts";
 import { localToolAddress, resolveClientIdentity } from "./browser-identity.ts";
 import { BrowserTools } from "./browser-tools.ts";
+import { refreshOAuthToken } from "./oauth.ts";
 import { SettingsStore } from "./settings-store.ts";
 
 const CAPABILITY_REFRESH_MS = 5_000;
 const DELETE_SESSION_TIMEOUT_MS = 2_000;
+const TOKEN_REFRESH_LEAD_MS = 60_000;
 
 export interface UseStateEvent {
   readonly active: boolean;
@@ -60,11 +66,17 @@ function baseUrl(settings: Pick<ExtensionSettings, "executorUrl">): string {
   return settings.executorUrl.trim().replace(/\/$/, "");
 }
 
-function authHeaders(settings: Pick<ExtensionSettings, "executorApiKey">): Record<string, string> {
+function authHeaders(
+  settings: Pick<
+    ExtensionSettings,
+    "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
+  >,
+): Record<string, string> {
+  const token = activeBearerToken(settings);
   return {
     "content-type": "application/json",
     accept: "application/json",
-    ...(settings.executorApiKey ? { authorization: `Bearer ${settings.executorApiKey}` } : {}),
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
   };
 }
 
@@ -104,11 +116,47 @@ export const BrowserChannelLive = Layer.effect(
     const settingsStore = yield* SettingsStore;
     const browserTools = yield* BrowserTools;
     const stateRef = yield* Ref.make<ChannelState>(initialState);
+    const refreshLock = yield* Semaphore.make(1);
 
     const storageEnv = Layer.mergeAll(
       Layer.succeed(ChromeStorage, storage),
       Layer.succeed(ChromeRuntime, runtime),
     );
+    const httpEnv = Layer.succeed(HttpFetch, http);
+
+    const ensureFreshSettings = (force = false) =>
+      refreshLock.withPermits(1)(
+        Effect.gen(function* () {
+          const settings = yield* settingsStore.getSettings();
+          if (activeAuthMethod(settings) !== "oauth" || !settings.oauthRefreshToken) {
+            return { ok: true as const, settings };
+          }
+          const now = yield* Clock.currentTimeMillis;
+          const needsRefresh =
+            force ||
+            !settings.oauthAccessToken ||
+            (settings.oauthExpiresAt > 0 && settings.oauthExpiresAt <= now + TOKEN_REFRESH_LEAD_MS);
+          if (!needsRefresh) {
+            return { ok: true as const, settings };
+          }
+          const refreshed = yield* refreshOAuthToken(settings).pipe(Effect.provide(httpEnv));
+          if (!refreshed.ok) {
+            return {
+              ok: false as const,
+              settings,
+              invalid: refreshed.invalid,
+              error: refreshed.error,
+            };
+          }
+          const updated = yield* settingsStore.setSettings({
+            authMethod: "oauth",
+            oauthAccessToken: refreshed.accessToken,
+            oauthRefreshToken: refreshed.refreshToken,
+            oauthExpiresAt: refreshed.expiresAt,
+          });
+          return { ok: true as const, settings: updated };
+        }),
+      );
 
     const fetchAbortable = (url: string, init: RequestInit = {}) =>
       Effect.gen(function* () {
@@ -214,7 +262,23 @@ export const BrowserChannelLive = Layer.effect(
           if (!current.running || current.generation !== generation) break;
 
           const iterResult = yield* Effect.gen(function* () {
-            const settings = yield* settingsStore.getSettings();
+            const fresh = yield* ensureFreshSettings(false);
+            if (!fresh.ok) {
+              if (fresh.invalid) {
+                yield* Ref.update(stateRef, (state): ChannelState =>
+                  state.generation === generation
+                    ? { ...state, mode: "error", lastError: fresh.error }
+                    : state,
+                );
+                return "break" as const;
+              }
+              yield* Ref.update(stateRef, (state) =>
+                state.generation === generation ? { ...state, lastError: fresh.error } : state,
+              );
+              yield* Effect.sleep(Duration.millis(2000));
+              return "continue" as const;
+            }
+            const settings = fresh.settings;
             const base = baseUrl(settings);
             const response = yield* fetchAbortable(
               `${base}/api/browser-bridge/session/${encodeURIComponent(pollSessionId)}/jobs?waitMs=25000`,
@@ -225,9 +289,22 @@ export const BrowserChannelLive = Layer.effect(
             );
 
             if (response.status === 401 || response.status === 403) {
+              if (activeAuthMethod(settings) === "oauth" && settings.oauthRefreshToken) {
+                const retryRefresh = yield* ensureFreshSettings(true);
+                if (retryRefresh.ok) {
+                  return "continue" as const;
+                }
+              }
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
-                  ? { ...state, mode: "error", lastError: "Auth failed on poll" }
+                  ? {
+                      ...state,
+                      mode: "error",
+                      lastError:
+                        activeAuthMethod(settings) === "oauth"
+                          ? "Sign-in expired or restricted to selected apps. Sign in again with All apps."
+                          : "Auth failed on poll",
+                    }
                   : state,
               );
               return "break" as const;
@@ -376,7 +453,7 @@ export const BrowserChannelLive = Layer.effect(
             .getSettings()
             .pipe(Effect.catch(() => Effect.succeed(null)));
           const base = settings ? baseUrl(settings) : "";
-          if (settings && base && settings.executorApiKey) {
+          if (settings && base && activeBearerToken(settings)) {
             yield* fetchAbortable(
               `${base}/api/browser-bridge/session/${encodeURIComponent(previous.sessionId)}`,
               {
@@ -401,18 +478,32 @@ export const BrowserChannelLive = Layer.effect(
           generation,
         });
 
-        const settings = yield* settingsStore
-          .getSettings()
-          .pipe(Effect.catch(() => Effect.succeed(null)));
-        const base = settings ? baseUrl(settings) : "";
-        if (!settings || !base || !settings.executorApiKey) {
+        const fresh = yield* ensureFreshSettings(false).pipe(
+          Effect.catch(() => Effect.succeed(null)),
+        );
+        if (fresh && !fresh.ok) {
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
                   ...state,
                   running: false,
                   mode: "error",
-                  lastError: "Need Executor URL + API key",
+                  lastError: fresh.error,
+                }
+              : state,
+          );
+          return yield* getStatus();
+        }
+        const initialSettings = fresh?.settings ?? null;
+        const base = initialSettings ? baseUrl(initialSettings) : "";
+        if (!initialSettings || !base || !activeBearerToken(initialSettings)) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  lastError: "Need Executor URL and sign-in",
                 }
               : state,
           );
@@ -420,23 +511,38 @@ export const BrowserChannelLive = Layer.effect(
         }
 
         const opened = yield* Effect.gen(function* () {
+          let settings = initialSettings;
           const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
           const identity = yield* resolveClientIdentity(settings).pipe(Effect.provide(storageEnv));
           yield* Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, browser: identity.browser } : state,
           );
 
-          const response = yield* fetchAbortable(`${base}/api/browser-bridge/session`, {
-            method: "POST",
-            headers: authHeaders(settings),
-            body: JSON.stringify({
-              kind: "chrome-extension",
-              transport: BRIDGE_TRANSPORT,
-              client: identity.client,
-              capabilities: { ...BROWSER_TOOLS_META, access },
-              connection: identity.connection,
-            }),
-          });
+          const openRequest = (current: ExtensionSettings) =>
+            fetchAbortable(`${base}/api/browser-bridge/session`, {
+              method: "POST",
+              headers: authHeaders(current),
+              body: JSON.stringify({
+                kind: "chrome-extension",
+                transport: BRIDGE_TRANSPORT,
+                client: identity.client,
+                capabilities: { ...BROWSER_TOOLS_META, access },
+                connection: identity.connection,
+              }),
+            });
+
+          let response = yield* openRequest(settings);
+          if (
+            response.status === 401 &&
+            activeAuthMethod(settings) === "oauth" &&
+            settings.oauthRefreshToken
+          ) {
+            const retried = yield* ensureFreshSettings(true);
+            if (retried.ok) {
+              settings = retried.settings;
+              response = yield* openRequest(settings);
+            }
+          }
           const advertised = JSON.stringify(access);
 
           if (response.status === 404 || response.status === 501) {

@@ -9,9 +9,9 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 <table>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/screenshots/panel-setup.png" alt="Setup view showing auto-discovered Executor address and API key entry" width="320" />
+      <img src="docs/screenshots/panel-setup.png" alt="Setup view showing Sign in with Executor and collapsible API key fallback" width="320" />
       <br />
-      <sub><strong>Setup</strong> — discovers local or tailnet Executor and links to token creation</sub>
+      <sub><strong>Setup</strong> — Sign in with Executor (OAuth device flow) or expand API key</sub>
     </td>
     <td align="center" valign="top">
       <img src="docs/screenshots/panel-connected.png" alt="Connected view with site allowlist chip and expanded agent call details" width="320" />
@@ -35,7 +35,7 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 
 ## What it does
 
-- **Find and connect in one step.** Discovers Executor on this machine (`http://127.0.0.1:4312`) or resolves a bare tailnet hostname, verifies your API key, and opens a live session.
+- **Find and sign in in one step.** Discovers Executor on this machine (`http://127.0.0.1:4312`) or resolves a bare tailnet hostname. On self-hosted Executor, **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with automatic rotating refresh tokens (and revokes tokens on disconnect). Personal and local server **API keys** remain supported as a first-class option.
 - **One status screen, always live.** Shows the connection name, live status, active agent call, and group tab count (or `All Chrome tabs`), updating automatically on storage, tab, and focus changes.
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`), or leave either setting always on — with a warning if both are always on.
 - **Transparent agent details & activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
@@ -86,7 +86,7 @@ bun run build
 
 1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `extension/`.
 2. Click the extension icon to open the side panel.
-3. Connect with your Executor URL and personal API key.
+3. On self-hosted Executor, click **Sign in with Executor** and approve **All apps** in the browser tab that opens (or expand **Or use an API key**). On local Executor, paste the local server API key and click **Connect**.
 4. Open a tab in the **Executor** group (or click **Open tab** in the panel), then drive it from agents.
 
 ## Architecture
@@ -101,7 +101,7 @@ Extension ←── long-poll jobs / POST results ──┘
 ```
 
 - `src/contracts/` — Effect `Schema` definitions, tagged errors, RPC union, and `Context.Service` interfaces.
-- `src/implementation/` — Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`).
+- `src/implementation/` — Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`).
 - `src/background/` — MV3 service worker entry point bundled to `extension/background.js`.
 - `src/ui/`, `src/panel/`, `src/options/` — React 19 + `@effect/atom-react` side panel and Options UI styled with Tailwind CSS v4 and Hugeicons.
 - `public/` — `manifest.json`, status icons, and vendored Geist fonts copied into `extension/` on build.

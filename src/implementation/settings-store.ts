@@ -43,13 +43,48 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
   const known = Array.isArray(raw.knownExecutorUrls)
     ? raw.knownExecutorUrls.filter((item): item is string => typeof item === "string")
     : SETTINGS_DEFAULTS.knownExecutorUrls;
+  const executorApiKey =
+    typeof raw.executorApiKey === "string" ? raw.executorApiKey : SETTINGS_DEFAULTS.executorApiKey;
+  const oauthAccessToken =
+    typeof raw.oauthAccessToken === "string"
+      ? raw.oauthAccessToken
+      : SETTINGS_DEFAULTS.oauthAccessToken;
+  const oauthRefreshToken =
+    typeof raw.oauthRefreshToken === "string"
+      ? raw.oauthRefreshToken
+      : SETTINGS_DEFAULTS.oauthRefreshToken;
+  const rawMethod = raw.authMethod;
+  const authMethod =
+    rawMethod === "oauth" || rawMethod === "api-key" || rawMethod === "none"
+      ? rawMethod
+      : executorApiKey
+        ? "api-key"
+        : oauthAccessToken || oauthRefreshToken
+          ? "oauth"
+          : "none";
   return {
     executorUrl:
       typeof raw.executorUrl === "string" ? raw.executorUrl : SETTINGS_DEFAULTS.executorUrl,
-    executorApiKey:
-      typeof raw.executorApiKey === "string"
-        ? raw.executorApiKey
-        : SETTINGS_DEFAULTS.executorApiKey,
+    executorApiKey,
+    authMethod,
+    oauthAccessToken,
+    oauthRefreshToken,
+    oauthExpiresAt:
+      typeof raw.oauthExpiresAt === "number"
+        ? raw.oauthExpiresAt
+        : SETTINGS_DEFAULTS.oauthExpiresAt,
+    oauthClientId:
+      typeof raw.oauthClientId === "string" ? raw.oauthClientId : SETTINGS_DEFAULTS.oauthClientId,
+    oauthTokenEndpoint:
+      typeof raw.oauthTokenEndpoint === "string"
+        ? raw.oauthTokenEndpoint
+        : SETTINGS_DEFAULTS.oauthTokenEndpoint,
+    oauthRevocationEndpoint:
+      typeof raw.oauthRevocationEndpoint === "string"
+        ? raw.oauthRevocationEndpoint
+        : SETTINGS_DEFAULTS.oauthRevocationEndpoint,
+    oauthResource:
+      typeof raw.oauthResource === "string" ? raw.oauthResource : SETTINGS_DEFAULTS.oauthResource,
     registeredAt:
       typeof raw.registeredAt === "number" ? raw.registeredAt : SETTINGS_DEFAULTS.registeredAt,
     mode: typeof raw.mode === "string" ? raw.mode : SETTINGS_DEFAULTS.mode,

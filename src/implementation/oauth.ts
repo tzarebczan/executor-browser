@@ -1,0 +1,403 @@
+import { Clock, Duration, Effect, Option } from "effect";
+import type { OAuthDiscovery } from "../contracts/protocol.ts";
+import { HttpFetch } from "../contracts/services.ts";
+import type { ExtensionSettings } from "../contracts/settings.ts";
+
+export const DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
+export const OAUTH_SCOPE = "executor offline_access";
+const DISCOVERY_TIMEOUT_MS = 3_000;
+const REQUEST_TIMEOUT_MS = 10_000;
+
+export interface StartedDeviceAuthorization {
+  readonly clientId: string;
+  readonly deviceCode: string;
+  readonly userCode: string;
+  readonly verificationUri: string;
+  readonly verificationUriComplete?: string | undefined;
+  readonly intervalSec: number;
+  readonly expiresAt: number;
+  readonly tokenEndpoint: string;
+  readonly revocationEndpoint?: string | undefined;
+  readonly resource: string;
+}
+
+export type DevicePollOutcome =
+  | { readonly kind: "pending" }
+  | { readonly kind: "slow_down"; readonly retryAfterSec?: number | undefined }
+  | { readonly kind: "denied" }
+  | { readonly kind: "expired" }
+  | { readonly kind: "error"; readonly message: string }
+  | {
+      readonly kind: "token";
+      readonly accessToken: string;
+      readonly refreshToken: string;
+      readonly expiresAt: number;
+    };
+
+export type RefreshTokenOutcome =
+  | {
+      readonly ok: true;
+      readonly accessToken: string;
+      readonly refreshToken: string;
+      readonly expiresAt: number;
+    }
+  | { readonly ok: false; readonly invalid: boolean; readonly error: string };
+
+function httpUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseJson(response: Response): Effect.Effect<Record<string, unknown> | null> {
+  return Effect.tryPromise({
+    try: () => response.json() as Promise<unknown>,
+    catch: () => null,
+  }).pipe(
+    Effect.catch(() => Effect.succeed(null)),
+    Effect.map((value) =>
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null,
+    ),
+  );
+}
+
+const fetchOmitCookies = (url: string, init: RequestInit, timeoutMs: number) =>
+  Effect.gen(function* () {
+    const http = yield* HttpFetch;
+    const controller = new AbortController();
+    return yield* http
+      .fetch(url, {
+        ...init,
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller.signal,
+      })
+      .pipe(
+        Effect.onInterrupt(() => Effect.sync(() => controller.abort())),
+        Effect.timeoutOption(Duration.millis(timeoutMs)),
+        Effect.catch(() => Effect.succeed(Option.none<Response>())),
+      );
+  });
+
+export const discoverOAuth = (
+  executorUrl: string,
+): Effect.Effect<OAuthDiscovery, never, HttpFetch> =>
+  Effect.gen(function* () {
+    let origin: string;
+    try {
+      const parsed = new URL(executorUrl.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { supported: false };
+      }
+      origin = parsed.origin;
+    } catch {
+      return { supported: false };
+    }
+
+    const authServerRes = yield* fetchOmitCookies(
+      `${origin}/.well-known/oauth-authorization-server`,
+      { method: "GET", headers: { accept: "application/json" } },
+      DISCOVERY_TIMEOUT_MS,
+    );
+    if (Option.isNone(authServerRes) || !authServerRes.value.ok) {
+      return { supported: false };
+    }
+    const meta = yield* parseJson(authServerRes.value);
+    if (!meta) return { supported: false };
+
+    const registrationEndpoint = httpUrl(meta.registration_endpoint);
+    const deviceAuthorizationEndpoint = httpUrl(meta.device_authorization_endpoint);
+    const tokenEndpoint = httpUrl(meta.token_endpoint);
+    const revocationEndpoint = httpUrl(meta.revocation_endpoint);
+
+    if (!registrationEndpoint || !deviceAuthorizationEndpoint || !tokenEndpoint) {
+      return { supported: false };
+    }
+
+    let resource = `${origin}/api`;
+    const protectedRes = yield* fetchOmitCookies(
+      `${origin}/.well-known/oauth-protected-resource/api`,
+      { method: "GET", headers: { accept: "application/json" } },
+      DISCOVERY_TIMEOUT_MS,
+    );
+    if (Option.isSome(protectedRes) && protectedRes.value.ok) {
+      const protectedMeta = yield* parseJson(protectedRes.value);
+      const declared = httpUrl(protectedMeta?.resource);
+      if (declared) resource = declared;
+    }
+
+    return {
+      supported: true,
+      registrationEndpoint,
+      deviceAuthorizationEndpoint,
+      tokenEndpoint,
+      ...(revocationEndpoint ? { revocationEndpoint } : {}),
+      resource,
+    } satisfies OAuthDiscovery;
+  });
+
+export const startDeviceAuthorization = (
+  discovery: OAuthDiscovery,
+): Effect.Effect<
+  | { readonly ok: true; readonly started: StartedDeviceAuthorization }
+  | { readonly ok: false; readonly error: string },
+  never,
+  HttpFetch
+> =>
+  Effect.gen(function* () {
+    if (
+      !discovery.supported ||
+      !discovery.registrationEndpoint ||
+      !discovery.deviceAuthorizationEndpoint ||
+      !discovery.tokenEndpoint ||
+      !discovery.resource
+    ) {
+      return { ok: false as const, error: "This Executor does not offer browser sign-in." };
+    }
+
+    const regRes = yield* fetchOmitCookies(
+      discovery.registrationEndpoint,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          client_name: "Executor Browser",
+          token_endpoint_auth_method: "none",
+          grant_types: [DEVICE_CODE_GRANT_TYPE, "refresh_token"],
+          response_types: [],
+          scope: OAUTH_SCOPE,
+        }),
+      },
+      REQUEST_TIMEOUT_MS,
+    );
+    if (Option.isNone(regRes) || !regRes.value.ok) {
+      return {
+        ok: false as const,
+        error: "Could not register with Executor. Use an API key instead.",
+      };
+    }
+    const regBody = yield* parseJson(regRes.value);
+    const clientId = typeof regBody?.client_id === "string" ? regBody.client_id : "";
+    if (!clientId) {
+      return { ok: false as const, error: "Executor did not return a client id." };
+    }
+
+    const deviceParams = new URLSearchParams({
+      client_id: clientId,
+      scope: OAUTH_SCOPE,
+      resource: discovery.resource,
+    });
+    const deviceRes = yield* fetchOmitCookies(
+      discovery.deviceAuthorizationEndpoint,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+        },
+        body: deviceParams.toString(),
+      },
+      REQUEST_TIMEOUT_MS,
+    );
+    if (Option.isNone(deviceRes) || !deviceRes.value.ok) {
+      return {
+        ok: false as const,
+        error: "Could not start Executor sign-in. Try again or use an API key.",
+      };
+    }
+    const deviceBody = yield* parseJson(deviceRes.value);
+    const deviceCode = typeof deviceBody?.device_code === "string" ? deviceBody.device_code : "";
+    const userCode = typeof deviceBody?.user_code === "string" ? deviceBody.user_code : "";
+    const verificationUri = httpUrl(deviceBody?.verification_uri);
+    const verificationUriComplete = httpUrl(deviceBody?.verification_uri_complete);
+    const expiresIn =
+      typeof deviceBody?.expires_in === "number" && deviceBody.expires_in > 0
+        ? deviceBody.expires_in
+        : 600;
+    const intervalSec =
+      typeof deviceBody?.interval === "number" && deviceBody.interval >= 1
+        ? deviceBody.interval
+        : 5;
+
+    if (!deviceCode || !userCode || !verificationUri) {
+      return { ok: false as const, error: "Unexpected response starting Executor sign-in." };
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+    return {
+      ok: true as const,
+      started: {
+        clientId,
+        deviceCode,
+        userCode,
+        verificationUri,
+        ...(verificationUriComplete ? { verificationUriComplete } : {}),
+        intervalSec,
+        expiresAt: now + expiresIn * 1000,
+        tokenEndpoint: discovery.tokenEndpoint,
+        ...(discovery.revocationEndpoint
+          ? { revocationEndpoint: discovery.revocationEndpoint }
+          : {}),
+        resource: discovery.resource,
+      },
+    };
+  });
+
+export const pollDeviceTokenOnce = (
+  started: Pick<StartedDeviceAuthorization, "tokenEndpoint" | "deviceCode" | "clientId">,
+): Effect.Effect<DevicePollOutcome, never, HttpFetch> =>
+  Effect.gen(function* () {
+    const body = new URLSearchParams({
+      grant_type: DEVICE_CODE_GRANT_TYPE,
+      device_code: started.deviceCode,
+      client_id: started.clientId,
+    });
+    const res = yield* fetchOmitCookies(
+      started.tokenEndpoint,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+        },
+        body: body.toString(),
+      },
+      REQUEST_TIMEOUT_MS,
+    );
+    if (Option.isNone(res)) {
+      return { kind: "error" as const, message: "Could not reach Executor while waiting." };
+    }
+    const response = res.value;
+    if (response.status === 429) {
+      const retry = Number(response.headers.get("retry-after") ?? "0");
+      return {
+        kind: "slow_down" as const,
+        ...(Number.isFinite(retry) && retry > 0 ? { retryAfterSec: retry } : {}),
+      };
+    }
+    const payload = yield* parseJson(response);
+    if (response.ok) {
+      const accessToken = typeof payload?.access_token === "string" ? payload.access_token : "";
+      const refreshToken = typeof payload?.refresh_token === "string" ? payload.refresh_token : "";
+      const expiresIn =
+        typeof payload?.expires_in === "number" && payload.expires_in > 0
+          ? payload.expires_in
+          : 3600;
+      if (!accessToken) {
+        return { kind: "error" as const, message: "Executor did not return an access token." };
+      }
+      const now = yield* Clock.currentTimeMillis;
+      return {
+        kind: "token" as const,
+        accessToken,
+        refreshToken,
+        expiresAt: now + expiresIn * 1000,
+      };
+    }
+    const code = typeof payload?.error === "string" ? payload.error : "";
+    if (code === "authorization_pending") return { kind: "pending" as const };
+    if (code === "slow_down") return { kind: "slow_down" as const };
+    if (code === "access_denied") return { kind: "denied" as const };
+    if (code === "expired_token" || code === "invalid_grant") return { kind: "expired" as const };
+    return {
+      kind: "error" as const,
+      message:
+        typeof payload?.error_description === "string" && payload.error_description
+          ? payload.error_description
+          : `Sign-in failed (HTTP ${response.status})`,
+    };
+  });
+
+export const refreshOAuthToken = (
+  settings: Pick<
+    ExtensionSettings,
+    "oauthRefreshToken" | "oauthClientId" | "oauthTokenEndpoint" | "oauthResource"
+  >,
+): Effect.Effect<RefreshTokenOutcome, never, HttpFetch> =>
+  Effect.gen(function* () {
+    if (!settings.oauthRefreshToken || !settings.oauthClientId || !settings.oauthTokenEndpoint) {
+      return { ok: false as const, invalid: true, error: "Sign in with Executor again." };
+    }
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: settings.oauthRefreshToken,
+      client_id: settings.oauthClientId,
+      ...(settings.oauthResource ? { resource: settings.oauthResource } : {}),
+    });
+    const res = yield* fetchOmitCookies(
+      settings.oauthTokenEndpoint,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+        },
+        body: body.toString(),
+      },
+      REQUEST_TIMEOUT_MS,
+    );
+    if (Option.isNone(res)) {
+      return { ok: false as const, invalid: false, error: "Could not refresh Executor sign-in." };
+    }
+    const response = res.value;
+    const payload = yield* parseJson(response);
+    if (response.ok) {
+      const accessToken = typeof payload?.access_token === "string" ? payload.access_token : "";
+      const refreshToken =
+        typeof payload?.refresh_token === "string" && payload.refresh_token
+          ? payload.refresh_token
+          : settings.oauthRefreshToken;
+      const expiresIn =
+        typeof payload?.expires_in === "number" && payload.expires_in > 0
+          ? payload.expires_in
+          : 3600;
+      if (!accessToken) {
+        return { ok: false as const, invalid: false, error: "Token refresh returned no token." };
+      }
+      const now = yield* Clock.currentTimeMillis;
+      return {
+        ok: true as const,
+        accessToken,
+        refreshToken,
+        expiresAt: now + expiresIn * 1000,
+      };
+    }
+    const invalid = response.status === 400 || response.status === 401 || response.status === 403;
+    return {
+      ok: false as const,
+      invalid,
+      error: invalid
+        ? "Your Executor sign-in expired or was revoked. Sign in again."
+        : `Token refresh failed (HTTP ${response.status})`,
+    };
+  });
+
+export const revokeOAuthToken = (
+  settings: Pick<
+    ExtensionSettings,
+    "oauthAccessToken" | "oauthRefreshToken" | "oauthClientId" | "oauthRevocationEndpoint"
+  >,
+): Effect.Effect<void, never, HttpFetch> =>
+  Effect.gen(function* () {
+    const token = settings.oauthRefreshToken || settings.oauthAccessToken;
+    if (!token || !settings.oauthClientId || !settings.oauthRevocationEndpoint) return;
+    const body = new URLSearchParams({
+      token,
+      client_id: settings.oauthClientId,
+    });
+    yield* fetchOmitCookies(
+      settings.oauthRevocationEndpoint,
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      },
+      3_000,
+    ).pipe(Effect.asVoid);
+  });

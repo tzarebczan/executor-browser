@@ -154,6 +154,13 @@ export function PanelApp({
   const refreshStatus = useAtomRefresh(atoms.statusAtom);
 
   const [detectResult, runDetect] = useAtom(atoms.detectAtom, { mode: "promiseExit" });
+  const runDiscoverOAuth = useAtomSet(atoms.discoverOAuthAtom, { mode: "promiseExit" });
+  const [signInResult, runStartDeviceSignIn] = useAtom(atoms.startDeviceSignInAtom, {
+    mode: "promiseExit",
+  });
+  const [cancelSignInResult, runCancelDeviceSignIn] = useAtom(atoms.cancelDeviceSignInAtom, {
+    mode: "promiseExit",
+  });
   const [connectResult, runConnect] = useAtom(atoms.connectAtom, { mode: "promiseExit" });
   const saveUrl = useAtomSet(atoms.saveUrlAtom, { mode: "promiseExit" });
   const [disconnectResult, runDisconnect] = useAtom(atoms.disconnectAtom, { mode: "promiseExit" });
@@ -169,6 +176,8 @@ export function PanelApp({
     AsyncResult.value(statusResult),
   );
   const detecting = AsyncResult.isWaiting(detectResult);
+  const startingSignIn = AsyncResult.isWaiting(signInResult);
+  const cancellingSignIn = AsyncResult.isWaiting(cancelSignInResult);
   const connecting = AsyncResult.isWaiting(connectResult);
   const disconnecting = AsyncResult.isWaiting(disconnectResult);
 
@@ -176,6 +185,11 @@ export function PanelApp({
   const [urlDirty, setUrlDirty] = useState(false);
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [showApiKeyForm, setShowApiKeyForm] = useState(false);
+  const [oauthOverride, setOauthOverride] = useState<{
+    readonly url: string;
+    readonly supported: boolean;
+  } | null>(null);
   const [forceEdit, setForceEdit] = useState(false);
   const [connectHint, setConnectHint] = useState("");
   const [foundCandidates, setFoundCandidates] = useState<readonly string[]>([]);
@@ -187,8 +201,15 @@ export function PanelApp({
 
   const settings = status?.settings;
   const channel = status?.channel;
-  const live = Boolean(channel?.mode === "reverse" && channel.running && settings?.hasApiKey);
+  const deviceSignIn = status?.deviceSignIn ?? null;
+  const deviceSignInActive =
+    deviceSignIn?.status === "pending" || deviceSignIn?.status === "verifying";
+  const live = Boolean(channel?.mode === "reverse" && channel.running && settings?.hasCredential);
   const effectiveUrl = urlDirty ? urlInput : (settings?.executorUrl ?? urlInput);
+  const oauthSupported =
+    oauthOverride !== null && oauthOverride.url === effectiveUrl.trim()
+      ? oauthOverride.supported
+      : Boolean(status?.oauth.supported && !urlDirty);
   const allowedHosts = settings?.allowedHosts ?? [];
   const controlExpiresAt = status?.controlSession?.expiresAt ?? null;
   const sessionRunning = Boolean(controlExpiresAt && controlExpiresAt > now);
@@ -200,6 +221,14 @@ export function PanelApp({
     }, 15_000);
     return () => clearInterval(id);
   }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!deviceSignInActive) return;
+    const id = setInterval(() => {
+      refreshStatus();
+    }, 1_500);
+    return () => clearInterval(id);
+  }, [deviceSignInActive, refreshStatus]);
 
   useEffect(() => {
     if (!controlExpiresAt) return;
@@ -237,7 +266,7 @@ export function PanelApp({
         }
       });
     } else if (
-      status.settings.hasApiKey &&
+      status.settings.hasCredential &&
       status.channel.mode !== "reverse" &&
       status.executor.ok
     ) {
@@ -245,7 +274,13 @@ export function PanelApp({
     }
   }, [autoBoot, runConnect, runDetect, saveUrl, status]);
 
-  const busyLabel = detecting ? "Looking for Executor…" : connecting ? "Connecting…" : undefined;
+  const busyLabel = detecting
+    ? "Looking for Executor…"
+    : startingSignIn
+      ? "Starting sign-in…"
+      : connecting
+        ? "Connecting…"
+        : undefined;
   const glance = deriveGlance(status, busyLabel);
 
   const cdpMode: CdpMode = settings?.cdpMode ?? "off";
@@ -272,6 +307,39 @@ export function PanelApp({
   const activityList: readonly ActivityEntry[] = status?.activity ?? [];
   const latestActivity = channel?.activeUse?.summary || activityList[0]?.summary || "Idle";
 
+  const probeOAuthForUrl = async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return;
+    const exit = await runDiscoverOAuth(trimmed);
+    if (Exit.isSuccess(exit)) {
+      setOauthOverride({ url: trimmed, supported: exit.value.supported });
+    }
+  };
+
+  const resolveTargetUrl = async (raw: string): Promise<string | null> => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setConnectHint("Type the Executor address first");
+      return null;
+    }
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    setConnectHint("Looking for Executor…");
+    const detected = await runDetect([trimmed]);
+    if (Exit.isSuccess(detected) && detected.value.ok && detected.value.url) {
+      setUrlInput(detected.value.url);
+      setUrlDirty(false);
+      setFoundCandidates([]);
+      return detected.value.url;
+    }
+    setFoundCandidates(Exit.isSuccess(detected) ? (detected.value.tried ?? []) : []);
+    setConnectHint(
+      Exit.isSuccess(detected) && detected.value.error
+        ? detected.value.error
+        : "No Executor found at that name. Try a full URL.",
+    );
+    return null;
+  };
+
   const handleFind = async () => {
     setConnectHint("Looking for Executor…");
     const typed = effectiveUrl.trim();
@@ -290,7 +358,8 @@ export function PanelApp({
       setFoundCandidates([]);
       setConnectHint(`Found ${hostLabel(res.url)}`);
       await saveUrl(res.url);
-      if (settings?.hasApiKey || keyInput.trim()) {
+      await probeOAuthForUrl(res.url);
+      if (settings?.hasCredential || keyInput.trim()) {
         const authExit = await runConnect({
           executorUrl: res.url,
           executorApiKey: keyInput.trim() || undefined,
@@ -311,37 +380,39 @@ export function PanelApp({
     );
   };
 
+  const handleSignIn = async () => {
+    const targetUrl = await resolveTargetUrl(effectiveUrl);
+    if (!targetUrl) return;
+    setConnectHint("");
+    const exit = await runStartDeviceSignIn(targetUrl);
+    if (Exit.isFailure(exit)) {
+      setConnectHint("Could not start sign-in. Try an API key instead.");
+      return;
+    }
+    if (!exit.value.ok) {
+      setConnectHint(exit.value.error);
+      setShowApiKeyForm(true);
+    }
+  };
+
+  const handleCancelSignIn = async () => {
+    await runCancelDeviceSignIn();
+    setConnectHint("");
+  };
+
   const handleConnect = async () => {
-    let targetUrl = effectiveUrl.trim();
     const key = keyInput.trim();
-    if (!targetUrl) {
+    if (!effectiveUrl.trim()) {
       setConnectHint("Type the Executor address first");
       return;
     }
-    if (!key && !settings?.hasApiKey) {
+    if (!key && !settings?.hasCredential) {
       setConnectHint("Paste the API key");
       return;
     }
 
-    // Bare hostnames (e.g. "workshop" or "workshop:8444") resolve through Find first.
-    if (!/^https?:\/\//i.test(targetUrl)) {
-      setConnectHint("Looking for Executor…");
-      const detected = await runDetect([targetUrl]);
-      if (Exit.isSuccess(detected) && detected.value.ok && detected.value.url) {
-        targetUrl = detected.value.url;
-        setUrlInput(targetUrl);
-        setUrlDirty(false);
-        setFoundCandidates([]);
-      } else {
-        setFoundCandidates(Exit.isSuccess(detected) ? (detected.value.tried ?? []) : []);
-        setConnectHint(
-          Exit.isSuccess(detected) && detected.value.error
-            ? detected.value.error
-            : "No Executor found at that name. Try a full URL.",
-        );
-        return;
-      }
-    }
+    const targetUrl = await resolveTargetUrl(effectiveUrl);
+    if (!targetUrl) return;
 
     setConnectHint("Connecting…");
     const exit = await runConnect({
@@ -364,7 +435,7 @@ export function PanelApp({
 
   const handleRetryConnection = async () => {
     const saved = settings?.executorUrl?.trim();
-    if (saved && settings?.hasApiKey) {
+    if (saved && settings?.hasCredential) {
       await runConnect({ executorUrl: saved });
       return;
     }
@@ -391,7 +462,8 @@ export function PanelApp({
     setUrlDirty(false);
     setFoundCandidates([]);
     await saveUrl(candidate);
-    if (settings?.hasApiKey || keyInput.trim()) {
+    await probeOAuthForUrl(candidate);
+    if (settings?.hasCredential || keyInput.trim()) {
       const exit = await runConnect({
         executorUrl: candidate,
         executorApiKey: keyInput.trim() || undefined,
@@ -598,6 +670,7 @@ export function PanelApp({
                       setUrlDirty(true);
                       if (connectHint) setConnectHint("");
                     }}
+                    onBlur={(event) => void probeOAuthForUrl(event.target.value)}
                   />
                   <Button
                     type="button"
@@ -629,60 +702,41 @@ export function PanelApp({
                 </ul>
               )}
 
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="executorApiKey"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  API key
-                </label>
-                <div className="relative flex items-center">
-                  <Input
-                    id="executorApiKey"
-                    type={showKey ? "text" : "password"}
-                    placeholder={
-                      settings?.hasApiKey ? "Saved. Paste to replace." : "Personal API key"
-                    }
-                    autoComplete="off"
-                    className="pr-9"
-                    value={keyInput}
-                    onChange={(event) => {
-                      setKeyInput(event.target.value);
-                      if (connectHint) setConnectHint("");
-                    }}
-                  />
-                  <button
-                    type="button"
-                    aria-label={showKey ? "Hide API key" : "Show API key"}
-                    onClick={() => setShowKey((prev) => !prev)}
-                    className="absolute right-2 flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-                  >
-                    <HugeiconsIcon
-                      icon={showKey ? ViewOffIcon : ViewIcon}
-                      size={14}
-                      strokeWidth={1.8}
-                      aria-hidden
-                    />
-                  </button>
-                </div>
-              </div>
-
-              {origin && showForm && (
+              {deviceSignInActive ? (
                 <div
-                  id="keyHelp"
-                  className="flex flex-col gap-2 rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground"
+                  id="deviceSignInBox"
+                  className="flex flex-col gap-3 rounded-md border border-border bg-muted p-3 text-xs"
                 >
-                  <p>{keyHelp}</p>
-                  <div className="flex flex-wrap items-center gap-3">
-                    {tokensLink && (
+                  {deviceSignIn?.userCode && (
+                    <div className="flex flex-col items-center gap-1 rounded-md border border-border bg-background py-2.5">
+                      <span className="text-[11px] text-muted-foreground">
+                        Confirm this code in Executor
+                      </span>
+                      <span
+                        id="deviceUserCode"
+                        className="font-mono text-lg font-semibold tracking-[0.14em] text-foreground"
+                      >
+                        {deviceSignIn.userCode}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2 text-muted-foreground">
+                    <Spinner className="size-3.5 shrink-0" />
+                    <span>
+                      {deviceSignIn?.status === "verifying"
+                        ? "Finishing sign-in…"
+                        : "Approve the request in your browser tab…"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    {(deviceSignIn?.verificationUriComplete || deviceSignIn?.verificationUri) && (
                       <a
-                        id="keyLink"
-                        href={tokensLink}
+                        href={deviceSignIn.verificationUriComplete || deviceSignIn.verificationUri}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
                       >
-                        <span>Create a key</span>
+                        <span>Open approval page</span>
                         <HugeiconsIcon
                           icon={ArrowUpRight01Icon}
                           size={12}
@@ -691,37 +745,255 @@ export function PanelApp({
                         />
                       </a>
                     )}
-                    <button
+                    <Button
                       type="button"
-                      id="btnCopyHandoff"
-                      onClick={() => void handleCopyHandoff()}
-                      className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+                      variant="ghost"
+                      size="xs"
+                      loading={cancellingSignIn}
+                      onClick={() => void handleCancelSignIn()}
                     >
-                      <HugeiconsIcon
-                        icon={handoffCopyState === "copied" ? Tick02Icon : Copy01Icon}
-                        size={12}
-                        strokeWidth={1.8}
-                        aria-hidden
-                      />
-                      <span>
-                        {handoffCopyState === "copied"
-                          ? "Copied"
-                          : handoffCopyState === "failed"
-                            ? "Could not copy"
-                            : "Copy instructions"}
-                      </span>
-                    </button>
+                      Cancel
+                    </Button>
                   </div>
                 </div>
+              ) : (
+                <>
+                  {oauthSupported && (
+                    <div className="flex flex-col gap-1.5">
+                      <Button
+                        type="button"
+                        id="btnSignIn"
+                        loading={startingSignIn}
+                        className="w-full"
+                        onClick={() => void handleSignIn()}
+                      >
+                        Sign in with Executor
+                      </Button>
+                      <p className="text-[11px] text-muted-foreground">
+                        Approves in a browser tab with automatic token refresh. Choose All apps.
+                      </p>
+                    </div>
+                  )}
+
+                  {oauthSupported ? (
+                    <details
+                      open={showApiKeyForm || Boolean(settings?.hasApiKey) || keyInput.length > 0}
+                      onToggle={(event) => setShowApiKeyForm(event.currentTarget.open)}
+                      className="group border-t border-border pt-2.5"
+                    >
+                      <summary className="flex cursor-pointer list-none items-center justify-between text-xs text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+                        <span>Or use an API key</span>
+                        <HugeiconsIcon
+                          icon={ArrowDown01Icon}
+                          size={13}
+                          strokeWidth={1.8}
+                          className="transition-transform group-open:rotate-180"
+                          aria-hidden
+                        />
+                      </summary>
+                      <div className="mt-2.5 flex flex-col gap-3">
+                        <div className="flex flex-col gap-1.5">
+                          <label
+                            htmlFor="executorApiKey"
+                            className="text-xs font-medium text-muted-foreground"
+                          >
+                            API key
+                          </label>
+                          <div className="relative flex items-center">
+                            <Input
+                              id="executorApiKey"
+                              type={showKey ? "text" : "password"}
+                              placeholder={
+                                settings?.hasApiKey
+                                  ? "Saved. Paste to replace."
+                                  : "Personal API key"
+                              }
+                              autoComplete="off"
+                              className="pr-9"
+                              value={keyInput}
+                              onChange={(event) => {
+                                setKeyInput(event.target.value);
+                                if (connectHint) setConnectHint("");
+                              }}
+                            />
+                            <button
+                              type="button"
+                              aria-label={showKey ? "Hide API key" : "Show API key"}
+                              onClick={() => setShowKey((prev) => !prev)}
+                              className="absolute right-2 flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                            >
+                              <HugeiconsIcon
+                                icon={showKey ? ViewOffIcon : ViewIcon}
+                                size={14}
+                                strokeWidth={1.8}
+                                aria-hidden
+                              />
+                            </button>
+                          </div>
+                        </div>
+
+                        {origin && showForm && (
+                          <div
+                            id="keyHelp"
+                            className="flex flex-col gap-2 rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground"
+                          >
+                            <p>{keyHelp}</p>
+                            <div className="flex flex-wrap items-center gap-3">
+                              {tokensLink && (
+                                <a
+                                  id="keyLink"
+                                  href={tokensLink}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+                                >
+                                  <span>Create a key</span>
+                                  <HugeiconsIcon
+                                    icon={ArrowUpRight01Icon}
+                                    size={12}
+                                    strokeWidth={2}
+                                    aria-hidden
+                                  />
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                id="btnCopyHandoff"
+                                onClick={() => void handleCopyHandoff()}
+                                className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+                              >
+                                <HugeiconsIcon
+                                  icon={handoffCopyState === "copied" ? Tick02Icon : Copy01Icon}
+                                  size={12}
+                                  strokeWidth={1.8}
+                                  aria-hidden
+                                />
+                                <span>
+                                  {handoffCopyState === "copied"
+                                    ? "Copied"
+                                    : handoffCopyState === "failed"
+                                      ? "Could not copy"
+                                      : "Copy instructions"}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <Button
+                          type="submit"
+                          id="btnConnect"
+                          variant="outline"
+                          loading={connecting}
+                          className="w-full"
+                        >
+                          Connect with key
+                        </Button>
+                      </div>
+                    </details>
+                  ) : (
+                    <>
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor="executorApiKey"
+                          className="text-xs font-medium text-muted-foreground"
+                        >
+                          API key
+                        </label>
+                        <div className="relative flex items-center">
+                          <Input
+                            id="executorApiKey"
+                            type={showKey ? "text" : "password"}
+                            placeholder={
+                              settings?.hasApiKey
+                                ? "Saved. Paste to replace."
+                                : tokensLink
+                                  ? "Personal API key"
+                                  : "Server API key"
+                            }
+                            autoComplete="off"
+                            className="pr-9"
+                            value={keyInput}
+                            onChange={(event) => {
+                              setKeyInput(event.target.value);
+                              if (connectHint) setConnectHint("");
+                            }}
+                          />
+                          <button
+                            type="button"
+                            aria-label={showKey ? "Hide API key" : "Show API key"}
+                            onClick={() => setShowKey((prev) => !prev)}
+                            className="absolute right-2 flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                          >
+                            <HugeiconsIcon
+                              icon={showKey ? ViewOffIcon : ViewIcon}
+                              size={14}
+                              strokeWidth={1.8}
+                              aria-hidden
+                            />
+                          </button>
+                        </div>
+                      </div>
+
+                      {origin && showForm && (
+                        <div
+                          id="keyHelp"
+                          className="flex flex-col gap-2 rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground"
+                        >
+                          <p>{keyHelp}</p>
+                          <div className="flex flex-wrap items-center gap-3">
+                            {tokensLink && (
+                              <a
+                                id="keyLink"
+                                href={tokensLink}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+                              >
+                                <span>Create a key</span>
+                                <HugeiconsIcon
+                                  icon={ArrowUpRight01Icon}
+                                  size={12}
+                                  strokeWidth={2}
+                                  aria-hidden
+                                />
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              id="btnCopyHandoff"
+                              onClick={() => void handleCopyHandoff()}
+                              className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+                            >
+                              <HugeiconsIcon
+                                icon={handoffCopyState === "copied" ? Tick02Icon : Copy01Icon}
+                                size={12}
+                                strokeWidth={1.8}
+                                aria-hidden
+                              />
+                              <span>
+                                {handoffCopyState === "copied"
+                                  ? "Copied"
+                                  : handoffCopyState === "failed"
+                                    ? "Could not copy"
+                                    : "Copy instructions"}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <Button type="submit" id="btnConnect" loading={connecting} className="w-full">
+                        Connect
+                      </Button>
+                    </>
+                  )}
+                </>
               )}
 
-              <Button type="submit" id="btnConnect" loading={connecting} className="w-full">
-                Connect
-              </Button>
-
-              {connectHint && (
+              {(connectHint || (deviceSignIn?.status === "error" && deviceSignIn.error)) && (
                 <p id="connectHint" role="status" className="text-xs text-muted-foreground">
-                  {connectHint}
+                  {connectHint || deviceSignIn?.error}
                 </p>
               )}
             </form>
@@ -1093,7 +1365,7 @@ export function PanelApp({
           </button>
         ) : (
           settings?.executorUrl &&
-          settings?.hasApiKey && (
+          settings?.hasCredential && (
             <button
               type="button"
               id="btnRetry"

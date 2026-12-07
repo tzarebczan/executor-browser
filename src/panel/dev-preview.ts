@@ -5,13 +5,14 @@ import { ExtensionClient } from "./client.ts";
 
 export type DevPreset =
   | "connected"
+  | "active-call"
   | "needs-key-hosted"
+  | "signing-in"
   | "needs-key-local"
   | "offline"
   | "unsupported"
   | "wide-open"
-  | "timed-session"
-  | "active-call";
+  | "timed-session";
 
 function buildPreset(preset: DevPreset): ExtensionStatus {
   const now = Date.now();
@@ -19,6 +20,8 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
     settings: {
       executorUrl: "https://executor.example:8445",
       hasApiKey: true,
+      authMethod: "api-key",
+      hasCredential: true,
       registeredAt: now - 300_000,
       mode: "existing",
       groupTitle: "Executor",
@@ -40,6 +43,16 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       ms: 14,
       url: "https://executor.example:8445",
     },
+    oauth: {
+      supported: true,
+      registrationEndpoint: "https://executor.example:8445/api/auth/oauth2/register",
+      deviceAuthorizationEndpoint:
+        "https://executor.example:8445/api/auth/oauth2/device-authorization",
+      tokenEndpoint: "https://executor.example:8445/api/auth/oauth2/token",
+      revocationEndpoint: "https://executor.example:8445/api/auth/oauth2/revoke",
+      resource: "https://executor.example:8445/api",
+    },
+    deviceSignIn: null,
     channel: {
       running: true,
       sessionId: "bbs_preview_1",
@@ -127,7 +140,23 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
   if (preset === "needs-key-hosted") {
     return {
       ...base,
-      settings: { ...base.settings, hasApiKey: false },
+      settings: { ...base.settings, hasApiKey: false, authMethod: "none", hasCredential: false },
+      channel: { ...base.channel, running: false, mode: "idle", sessionId: null },
+      driveReady: false,
+    };
+  }
+  if (preset === "signing-in") {
+    return {
+      ...base,
+      settings: { ...base.settings, hasApiKey: false, authMethod: "none", hasCredential: false },
+      deviceSignIn: {
+        status: "pending",
+        executorUrl: "https://executor.example:8445",
+        userCode: "BCDF-GHJK",
+        verificationUri: "https://executor.example:8445/device",
+        verificationUriComplete: "https://executor.example:8445/device?user_code=BCDF-GHJK",
+        expiresAt: now + 9 * 60_000,
+      },
       channel: { ...base.channel, running: false, mode: "idle", sessionId: null },
       driveReady: false,
     };
@@ -135,8 +164,15 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
   if (preset === "needs-key-local") {
     return {
       ...base,
-      settings: { ...base.settings, executorUrl: "http://127.0.0.1:4312", hasApiKey: false },
+      settings: {
+        ...base.settings,
+        executorUrl: "http://127.0.0.1:4312",
+        hasApiKey: false,
+        authMethod: "none",
+        hasCredential: false,
+      },
       executor: { ...base.executor, url: "http://127.0.0.1:4312" },
+      oauth: { supported: false },
       channel: { ...base.channel, running: false, mode: "idle", sessionId: null },
       driveReady: false,
     };
@@ -150,6 +186,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
         error: "Unreachable, check the URL, or join the tailnet",
         url: base.settings.executorUrl,
       },
+      oauth: { supported: false },
       channel: { ...base.channel, running: false, mode: "error", lastError: "Connection lost" },
       driveReady: false,
     };
@@ -254,12 +291,16 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               return { ok: true as const, settings: state.settings };
             },
             SaveSecrets: ({ executorUrl, executorApiKey }) => {
+              const hasApiKey =
+                executorApiKey !== undefined ? Boolean(executorApiKey) : state.settings.hasApiKey;
               state = {
                 ...state,
                 settings: {
                   ...state.settings,
                   ...(executorUrl !== undefined ? { executorUrl } : {}),
-                  ...(executorApiKey !== undefined ? { hasApiKey: Boolean(executorApiKey) } : {}),
+                  hasApiKey,
+                  authMethod: hasApiKey ? "api-key" : state.settings.authMethod,
+                  hasCredential: hasApiKey || state.settings.authMethod === "oauth",
                 },
               };
               notify();
@@ -268,7 +309,13 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
             DisconnectExecutor: () => {
               state = {
                 ...state,
-                settings: { ...state.settings, hasApiKey: false },
+                settings: {
+                  ...state.settings,
+                  hasApiKey: false,
+                  authMethod: "none",
+                  hasCredential: false,
+                },
+                deviceSignIn: null,
                 channel: { ...state.channel, running: false, mode: "idle", sessionId: null },
                 driveReady: false,
               };
@@ -283,6 +330,28 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               tried: ["http://127.0.0.1:4312"],
             }),
             ProbeExecutor: () => state.executor,
+            DiscoverOAuth: ({ url }) =>
+              url.includes("127.0.0.1") || url.includes("localhost")
+                ? { supported: false }
+                : state.oauth,
+            StartDeviceSignIn: ({ executorUrl }) => {
+              const pending = {
+                status: "pending" as const,
+                executorUrl,
+                userCode: "BCDF-GHJK",
+                verificationUri: `${executorUrl.replace(/\/$/, "")}/device`,
+                verificationUriComplete: `${executorUrl.replace(/\/$/, "")}/device?user_code=BCDF-GHJK`,
+                expiresAt: Date.now() + 600_000,
+              };
+              state = { ...state, deviceSignIn: pending };
+              notify();
+              return { ok: true as const, state: pending };
+            },
+            CancelDeviceSignIn: () => {
+              state = { ...state, deviceSignIn: null };
+              notify();
+              return { ok: true as const };
+            },
             VerifyExecutorAuth: () => {
               state = buildPreset("connected");
               notify();

@@ -9,9 +9,20 @@ export const GROUP_STORAGE_KEY = "executorAgentGroupId";
 export const GROUP_MIGRATION_KEY = "executorAgentGroupMigrated";
 export const MAX_ACTIVITY = 80;
 
+export const AuthMethod = Schema.Literals(["none", "api-key", "oauth"]);
+export type AuthMethod = typeof AuthMethod.Type;
+
 export const ExtensionSettings = Schema.Struct({
   executorUrl: Schema.String,
   executorApiKey: Schema.String,
+  authMethod: AuthMethod,
+  oauthAccessToken: Schema.String,
+  oauthRefreshToken: Schema.String,
+  oauthExpiresAt: Schema.Number,
+  oauthClientId: Schema.String,
+  oauthTokenEndpoint: Schema.String,
+  oauthRevocationEndpoint: Schema.String,
+  oauthResource: Schema.String,
   registeredAt: Schema.Number,
   mode: Schema.String,
   groupTitle: Schema.String,
@@ -31,6 +42,8 @@ export type ExtensionSettings = typeof ExtensionSettings.Type;
 export const RedactedSettings = Schema.Struct({
   executorUrl: Schema.String,
   hasApiKey: Schema.Boolean,
+  authMethod: AuthMethod,
+  hasCredential: Schema.Boolean,
   registeredAt: Schema.Number,
   mode: Schema.String,
   groupTitle: Schema.String,
@@ -52,6 +65,14 @@ export type SettingsPatch = Partial<ExtensionSettings>;
 export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   executorUrl: "",
   executorApiKey: "",
+  authMethod: "none",
+  oauthAccessToken: "",
+  oauthRefreshToken: "",
+  oauthExpiresAt: 0,
+  oauthClientId: "",
+  oauthTokenEndpoint: "",
+  oauthRevocationEndpoint: "",
+  oauthResource: "",
   registeredAt: 0,
   mode: "existing",
   groupTitle: "Executor",
@@ -62,20 +83,57 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   ...ACCESS_DEFAULTS,
 });
 
-export const redactSettings = (settings: ExtensionSettings): RedactedSettings => ({
-  executorUrl: settings.executorUrl,
-  hasApiKey: settings.executorApiKey.length > 0,
-  registeredAt: settings.registeredAt,
-  mode: settings.mode,
-  groupTitle: settings.groupTitle,
-  groupColor: settings.groupColor,
-  connectionLabel: settings.connectionLabel,
-  connectionName: settings.connectionName,
-  knownExecutorUrls: settings.knownExecutorUrls,
-  accessMode: settings.accessMode,
-  allowedHosts: settings.allowedHosts,
-  advancedMode: settings.advancedMode,
-  cdpMode: settings.cdpMode,
-  fullAccess: settings.fullAccess,
-  sessionMinutes: settings.sessionMinutes,
-});
+export const activeAuthMethod = (
+  settings: Pick<
+    ExtensionSettings,
+    "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
+  >,
+): AuthMethod => {
+  if (
+    settings.authMethod === "oauth" &&
+    (settings.oauthAccessToken.length > 0 || settings.oauthRefreshToken.length > 0)
+  ) {
+    return "oauth";
+  }
+  if (settings.executorApiKey.length > 0) return "api-key";
+  if (settings.oauthAccessToken.length > 0 || settings.oauthRefreshToken.length > 0) {
+    return "oauth";
+  }
+  return "none";
+};
+
+export const activeBearerToken = (
+  settings: Pick<
+    ExtensionSettings,
+    "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
+  >,
+): string => {
+  const method = activeAuthMethod(settings);
+  if (method === "oauth") return settings.oauthAccessToken;
+  if (method === "api-key") return settings.executorApiKey;
+  return "";
+};
+
+export const redactSettings = (settings: ExtensionSettings): RedactedSettings => {
+  const method = activeAuthMethod(settings);
+  const hasApiKey = settings.executorApiKey.length > 0;
+  return {
+    executorUrl: settings.executorUrl,
+    hasApiKey,
+    authMethod: method,
+    hasCredential: method !== "none",
+    registeredAt: settings.registeredAt,
+    mode: settings.mode,
+    groupTitle: settings.groupTitle,
+    groupColor: settings.groupColor,
+    connectionLabel: settings.connectionLabel,
+    connectionName: settings.connectionName,
+    knownExecutorUrls: settings.knownExecutorUrls,
+    accessMode: settings.accessMode,
+    allowedHosts: settings.allowedHosts,
+    advancedMode: settings.advancedMode,
+    cdpMode: settings.cdpMode,
+    fullAccess: settings.fullAccess,
+    sessionMinutes: settings.sessionMinutes,
+  };
+};

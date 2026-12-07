@@ -89,6 +89,27 @@ export const CredentialCheckResult = Schema.Struct({
 });
 export type CredentialCheckResult = typeof CredentialCheckResult.Type;
 
+export const OAuthDiscovery = Schema.Struct({
+  supported: Schema.Boolean,
+  registrationEndpoint: Schema.optionalKey(Schema.String),
+  deviceAuthorizationEndpoint: Schema.optionalKey(Schema.String),
+  tokenEndpoint: Schema.optionalKey(Schema.String),
+  revocationEndpoint: Schema.optionalKey(Schema.String),
+  resource: Schema.optionalKey(Schema.String),
+});
+export type OAuthDiscovery = typeof OAuthDiscovery.Type;
+
+export const DeviceSignInState = Schema.Struct({
+  status: Schema.Literals(["pending", "verifying", "error"]),
+  executorUrl: Schema.String,
+  userCode: Schema.optionalKey(Schema.String),
+  verificationUri: Schema.optionalKey(Schema.String),
+  verificationUriComplete: Schema.optionalKey(Schema.String),
+  expiresAt: Schema.optionalKey(Schema.Number),
+  error: Schema.optionalKey(Schema.String),
+});
+export type DeviceSignInState = typeof DeviceSignInState.Type;
+
 export const ChannelStatus = Schema.Struct({
   running: Schema.Boolean,
   sessionId: Schema.NullOr(Schema.String),

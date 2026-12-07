@@ -20,6 +20,8 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
     settings: {
       executorUrl: "https://executor.example:8445",
       hasApiKey: true,
+      authMethod: "api-key",
+      hasCredential: true,
       registeredAt: now - 60_000,
       mode: "existing",
       groupTitle: "Executor",
@@ -41,6 +43,15 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
       ms: 12,
       url: "https://executor.example:8445",
     },
+    oauth: {
+      supported: true,
+      registrationEndpoint: "https://executor.example:8445/api/auth/oauth2/register",
+      deviceAuthorizationEndpoint:
+        "https://executor.example:8445/api/auth/oauth2/device-authorization",
+      tokenEndpoint: "https://executor.example:8445/api/auth/oauth2/token",
+      resource: "https://executor.example:8445/api",
+    },
+    deviceSignIn: null,
     channel: {
       running: true,
       sessionId: "bbs_1",
@@ -111,12 +122,16 @@ function makeTestHarness(initial: ExtensionStatus) {
               return { ok: true as const, settings: current.settings };
             },
             SaveSecrets: ({ executorUrl, executorApiKey }) => {
+              const hasApiKey =
+                executorApiKey !== undefined ? Boolean(executorApiKey) : current.settings.hasApiKey;
               current = {
                 ...current,
                 settings: {
                   ...current.settings,
                   ...(executorUrl !== undefined ? { executorUrl } : {}),
-                  ...(executorApiKey !== undefined ? { hasApiKey: Boolean(executorApiKey) } : {}),
+                  hasApiKey,
+                  authMethod: hasApiKey ? "api-key" : current.settings.authMethod,
+                  hasCredential: hasApiKey || current.settings.authMethod === "oauth",
                 },
               };
               return { ok: true as const, hasApiKey: current.settings.hasApiKey };
@@ -124,13 +139,36 @@ function makeTestHarness(initial: ExtensionStatus) {
             DisconnectExecutor: () => {
               current = {
                 ...current,
-                settings: { ...current.settings, hasApiKey: false },
+                settings: {
+                  ...current.settings,
+                  hasApiKey: false,
+                  authMethod: "none",
+                  hasCredential: false,
+                },
+                deviceSignIn: null,
                 channel: { ...current.channel, running: false, mode: "idle", sessionId: null },
               };
               return { ok: true as const, hasApiKey: false };
             },
             DetectExecutor: () => ({ ok: false, verdict: "unreachable", tried: [] }),
             ProbeExecutor: () => current.executor,
+            DiscoverOAuth: () => current.oauth,
+            StartDeviceSignIn: ({ executorUrl }) => {
+              const pending = {
+                status: "pending" as const,
+                executorUrl,
+                userCode: "BCDF-GHJK",
+                verificationUri: `${executorUrl}/device`,
+                verificationUriComplete: `${executorUrl}/device?user_code=BCDF-GHJK`,
+                expiresAt: Date.now() + 600_000,
+              };
+              current = { ...current, deviceSignIn: pending };
+              return { ok: true as const, state: pending };
+            },
+            CancelDeviceSignIn: () => {
+              current = { ...current, deviceSignIn: null };
+              return { ok: true as const };
+            },
             VerifyExecutorAuth: () => ({ ok: true, invalid: false, status: 200 }),
             StartControlSession: () => {
               const now = Date.now();
@@ -282,11 +320,11 @@ describe("panel UI", () => {
     });
   });
 
-  test("hosted setup shows tokens link; loopback setup hides it", async () => {
+  test("hosted setup offers Sign in with Executor plus API key fallback; loopback shows API key directly", async () => {
     const base = makeStatus();
     const hosted = makeTestHarness(
       makeStatus({
-        settings: { ...base.settings, hasApiKey: false },
+        settings: { ...base.settings, hasApiKey: false, authMethod: "none", hasCredential: false },
         channel: { ...base.channel, running: false, mode: "idle" },
       }),
     );
@@ -296,16 +334,31 @@ describe("panel UI", () => {
       </RegistryProvider>,
     );
 
-    const createLink = await screen.findByRole("link", { name: "Create a key" });
+    const signInBtn = await screen.findByRole("button", { name: "Sign in with Executor" });
+    expect(signInBtn).toBeTruthy();
+    const createLink = screen.getByRole("link", { name: "Create a key" });
     expect(createLink.getAttribute("href")).toBe("https://executor.example:8445/account/tokens");
     expect(screen.getByLabelText("Executor")).toBeTruthy();
     expect(screen.getByLabelText("API key")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
+
+    fireEvent.click(signInBtn);
+    await waitFor(() => {
+      expect(hosted.calls.some((call) => call._tag === "StartDeviceSignIn")).toBe(true);
+      expect(screen.getByText("BCDF-GHJK")).toBeTruthy();
+    });
     unmount();
 
     const local = makeTestHarness(
       makeStatus({
-        settings: { ...base.settings, executorUrl: "http://[::1]:4312", hasApiKey: false },
+        settings: {
+          ...base.settings,
+          executorUrl: "http://[::1]:4312",
+          hasApiKey: false,
+          authMethod: "none",
+          hasCredential: false,
+        },
+        oauth: { supported: false },
         channel: { ...base.channel, running: false, mode: "idle" },
       }),
     );
@@ -318,6 +371,7 @@ describe("panel UI", () => {
     await waitFor(() => {
       expect(screen.getByText(/server API key/)).toBeTruthy();
     });
+    expect(screen.queryByRole("button", { name: "Sign in with Executor" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Create a key" })).toBeNull();
   });
 

@@ -32,6 +32,30 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
+  const discoverOAuthAtom = runtime.fn((url: string) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      return yield* client.call({ _tag: "DiscoverOAuth", url });
+    }),
+  );
+
+  const startDeviceSignInAtom = runtime.fn((executorUrl: string, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* client.call({ _tag: "StartDeviceSignIn", executorUrl });
+      get.refresh(statusAtom);
+      return result;
+    }),
+  );
+
+  const cancelDeviceSignInAtom = runtime.fn((_: void, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      yield* client.call({ _tag: "CancelDeviceSignIn" });
+      get.refresh(statusAtom);
+    }),
+  );
+
   const connectAtom = runtime.fn((input: ConnectInput, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -142,6 +166,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   return {
     statusAtom,
     detectAtom,
+    discoverOAuthAtom,
+    startDeviceSignInAtom,
+    cancelDeviceSignInAtom,
     connectAtom,
     saveUrlAtom,
     disconnectAtom,
@@ -168,7 +195,13 @@ export function deriveGlance(
   if (busyLabel) return { state: "checking", text: busyLabel };
   if (!status) return { state: "checking", text: "Looking for Executor…" };
 
-  const { settings, executor, channel } = status;
+  const { settings, executor, channel, deviceSignIn, oauth } = status;
+  if (deviceSignIn?.status === "pending") {
+    return { state: "checking", text: "Waiting for approval in Executor…" };
+  }
+  if (deviceSignIn?.status === "verifying") {
+    return { state: "checking", text: "Finishing sign-in…" };
+  }
   if (!settings.executorUrl && !executor.ok) {
     return { state: "checking", text: "Looking for Executor…" };
   }
@@ -178,7 +211,7 @@ export function deriveGlance(
       text: executor.error || "Executor is not reachable",
     };
   }
-  if (!settings.hasApiKey) {
+  if (!settings.hasCredential) {
     const target = settings.executorUrl || executor.url || "";
     let host = target;
     try {
@@ -186,7 +219,12 @@ export function deriveGlance(
     } catch {
       /* keep raw */
     }
-    return { state: "attention", text: `Found ${host}. Add the API key.` };
+    return {
+      state: "attention",
+      text: oauth.supported
+        ? `Found ${host}. Sign in to connect.`
+        : `Found ${host}. Add the API key.`,
+    };
   }
   if (channel.mode === "reverse" && channel.running) {
     return { state: "connected", text: "Connected" };

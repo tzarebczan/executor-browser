@@ -1,13 +1,26 @@
-import { Duration, Effect, Fiber, Layer, ManagedRuntime, Match, Option, Ref, Schema } from "effect";
+import {
+  Clock,
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Match,
+  Option,
+  Ref,
+  Schema,
+} from "effect";
 import type { IconState } from "../contracts/activity.ts";
 import {
   BRIDGE_PROBE_PATH,
   type CredentialCheckResult,
+  type DeviceSignInState,
+  type OAuthDiscovery,
   type ProbeResult,
 } from "../contracts/protocol.ts";
 import { RuntimeRequest, type ExtensionStatus } from "../contracts/rpc.ts";
 import { ChromeAction, ChromeRuntime, HttpFetch } from "../contracts/services.ts";
-import { redactSettings } from "../contracts/settings.ts";
+import { activeAuthMethod, activeBearerToken, redactSettings } from "../contracts/settings.ts";
 import {
   accessAdvertisement,
   endControlSession,
@@ -35,9 +48,17 @@ import {
   localCandidates,
   probeExecutor,
 } from "../implementation/discovery.ts";
+import {
+  discoverOAuth,
+  pollDeviceTokenOnce,
+  refreshOAuthToken,
+  revokeOAuthToken,
+  startDeviceAuthorization,
+} from "../implementation/oauth.ts";
 import { SettingsStore, SettingsStoreLive } from "../implementation/settings-store.ts";
 
 const REMEMBERED_LIMIT = 5;
+const OAUTH_DISCOVERY_CACHE_MS = 60_000;
 
 const RESTING_TITLES: Readonly<Record<Exclude<IconState, "active">, string>> = {
   live: "Executor Browser, agents can control this browser",
@@ -61,6 +82,42 @@ const BackgroundLive = BrowserChannelLive.pipe(Layer.provideMerge(ToolsLive));
 
 const appRuntime = ManagedRuntime.make(BackgroundLive);
 const indicatorFiberRef = Ref.makeUnsafe<Fiber.Fiber<void, never> | null>(null);
+const deviceSignInRef = Ref.makeUnsafe<DeviceSignInState | null>(null);
+const deviceSignInFiberRef = Ref.makeUnsafe<Fiber.Fiber<void, never> | null>(null);
+const oauthDiscoveryCacheRef = Ref.makeUnsafe<
+  ReadonlyMap<string, { readonly checkedAt: number; readonly discovery: OAuthDiscovery }>
+>(new Map());
+
+const cancelDeviceSignInFiber = Effect.gen(function* () {
+  const fiber = yield* Ref.getAndSet(deviceSignInFiberRef, null);
+  if (fiber !== null) {
+    yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+  }
+});
+
+const cachedDiscoverOAuth = (url: string) =>
+  Effect.gen(function* () {
+    const trimmed = url.trim();
+    if (!trimmed) return { supported: false } satisfies OAuthDiscovery;
+    let origin = "";
+    try {
+      origin = new URL(trimmed).origin;
+    } catch {
+      return { supported: false } satisfies OAuthDiscovery;
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const cached = (yield* Ref.get(oauthDiscoveryCacheRef)).get(origin);
+    if (cached && now - cached.checkedAt < OAUTH_DISCOVERY_CACHE_MS) {
+      return cached.discovery;
+    }
+    const discovery = yield* discoverOAuth(trimmed);
+    yield* Ref.update(oauthDiscoveryCacheRef, (map) => {
+      const next = new Map(map);
+      next.set(origin, { checkedAt: now, discovery });
+      return next;
+    });
+    return discovery;
+  });
 
 const updateOwnedGroup = (active: boolean) =>
   Effect.gen(function* () {
@@ -98,7 +155,9 @@ const setReadyIndicators = Effect.gen(function* () {
       ? "live"
       : yield* settingsStore.getSettings().pipe(
           Effect.map((settings) =>
-            settings.executorUrl && settings.executorApiKey ? ("error" as const) : ("off" as const),
+            settings.executorUrl && activeAuthMethod(settings) !== "none"
+              ? ("error" as const)
+              : ("off" as const),
           ),
           Effect.catch(() => Effect.succeed("off" as const)),
         );
@@ -192,7 +251,7 @@ const verifyExecutorAuth = Effect.gen(function* () {
   const settingsStore = yield* SettingsStore;
   const channel = yield* BrowserChannel;
   const http = yield* HttpFetch;
-  const settings = yield* settingsStore.getSettings();
+  let settings = yield* settingsStore.getSettings();
   if (!settings.executorUrl) {
     return {
       ok: false,
@@ -201,12 +260,49 @@ const verifyExecutorAuth = Effect.gen(function* () {
       error: "Set Executor base URL",
     } satisfies CredentialCheckResult;
   }
-  if (!settings.executorApiKey) {
+  const method = activeAuthMethod(settings);
+  if (method === "none") {
     return {
       ok: false,
       invalid: false,
       status: 0,
-      error: "Paste personal API key",
+      error: "Sign in with Executor or paste an API key",
+    } satisfies CredentialCheckResult;
+  }
+  if (method === "oauth" && settings.oauthRefreshToken) {
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      !settings.oauthAccessToken ||
+      (settings.oauthExpiresAt > 0 && settings.oauthExpiresAt <= now + 60_000)
+    ) {
+      const refreshed = yield* refreshOAuthToken(settings);
+      if (refreshed.ok) {
+        settings = yield* settingsStore.setSettings({
+          authMethod: "oauth",
+          oauthAccessToken: refreshed.accessToken,
+          oauthRefreshToken: refreshed.refreshToken,
+          oauthExpiresAt: refreshed.expiresAt,
+        });
+      } else if (refreshed.invalid) {
+        yield* settingsStore.setSettings({ registeredAt: 0 }).pipe(Effect.ignore);
+        yield* channel.stop();
+        yield* setReadyIndicators;
+        return {
+          ok: false,
+          invalid: true,
+          status: 401,
+          error: refreshed.error,
+        } satisfies CredentialCheckResult;
+      }
+    }
+  }
+  const bearer = activeBearerToken(settings);
+  if (!bearer) {
+    return {
+      ok: false,
+      invalid: false,
+      status: 0,
+      error: "Sign in with Executor or paste an API key",
     } satisfies CredentialCheckResult;
   }
   const url = `${settings.executorUrl.replace(/\/$/, "")}${BRIDGE_PROBE_PATH}`;
@@ -214,8 +310,9 @@ const verifyExecutorAuth = Effect.gen(function* () {
     .fetch(url, {
       method: "GET",
       cache: "no-store",
+      credentials: "omit",
       headers: {
-        authorization: `Bearer ${settings.executorApiKey}`,
+        authorization: `Bearer ${bearer}`,
         accept: "application/json",
       },
     })
@@ -226,7 +323,17 @@ const verifyExecutorAuth = Effect.gen(function* () {
           catch: () => "",
         }).pipe(
           Effect.catch(() => Effect.succeed("")),
-          Effect.map((text) => interpretCredentialCheck(response.status, text)),
+          Effect.map((text) => {
+            const verdict = interpretCredentialCheck(response.status, text);
+            if (verdict.invalid && method === "oauth") {
+              return {
+                ...verdict,
+                error:
+                  "This sign-in only allows selected apps. Approve All apps on Executor, or use an API key.",
+              } satisfies CredentialCheckResult;
+            }
+            return verdict;
+          }),
         ),
       ),
       Effect.tap((verdict) =>
@@ -238,7 +345,11 @@ const verifyExecutorAuth = Effect.gen(function* () {
           } else if (verdict.ok) {
             yield* settingsStore.setSettings({ registeredAt: Date.now() }).pipe(Effect.ignore);
             yield* settingsStore
-              .pushActivity({ kind: "executor", message: "API key verified with Executor" })
+              .pushActivity({
+                kind: "executor",
+                message:
+                  method === "oauth" ? "Signed in with Executor" : "API key verified with Executor",
+              })
               .pipe(Effect.ignore);
             yield* startChannel;
           }
@@ -255,6 +366,16 @@ const verifyExecutorAuth = Effect.gen(function* () {
     );
 });
 
+const clearOAuthFields = {
+  oauthAccessToken: "",
+  oauthRefreshToken: "",
+  oauthExpiresAt: 0,
+  oauthClientId: "",
+  oauthTokenEndpoint: "",
+  oauthRevocationEndpoint: "",
+  oauthResource: "",
+} as const;
+
 const handleRequest = (request: RuntimeRequest) =>
   Match.value(request).pipe(
     Match.tagsExhaustive({
@@ -264,20 +385,28 @@ const handleRequest = (request: RuntimeRequest) =>
           const tools = yield* BrowserTools;
           const channel = yield* BrowserChannel;
           const runtime = yield* ChromeRuntime;
-          const [settings, tabs, channelStatus, access, accessState, activity] = yield* Effect.all([
-            settingsStore.getSettings(),
-            tools.listAgentTabs(),
-            channel.getStatus(),
-            accessAdvertisement,
-            getAccessState,
-            settingsStore.getActivity(),
-          ]);
+          const [settings, tabs, channelStatus, access, accessState, activity, deviceSignIn] =
+            yield* Effect.all([
+              settingsStore.getSettings(),
+              tools.listAgentTabs(),
+              channel.getStatus(),
+              accessAdvertisement,
+              getAccessState,
+              settingsStore.getActivity(),
+              Ref.get(deviceSignInRef),
+            ]);
           const executor: ProbeResult = settings.executorUrl
             ? yield* probeExecutor(settings.executorUrl)
             : { ok: false, verdict: "no-url", error: "No Executor URL" };
+          const oauth: OAuthDiscovery =
+            settings.executorUrl && executor.ok
+              ? yield* cachedDiscoverOAuth(settings.executorUrl)
+              : { supported: false };
           return {
             settings: redactSettings(settings),
             executor,
+            oauth,
+            deviceSignIn,
             channel: channelStatus,
             driveReady:
               channelStatus.mode === "reverse" && channelStatus.running && tabs.length > 0,
@@ -329,9 +458,19 @@ const handleRequest = (request: RuntimeRequest) =>
       SaveSecrets: ({ executorUrl, executorApiKey }) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
+          const hasNewKey = executorApiKey !== undefined && executorApiKey.length > 0;
+          if (hasNewKey) {
+            yield* cancelDeviceSignInFiber;
+            yield* Ref.set(deviceSignInRef, null);
+          }
           const patch = {
             ...(executorUrl !== undefined ? { executorUrl } : {}),
-            ...(executorApiKey !== undefined ? { executorApiKey } : {}),
+            ...(executorApiKey !== undefined
+              ? {
+                  executorApiKey,
+                  ...(hasNewKey ? { authMethod: "api-key" as const, ...clearOAuthFields } : {}),
+                }
+              : {}),
           };
           const next = yield* settingsStore.setSettings(patch);
           return { ok: true as const, hasApiKey: next.executorApiKey.length > 0 };
@@ -340,9 +479,17 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
           const channel = yield* BrowserChannel;
+          yield* cancelDeviceSignInFiber;
+          yield* Ref.set(deviceSignInRef, null);
+          const current = yield* settingsStore.getSettings();
           yield* channel.stop({ notifyServer: true });
+          if (activeAuthMethod(current) === "oauth") {
+            yield* revokeOAuthToken(current).pipe(Effect.ignore);
+          }
           const next = yield* settingsStore.setSettings({
             executorApiKey: "",
+            authMethod: "none",
+            ...clearOAuthFields,
             registeredAt: 0,
           });
           yield* setReadyIndicators;
@@ -361,6 +508,139 @@ const handleRequest = (request: RuntimeRequest) =>
           const probe = yield* probeExecutor(url || settings.executorUrl);
           if (probe.ok) yield* rememberExecutorUrl(probe.url);
           return probe;
+        }),
+      DiscoverOAuth: ({ url }) => cachedDiscoverOAuth(url),
+      StartDeviceSignIn: ({ executorUrl }) =>
+        Effect.gen(function* () {
+          const settingsStore = yield* SettingsStore;
+          const targetUrl = executorUrl.trim();
+          yield* cancelDeviceSignInFiber;
+          yield* Ref.set(deviceSignInRef, null);
+
+          const discovery = yield* discoverOAuth(targetUrl);
+          if (!discovery.supported) {
+            return {
+              ok: false as const,
+              error: "This Executor does not offer browser sign-in. Paste an API key instead.",
+            };
+          }
+          const start = yield* startDeviceAuthorization(discovery);
+          if (!start.ok) {
+            return { ok: false as const, error: start.error };
+          }
+          const { started } = start;
+          yield* settingsStore.setSettings({ executorUrl: targetUrl }).pipe(Effect.ignore);
+          yield* rememberExecutorUrl(targetUrl);
+
+          const pendingState: DeviceSignInState = {
+            status: "pending",
+            executorUrl: targetUrl,
+            userCode: started.userCode,
+            verificationUri: started.verificationUri,
+            ...(started.verificationUriComplete
+              ? { verificationUriComplete: started.verificationUriComplete }
+              : {}),
+            expiresAt: started.expiresAt,
+          };
+          yield* Ref.set(deviceSignInRef, pendingState);
+
+          const approvalUrl = started.verificationUriComplete ?? started.verificationUri;
+          yield* Effect.tryPromise({
+            try: () => chrome.tabs.create({ url: approvalUrl, active: true }),
+            catch: () => undefined,
+          }).pipe(Effect.ignore);
+
+          const pollFiber = yield* Effect.forkDetach(
+            Effect.gen(function* () {
+              let intervalSec = started.intervalSec;
+              while (true) {
+                yield* Effect.sleep(Duration.seconds(intervalSec));
+                const now = yield* Clock.currentTimeMillis;
+                if (now >= started.expiresAt) {
+                  yield* Ref.set(deviceSignInRef, {
+                    status: "error",
+                    executorUrl: targetUrl,
+                    error: "Sign-in code expired. Try again.",
+                  });
+                  return;
+                }
+                const outcome = yield* pollDeviceTokenOnce(started);
+                if (outcome.kind === "pending") continue;
+                if (outcome.kind === "slow_down") {
+                  intervalSec = Math.max(intervalSec + 5, outcome.retryAfterSec ?? intervalSec + 5);
+                  continue;
+                }
+                if (outcome.kind === "denied") {
+                  yield* Ref.set(deviceSignInRef, {
+                    status: "error",
+                    executorUrl: targetUrl,
+                    error: "Sign-in was denied in Executor.",
+                  });
+                  return;
+                }
+                if (outcome.kind === "expired") {
+                  yield* Ref.set(deviceSignInRef, {
+                    status: "error",
+                    executorUrl: targetUrl,
+                    error: "Sign-in code expired. Try again.",
+                  });
+                  return;
+                }
+                if (outcome.kind === "error") {
+                  yield* Ref.set(deviceSignInRef, {
+                    status: "error",
+                    executorUrl: targetUrl,
+                    error: outcome.message,
+                  });
+                  return;
+                }
+
+                yield* Ref.set(deviceSignInRef, {
+                  ...pendingState,
+                  status: "verifying" as const,
+                });
+                yield* settingsStore
+                  .setSettings({
+                    executorUrl: targetUrl,
+                    executorApiKey: "",
+                    authMethod: "oauth",
+                    oauthAccessToken: outcome.accessToken,
+                    oauthRefreshToken: outcome.refreshToken,
+                    oauthExpiresAt: outcome.expiresAt,
+                    oauthClientId: started.clientId,
+                    oauthTokenEndpoint: started.tokenEndpoint,
+                    oauthRevocationEndpoint: started.revocationEndpoint ?? "",
+                    oauthResource: started.resource,
+                  })
+                  .pipe(Effect.ignore);
+
+                const verdict = yield* verifyExecutorAuth;
+                if (verdict.ok) {
+                  yield* Ref.set(deviceSignInRef, null);
+                } else {
+                  if (verdict.invalid) {
+                    yield* settingsStore
+                      .setSettings({ authMethod: "none", ...clearOAuthFields })
+                      .pipe(Effect.ignore);
+                  }
+                  yield* Ref.set(deviceSignInRef, {
+                    status: "error",
+                    executorUrl: targetUrl,
+                    error: verdict.error || "Could not complete sign-in with Executor.",
+                  });
+                }
+                return;
+              }
+            }).pipe(Effect.ignore),
+          );
+          yield* Ref.set(deviceSignInFiberRef, pollFiber);
+          return { ok: true as const, state: pendingState };
+        }),
+      CancelDeviceSignIn: () =>
+        Effect.gen(function* () {
+          yield* cancelDeviceSignInFiber;
+          yield* Ref.set(deviceSignInRef, null);
+          return { ok: true as const };
         }),
       VerifyExecutorAuth: () => verifyExecutorAuth,
       StartControlSession: () =>
@@ -431,7 +711,7 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
         const settingsStore = yield* SettingsStore;
         const channel = yield* BrowserChannel;
         const settings = yield* settingsStore.getSettings();
-        if (settings.executorApiKey && settings.executorUrl) {
+        if (settings.executorUrl && activeAuthMethod(settings) !== "none") {
           const status = yield* channel.getStatus();
           if (
             !status.running ||
@@ -467,7 +747,7 @@ appRuntime
     Effect.gen(function* () {
       const settingsStore = yield* SettingsStore;
       const settings = yield* settingsStore.getSettings();
-      if (settings.executorApiKey && settings.executorUrl) {
+      if (settings.executorUrl && activeAuthMethod(settings) !== "none") {
         yield* startChannel;
       } else {
         yield* setReadyIndicators;

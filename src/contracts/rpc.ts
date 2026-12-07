@@ -12,6 +12,8 @@ import {
   ControlledTab,
   CredentialCheckResult,
   DetectResult,
+  DeviceSignInState,
+  OAuthDiscovery,
   ProbeResult,
 } from "./protocol.ts";
 import { RedactedSettings } from "./settings.ts";
@@ -19,6 +21,8 @@ import { RedactedSettings } from "./settings.ts";
 export const ExtensionStatus = Schema.Struct({
   settings: RedactedSettings,
   executor: ProbeResult,
+  oauth: OAuthDiscovery,
+  deviceSignIn: Schema.NullOr(DeviceSignInState),
   channel: ChannelStatus,
   driveReady: Schema.Boolean,
   access: AccessAdvertisement,
@@ -62,6 +66,15 @@ export const RuntimeRequest = Schema.Union([
     _tag: Schema.Literal("ProbeExecutor"),
     url: Schema.optionalKey(Schema.String),
   }),
+  Schema.Struct({
+    _tag: Schema.Literal("DiscoverOAuth"),
+    url: Schema.String,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("StartDeviceSignIn"),
+    executorUrl: Schema.String,
+  }),
+  Schema.Struct({ _tag: Schema.Literal("CancelDeviceSignIn") }),
   Schema.Struct({ _tag: Schema.Literal("VerifyExecutorAuth") }),
   Schema.Struct({ _tag: Schema.Literal("StartControlSession") }),
   Schema.Struct({ _tag: Schema.Literal("EndControlSession") }),
@@ -84,6 +97,11 @@ export interface RuntimeResponses {
   readonly DisconnectExecutor: { readonly ok: true; readonly hasApiKey: boolean };
   readonly DetectExecutor: DetectResult;
   readonly ProbeExecutor: ProbeResult;
+  readonly DiscoverOAuth: OAuthDiscovery;
+  readonly StartDeviceSignIn:
+    | { readonly ok: true; readonly state: DeviceSignInState }
+    | { readonly ok: false; readonly error: string };
+  readonly CancelDeviceSignIn: { readonly ok: true };
   readonly VerifyExecutorAuth: CredentialCheckResult;
   readonly StartControlSession: { readonly ok: true; readonly session: ControlSession };
   readonly EndControlSession: { readonly ok: true };

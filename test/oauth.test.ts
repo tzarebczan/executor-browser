@@ -1,0 +1,177 @@
+import { Effect } from "effect";
+import { describe, expect, test } from "vitest";
+import {
+  DEVICE_CODE_GRANT_TYPE,
+  OAUTH_SCOPE,
+  discoverOAuth,
+  pollDeviceTokenOnce,
+  refreshOAuthToken,
+  revokeOAuthToken,
+  startDeviceAuthorization,
+} from "../src/implementation/oauth.ts";
+import { makeFetchLayer } from "./helpers.ts";
+
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+describe("oauth device authorization and token lifecycle", () => {
+  test("discovers RFC 8628 device authorization with credentials omitted", async () => {
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const http = makeFetchLayer((url, init) => {
+      calls.push({ url, init });
+      if (url === "https://executor.example/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          registration_endpoint: "https://executor.example/api/auth/oauth2/register",
+          device_authorization_endpoint:
+            "https://executor.example/api/auth/oauth2/device-authorization",
+          token_endpoint: "https://executor.example/api/auth/oauth2/token",
+          revocation_endpoint: "https://executor.example/api/auth/oauth2/revoke",
+        });
+      }
+      if (url === "https://executor.example/.well-known/oauth-protected-resource/api") {
+        return jsonResponse({ resource: "https://executor.example/api" });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    const discovery = await Effect.runPromise(
+      discoverOAuth("https://executor.example/org/acme").pipe(Effect.provide(http)),
+    );
+
+    expect(discovery).toEqual({
+      supported: true,
+      registrationEndpoint: "https://executor.example/api/auth/oauth2/register",
+      deviceAuthorizationEndpoint: "https://executor.example/api/auth/oauth2/device-authorization",
+      tokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      revocationEndpoint: "https://executor.example/api/auth/oauth2/revoke",
+      resource: "https://executor.example/api",
+    });
+    expect(calls.every((call) => call.init?.credentials === "omit")).toBe(true);
+  });
+
+  test("returns supported: false when device_authorization_endpoint is absent (local server)", async () => {
+    const http = makeFetchLayer((url) => {
+      if (url === "http://127.0.0.1:4312/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          registration_endpoint: "http://127.0.0.1:4312/api/auth/oauth2/register",
+          token_endpoint: "http://127.0.0.1:4312/api/auth/oauth2/token",
+        });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    const discovery = await Effect.runPromise(
+      discoverOAuth("http://127.0.0.1:4312").pipe(Effect.provide(http)),
+    );
+    expect(discovery.supported).toBe(false);
+  });
+
+  test("registers public client, starts device flow, polls pending -> token, refreshes, and revokes", async () => {
+    let pollCount = 0;
+    const seen: Array<{ url: string; body: string; credentials: RequestCredentials | undefined }> =
+      [];
+    const http = makeFetchLayer((url, init) => {
+      seen.push({
+        url,
+        body: typeof init?.body === "string" ? init.body : "",
+        credentials: init?.credentials,
+      });
+      if (url.endsWith("/register")) {
+        return jsonResponse({ client_id: "cli_browser_1" });
+      }
+      if (url.endsWith("/device-authorization")) {
+        return jsonResponse({
+          device_code: "dev_code_1",
+          user_code: "BCDF-GHJK",
+          verification_uri: "https://executor.example/device",
+          verification_uri_complete: "https://executor.example/device?user_code=BCDF-GHJK",
+          expires_in: 600,
+          interval: 5,
+        });
+      }
+      if (url.endsWith("/token")) {
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes("grant_type=refresh_token")) {
+          return jsonResponse({
+            access_token: "at_rotated",
+            refresh_token: "rt_rotated",
+            expires_in: 3600,
+          });
+        }
+        pollCount += 1;
+        if (pollCount === 1) {
+          return jsonResponse({ error: "authorization_pending" }, 400);
+        }
+        return jsonResponse({
+          access_token: "at_initial",
+          refresh_token: "rt_initial",
+          expires_in: 3600,
+        });
+      }
+      if (url.endsWith("/revoke")) {
+        return jsonResponse({ ok: true });
+      }
+      return new Response("", { status: 404 });
+    });
+
+    const started = await Effect.runPromise(
+      startDeviceAuthorization({
+        supported: true,
+        registrationEndpoint: "https://executor.example/api/auth/oauth2/register",
+        deviceAuthorizationEndpoint:
+          "https://executor.example/api/auth/oauth2/device-authorization",
+        tokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+        revocationEndpoint: "https://executor.example/api/auth/oauth2/revoke",
+        resource: "https://executor.example/api",
+      }).pipe(Effect.provide(http)),
+    );
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+    expect(started.started.userCode).toBe("BCDF-GHJK");
+    expect(started.started.clientId).toBe("cli_browser_1");
+
+    const firstPoll = await Effect.runPromise(
+      pollDeviceTokenOnce(started.started).pipe(Effect.provide(http)),
+    );
+    expect(firstPoll).toEqual({ kind: "pending" });
+
+    const secondPoll = await Effect.runPromise(
+      pollDeviceTokenOnce(started.started).pipe(Effect.provide(http)),
+    );
+    expect(secondPoll.kind).toBe("token");
+    if (secondPoll.kind !== "token") return;
+    expect(secondPoll.accessToken).toBe("at_initial");
+    expect(secondPoll.refreshToken).toBe("rt_initial");
+
+    const refreshed = await Effect.runPromise(
+      refreshOAuthToken({
+        oauthRefreshToken: secondPoll.refreshToken,
+        oauthClientId: started.started.clientId,
+        oauthTokenEndpoint: started.started.tokenEndpoint,
+        oauthResource: started.started.resource,
+      }).pipe(Effect.provide(http)),
+    );
+    expect(refreshed.ok).toBe(true);
+    if (refreshed.ok) {
+      expect(refreshed.accessToken).toBe("at_rotated");
+      expect(refreshed.refreshToken).toBe("rt_rotated");
+    }
+
+    await Effect.runPromise(
+      revokeOAuthToken({
+        oauthAccessToken: "at_rotated",
+        oauthRefreshToken: "rt_rotated",
+        oauthClientId: "cli_browser_1",
+        oauthRevocationEndpoint: "https://executor.example/api/auth/oauth2/revoke",
+      }).pipe(Effect.provide(http)),
+    );
+
+    expect(seen.every((entry) => entry.credentials === "omit")).toBe(true);
+    expect(seen[0]?.body).toContain(DEVICE_CODE_GRANT_TYPE);
+    expect(seen[0]?.body).toContain(OAUTH_SCOPE);
+    expect(seen.some((entry) => entry.url.endsWith("/revoke"))).toBe(true);
+  });
+});
