@@ -569,7 +569,7 @@ describe("panel UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Sign in with Executor" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Switch to Executor sign-in" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Disconnect" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
     });
@@ -579,7 +579,7 @@ describe("panel UI", () => {
     expect(apiKeyDetails?.open).toBe(false);
 
     // Start OAuth device sign-in while already live on API key.
-    fireEvent.click(screen.getByRole("button", { name: "Sign in with Executor" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Executor sign-in" }));
     await waitFor(() => {
       expect(screen.getByText("WXYZ-1234")).toBeTruthy();
     });
@@ -600,7 +600,7 @@ describe("panel UI", () => {
 
     // Panel exits edit mode automatically and displays Executor sign-in.
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "Sign in with Executor" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Switch to Executor sign-in" })).toBeNull();
       expect(screen.getByText("Executor sign-in")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
     });

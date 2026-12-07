@@ -694,7 +694,7 @@ export function PanelApp({
                     aria-hidden
                   />
                 )}
-                <span className="flex flex-wrap items-baseline gap-x-1.5">
+                <span className="flex flex-wrap items-baseline gap-x-1.5 whitespace-nowrap">
                   <span>{glance.text}</span>
                   {live && settings?.authMethod && settings.authMethod !== "none" && (
                     <>
@@ -863,10 +863,17 @@ export function PanelApp({
                         className="w-full"
                         onClick={() => void handleSignIn()}
                       >
-                        Sign in with Executor
+                        {settings?.hasCredential &&
+                        executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl)
+                          ? settings.authMethod === "oauth"
+                            ? "Sign in again"
+                            : "Switch to Executor sign-in"
+                          : "Sign in with Executor"}
                       </Button>
                       <p className="text-[11px] text-muted-foreground">
-                        Approves in a browser tab with automatic token refresh. Choose All apps.
+                        {settings?.hasCredential && settings.authMethod === "oauth"
+                          ? "Replaces the current sign-in, for example to pick a different account or grant."
+                          : "Approves in a browser tab with automatic token refresh. Choose All apps."}
                       </p>
                     </div>
                   )}
