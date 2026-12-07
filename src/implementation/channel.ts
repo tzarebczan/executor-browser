@@ -25,7 +25,9 @@ import { SettingsStore } from "./settings-store.ts";
 
 const CAPABILITY_REFRESH_MS = 5_000;
 const DELETE_SESSION_TIMEOUT_MS = 2_000;
+const OPEN_SESSION_TIMEOUT_MS = 15_000;
 const POLL_FETCH_TIMEOUT_MS = 35_000;
+const POST_RESULT_TIMEOUT_MS = 20_000;
 const TOKEN_REFRESH_LEAD_MS = 60_000;
 const MAX_CONSECUTIVE_404_RECONNECTS = 3;
 
@@ -49,6 +51,15 @@ export interface UseStateEvent {
 }
 
 export type UseStateListener = (event: UseStateEvent) => Effect.Effect<void>;
+
+export type FreshSettingsOutcome =
+  | { readonly ok: true; readonly settings: ExtensionSettings }
+  | {
+      readonly ok: false;
+      readonly settings: ExtensionSettings;
+      readonly invalid: boolean;
+      readonly error: string;
+    };
 
 interface ChannelState {
   readonly running: boolean;
@@ -118,11 +129,38 @@ function formatForbiddenMessage(bodyText: string): string {
   return error || "Executor refused browser access (403).";
 }
 
-function readTextSafe(response: Response): Effect.Effect<string> {
-  return Effect.tryPromise({
-    try: () => response.text(),
-    catch: () => "",
-  }).pipe(Effect.catch(() => Effect.succeed("")));
+function decodeWireJobs(body: Record<string, unknown>): readonly WireJob[] {
+  const rawList: readonly unknown[] = Array.isArray(body.jobs)
+    ? body.jobs
+    : Array.isArray(body.items)
+      ? body.items
+      : body.job !== undefined
+        ? [body.job]
+        : [];
+  const valid: WireJob[] = [];
+  for (const item of rawList) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const rawArgs = record.args ?? record.arguments ?? record.params;
+    const args =
+      rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    valid.push({
+      ...(typeof record.id === "string" ? { id: record.id } : {}),
+      ...(typeof record.jobId === "string" ? { jobId: record.jobId } : {}),
+      ...(typeof record.tool === "string" ? { tool: record.tool } : {}),
+      ...(typeof record.name === "string" ? { name: record.name } : {}),
+      ...(typeof record.method === "string" ? { method: record.method } : {}),
+      args,
+      ...(record.caller !== null &&
+      typeof record.caller === "object" &&
+      !Array.isArray(record.caller)
+        ? { caller: record.caller as WireJob["caller"] }
+        : {}),
+    });
+  }
+  return valid;
 }
 
 function toPublicStatus(state: ChannelState): ChannelStatus {
@@ -150,6 +188,7 @@ export class BrowserChannel extends Context.Service<
     readonly start: (onUseState?: UseStateListener) => Effect.Effect<ChannelStatus>;
     readonly stop: (options?: { readonly notifyServer?: boolean }) => Effect.Effect<void>;
     readonly refreshAdvertisedAccess: () => Effect.Effect<boolean>;
+    readonly ensureFreshSettings: (force?: boolean) => Effect.Effect<FreshSettingsOutcome>;
   }
 >()("executor-browser/BrowserChannel") {}
 
@@ -170,7 +209,14 @@ export const BrowserChannelLive = Layer.effect(
     );
     const httpEnv = Layer.succeed(HttpFetch, http);
 
-    const ensureFreshSettings = (force = false) =>
+    const markAuthRejected = (credentialGeneration: number) =>
+      settingsStore
+        .setSettingsIfGeneration(credentialGeneration, {
+          authRejectedGeneration: credentialGeneration,
+        })
+        .pipe(Effect.ignore);
+
+    const ensureFreshSettings = (force = false): Effect.Effect<FreshSettingsOutcome> =>
       refreshLock.withPermits(1)(
         Effect.gen(function* () {
           const settings = yield* settingsStore.getSettings();
@@ -185,12 +231,20 @@ export const BrowserChannelLive = Layer.effect(
           if (!needsRefresh) {
             return { ok: true as const, settings };
           }
+          const snapshotGen = settings.credentialGeneration;
           const refreshed = yield* refreshOAuthToken(settings).pipe(Effect.provide(httpEnv));
           if (!refreshed.ok) {
             if (refreshed.invalid) {
               const cleared = yield* settingsStore
-                .setSettings(CLEAR_REVOKED_OAUTH)
-                .pipe(Effect.catch(() => Effect.succeed(settings)));
+                .setSettingsIfGeneration(snapshotGen, {
+                  ...CLEAR_REVOKED_OAUTH,
+                  credentialGeneration: snapshotGen + 1,
+                  authRejectedGeneration: -1,
+                })
+                .pipe(
+                  Effect.map((result) => result.settings),
+                  Effect.catch(() => Effect.succeed(settings)),
+                );
               return {
                 ok: false as const,
                 settings: cleared,
@@ -205,23 +259,63 @@ export const BrowserChannelLive = Layer.effect(
               error: refreshed.error,
             };
           }
-          const updated = yield* settingsStore.setSettings({
+          const saved = yield* settingsStore.setSettingsIfGeneration(snapshotGen, {
             authMethod: "oauth",
             credentialOrigin: settings.credentialOrigin || originOf(settings.executorUrl),
             oauthAccessToken: refreshed.accessToken,
             oauthRefreshToken: refreshed.refreshToken,
             oauthExpiresAt: refreshed.expiresAt,
           });
-          return { ok: true as const, settings: updated };
-        }),
+          if (!saved.applied) {
+            return {
+              ok: false as const,
+              settings: saved.settings,
+              invalid: false,
+              error: "Executor sign-in changed during refresh",
+            };
+          }
+          return { ok: true as const, settings: saved.settings };
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const fallback = yield* settingsStore
+                .getSettings()
+                .pipe(Effect.catch(() => Effect.die(error)));
+              return {
+                ok: false as const,
+                settings: fallback,
+                invalid: false,
+                error: error.message,
+              };
+            }),
+          ),
+        ),
       );
 
-    const fetchAbortable = (url: string, init: RequestInit = {}) =>
+    const fetchExchange = (url: string, init: RequestInit, timeoutMs: number) =>
       Effect.gen(function* () {
         const controller = new AbortController();
-        return yield* http
-          .fetch(url, { ...init, credentials: "omit", signal: controller.signal })
-          .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())));
+        const exchange = Effect.gen(function* () {
+          const response = yield* http.fetch(url, {
+            ...init,
+            credentials: "omit",
+            redirect: "error",
+            signal: controller.signal,
+          });
+          const text = yield* Effect.tryPromise({
+            try: () => response.text(),
+            catch: () => "",
+          }).pipe(Effect.catch(() => Effect.succeed("")));
+          return { response, text };
+        });
+        const settled = yield* exchange.pipe(
+          Effect.onInterrupt(() => Effect.sync(() => controller.abort())),
+          Effect.timeoutOption(Duration.millis(timeoutMs)),
+        );
+        if (Option.isNone(settled)) {
+          controller.abort();
+        }
+        return settled;
       });
 
     const getStatus = () => Ref.get(stateRef).pipe(Effect.map(toPublicStatus));
@@ -238,26 +332,24 @@ export const BrowserChannelLive = Layer.effect(
           const base = baseUrl(settings);
           if (!base || !activeBearerToken(settings)) return false;
           const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
-          const response = yield* fetchAbortable(
+          const settled = yield* fetchExchange(
             `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}`,
             {
               method: "PATCH",
               headers: authHeaders(settings),
               body: JSON.stringify({ capabilities: { ...BROWSER_TOOLS_META, access } }),
             },
+            CAPABILITY_REFRESH_MS,
           );
-          if (response.ok) {
+          if (Option.isSome(settled) && settled.value.response.ok) {
             const encoded = JSON.stringify(access);
             yield* Ref.update(stateRef, (state) =>
               state.sessionId === sessionId ? { ...state, advertisedAccess: encoded } : state,
             );
+            return true;
           }
-          return response.ok;
-        }).pipe(
-          Effect.timeoutOption(Duration.millis(CAPABILITY_REFRESH_MS)),
-          Effect.map(Option.getOrElse(() => false)),
-          Effect.catch(() => Effect.succeed(false)),
-        );
+          return false;
+        }).pipe(Effect.catch(() => Effect.succeed(false)));
         return yield* work;
       });
 
@@ -275,6 +367,7 @@ export const BrowserChannelLive = Layer.effect(
 
     const postResult = (
       boundOrigin: string,
+      boundCredentialGen: number,
       sessionId: string,
       jobId: string,
       result: Record<string, unknown>,
@@ -294,21 +387,30 @@ export const BrowserChannelLive = Layer.effect(
             break;
           }
           let settings = fresh.settings;
-          if (originOf(settings.executorUrl) !== boundOrigin || !activeBearerToken(settings)) {
+          if (
+            settings.credentialGeneration !== boundCredentialGen ||
+            originOf(settings.executorUrl) !== boundOrigin ||
+            !activeBearerToken(settings)
+          ) {
             lastError = "Executor connection changed before result was sent";
             break;
           }
           const base = baseUrl(settings);
           const sendOnce = (current: ExtensionSettings, body: unknown) =>
-            fetchAbortable(
+            fetchExchange(
               `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}/result`,
               {
                 method: "POST",
                 headers: authHeaders(current, { [JOB_ID_HEADER]: jobId }),
                 body: JSON.stringify(body),
               },
+              POST_RESULT_TIMEOUT_MS,
             ).pipe(
-              Effect.map((response) => ({ ok: true as const, response })),
+              Effect.map((maybe) =>
+                Option.isSome(maybe)
+                  ? { ok: true as const, response: maybe.value.response }
+                  : { ok: false as const, error: "Result upload timed out" },
+              ),
               Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
             );
 
@@ -325,7 +427,11 @@ export const BrowserChannelLive = Layer.effect(
             const forced = yield* ensureFreshSettings(true).pipe(
               Effect.catch(() => Effect.succeed(null)),
             );
-            if (forced?.ok && originOf(forced.settings.executorUrl) === boundOrigin) {
+            if (
+              forced?.ok &&
+              forced.settings.credentialGeneration === boundCredentialGen &&
+              originOf(forced.settings.executorUrl) === boundOrigin
+            ) {
               settings = forced.settings;
               outcome = yield* sendOnce(settings, { jobId, result: payload });
             }
@@ -363,6 +469,7 @@ export const BrowserChannelLive = Layer.effect(
       generation: number,
       initialSettings: ExtensionSettings,
       boundOrigin: string,
+      boundCredentialGen: number,
     ): Effect.Effect<
       | { readonly ok: true; readonly sessionId: string }
       | { readonly ok: false; readonly retryable: boolean }
@@ -377,28 +484,56 @@ export const BrowserChannelLive = Layer.effect(
         );
 
         const openRequest = (current: ExtensionSettings) =>
-          fetchAbortable(`${base}/api/browser-bridge/session`, {
-            method: "POST",
-            headers: authHeaders(current),
-            body: JSON.stringify({
-              kind: "chrome-extension",
-              transport: BRIDGE_TRANSPORT,
-              client: identity.client,
-              capabilities: { ...BROWSER_TOOLS_META, access },
-              connection: identity.connection,
-            }),
-          });
+          fetchExchange(
+            `${base}/api/browser-bridge/session`,
+            {
+              method: "POST",
+              headers: authHeaders(current),
+              body: JSON.stringify({
+                kind: "chrome-extension",
+                transport: BRIDGE_TRANSPORT,
+                client: identity.client,
+                capabilities: { ...BROWSER_TOOLS_META, access },
+                connection: identity.connection,
+              }),
+            },
+            OPEN_SESSION_TIMEOUT_MS,
+          );
 
-        let response = yield* openRequest(settings);
+        let maybeExchange = yield* openRequest(settings);
+        if (Option.isNone(maybeExchange)) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? { ...state, running: false, mode: "error", lastError: "Session open timed out" }
+              : state,
+          );
+          return { ok: false as const, retryable: true };
+        }
+        let { response, text } = maybeExchange.value;
+
         if (
           response.status === 401 &&
           activeAuthMethod(settings) === "oauth" &&
           settings.oauthRefreshToken
         ) {
           const retried = yield* ensureFreshSettings(true);
-          if (retried.ok && originOf(retried.settings.executorUrl) === boundOrigin) {
+          if (
+            retried.ok &&
+            retried.settings.credentialGeneration === boundCredentialGen &&
+            originOf(retried.settings.executorUrl) === boundOrigin
+          ) {
             settings = retried.settings;
-            response = yield* openRequest(settings);
+            maybeExchange = yield* openRequest(settings);
+            if (Option.isNone(maybeExchange)) {
+              yield* Ref.update(stateRef, (state): ChannelState =>
+                state.generation === generation
+                  ? { ...state, running: false, mode: "error", lastError: "Session open timed out" }
+                  : state,
+              );
+              return { ok: false as const, retryable: true };
+            }
+            response = maybeExchange.value.response;
+            text = maybeExchange.value.text;
           } else if (!retried.ok && retried.invalid) {
             yield* Ref.update(stateRef, (state): ChannelState =>
               state.generation === generation
@@ -439,7 +574,7 @@ export const BrowserChannelLive = Layer.effect(
         }
 
         if (response.status === 403) {
-          const text = yield* readTextSafe(response);
+          yield* markAuthRejected(boundCredentialGen);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -456,6 +591,7 @@ export const BrowserChannelLive = Layer.effect(
         }
 
         if (response.status === 401) {
+          yield* markAuthRejected(boundCredentialGen);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -475,7 +611,6 @@ export const BrowserChannelLive = Layer.effect(
         }
 
         if (!response.ok) {
-          const text = yield* readTextSafe(response);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -490,10 +625,15 @@ export const BrowserChannelLive = Layer.effect(
           return { ok: false as const, retryable: true };
         }
 
-        const payload = yield* Effect.tryPromise({
-          try: () => response.json() as Promise<Record<string, unknown>>,
-          catch: () => ({}) as Record<string, unknown>,
-        }).pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+        let payload: Record<string, unknown> = {};
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          payload = {};
+        }
 
         const rawId = payload.sessionId ?? payload.id ?? payload.session_id;
         const sessionId = typeof rawId === "string" && rawId ? rawId : null;
@@ -517,7 +657,7 @@ export const BrowserChannelLive = Layer.effect(
             : identity.connectionName;
         if (assignedConnection && assignedConnection !== settings.connectionName) {
           yield* settingsStore
-            .setSettings({ connectionName: assignedConnection })
+            .setSettingsIfGeneration(boundCredentialGen, { connectionName: assignedConnection })
             .pipe(Effect.ignore);
         }
 
@@ -572,6 +712,7 @@ export const BrowserChannelLive = Layer.effect(
       generation: number,
       initialSessionId: string,
       boundOrigin: string,
+      boundCredentialGen: number,
       onUseState?: UseStateListener,
     ) =>
       Effect.gen(function* () {
@@ -601,19 +742,24 @@ export const BrowserChannelLive = Layer.effect(
               return "continue" as const;
             }
             const settings = fresh.settings;
-            if (originOf(settings.executorUrl) !== boundOrigin || !activeBearerToken(settings)) {
+            if (
+              settings.credentialGeneration !== boundCredentialGen ||
+              originOf(settings.executorUrl) !== boundOrigin ||
+              !activeBearerToken(settings)
+            ) {
               return "break" as const;
             }
             const base = baseUrl(settings);
-            const maybeResponse = yield* fetchAbortable(
+            const maybeExchange = yield* fetchExchange(
               `${base}/api/browser-bridge/session/${encodeURIComponent(pollSessionId)}/jobs?waitMs=25000`,
               {
                 method: "GET",
                 headers: authHeaders(settings),
               },
-            ).pipe(Effect.timeoutOption(Duration.millis(POLL_FETCH_TIMEOUT_MS)));
+              POLL_FETCH_TIMEOUT_MS,
+            );
 
-            if (Option.isNone(maybeResponse)) {
+            if (Option.isNone(maybeExchange)) {
               yield* Ref.update(stateRef, (state) =>
                 state.generation === generation
                   ? { ...state, lastError: "Poll timed out; reconnecting" }
@@ -622,10 +768,10 @@ export const BrowserChannelLive = Layer.effect(
               yield* Effect.sleep(Duration.millis(1000));
               return "continue" as const;
             }
-            const response = maybeResponse.value;
+            const { response, text } = maybeExchange.value;
 
             if (response.status === 403) {
-              const text = yield* readTextSafe(response);
+              yield* markAuthRejected(boundCredentialGen);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {
@@ -665,6 +811,7 @@ export const BrowserChannelLive = Layer.effect(
                   return "break" as const;
                 }
               }
+              yield* markAuthRejected(boundCredentialGen);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {
@@ -695,6 +842,7 @@ export const BrowserChannelLive = Layer.effect(
                 );
                 if (
                   latest?.ok &&
+                  latest.settings.credentialGeneration === boundCredentialGen &&
                   originOf(latest.settings.executorUrl) === boundOrigin &&
                   activeBearerToken(latest.settings)
                 ) {
@@ -702,6 +850,7 @@ export const BrowserChannelLive = Layer.effect(
                     generation,
                     latest.settings,
                     boundOrigin,
+                    boundCredentialGen,
                   );
                   if (reopened.ok) {
                     pollSessionId = reopened.sessionId;
@@ -731,18 +880,17 @@ export const BrowserChannelLive = Layer.effect(
             refreshedFor401 = false;
             consecutive404s = 0;
 
-            const body = yield* Effect.tryPromise({
-              try: () => response.json() as Promise<Record<string, unknown>>,
-              catch: () => ({}) as Record<string, unknown>,
-            }).pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+            let body: Record<string, unknown> = {};
+            try {
+              const parsed: unknown = JSON.parse(text);
+              if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                body = parsed as Record<string, unknown>;
+              }
+            } catch {
+              body = {};
+            }
 
-            const jobs: readonly WireJob[] = Array.isArray(body.jobs)
-              ? (body.jobs as WireJob[])
-              : Array.isArray(body.items)
-                ? (body.items as WireJob[])
-                : body.job && typeof body.job === "object"
-                  ? [body.job as WireJob]
-                  : [];
+            const jobs = decodeWireJobs(body);
 
             const now = yield* Clock.currentTimeMillis;
             yield* Ref.update(stateRef, (state) =>
@@ -758,39 +906,53 @@ export const BrowserChannelLive = Layer.effect(
                 const loopState = yield* Ref.get(stateRef);
                 if (!loopState.running || loopState.generation !== generation) break;
 
-                const id = job.id ?? job.jobId ?? "";
-                const tool = job.tool ?? job.name ?? job.method ?? "";
-                const args = job.args ?? job.arguments ?? job.params ?? {};
-                const startedAt = yield* Clock.currentTimeMillis;
-                const activeUse = buildActiveUse(job.caller, tool, startedAt);
+                yield* Effect.gen(function* () {
+                  const id = job.id ?? job.jobId ?? "";
+                  const tool = job.tool ?? job.name ?? job.method ?? "";
+                  const args = job.args ?? {};
+                  const startedAt = yield* Clock.currentTimeMillis;
+                  const activeUse = buildActiveUse(job.caller, tool, startedAt);
 
-                yield* Ref.update(stateRef, (state) =>
-                  state.generation === generation ? { ...state, activeUse } : state,
-                );
-                if (onUseState) {
-                  yield* onUseState({ active: true, activeUse }).pipe(Effect.ignore);
-                }
+                  yield* Ref.update(stateRef, (state) =>
+                    state.generation === generation ? { ...state, activeUse } : state,
+                  );
+                  if (onUseState) {
+                    yield* onUseState({ active: true, activeUse }).pipe(Effect.ignore);
+                  }
 
-                let result = yield* browserTools.runBrowserTool(tool, args);
-                const delivery = yield* postResult(boundOrigin, pollSessionId, id, result).pipe(
-                  Effect.as<Error | null>(null),
-                  Effect.catch((error) => Effect.succeed(error)),
-                );
-                if (delivery !== null) {
-                  result = { ok: false, error: `Could not return result: ${delivery.message}` };
-                }
+                  let result = yield* browserTools.runBrowserTool(tool, args);
+                  const delivery = yield* postResult(
+                    boundOrigin,
+                    boundCredentialGen,
+                    pollSessionId,
+                    id,
+                    result,
+                  ).pipe(
+                    Effect.as<Error | null>(null),
+                    Effect.catch((error) => Effect.succeed(error)),
+                  );
+                  if (delivery !== null) {
+                    result = { ok: false, error: `Could not return result: ${delivery.message}` };
+                  }
 
-                const endedAt = yield* Clock.currentTimeMillis;
-                const entry = browserActivityEntry(job, result, startedAt, endedAt);
-                yield* Ref.update(stateRef, (state) =>
-                  state.generation === generation
-                    ? { ...state, lastUse: entry, activeUse: null }
-                    : state,
+                  const endedAt = yield* Clock.currentTimeMillis;
+                  const entry = browserActivityEntry(job, result, startedAt, endedAt);
+                  yield* Ref.update(stateRef, (state) =>
+                    state.generation === generation
+                      ? { ...state, lastUse: entry, activeUse: null }
+                      : state,
+                  );
+                  yield* settingsStore.pushActivity(entry).pipe(Effect.ignore);
+                  if (onUseState) {
+                    yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
+                  }
+                }).pipe(
+                  Effect.catch(() =>
+                    Ref.update(stateRef, (state) =>
+                      state.generation === generation ? { ...state, activeUse: null } : state,
+                    ),
+                  ),
                 );
-                yield* settingsStore.pushActivity(entry).pipe(Effect.ignore);
-                if (onUseState) {
-                  yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
-                }
               }
               return "continue" as const;
             }).pipe(
@@ -857,13 +1019,14 @@ export const BrowserChannelLive = Layer.effect(
             .pipe(Effect.catch(() => Effect.succeed(null)));
           const base = settings ? baseUrl(settings) : "";
           if (settings && base && activeBearerToken(settings)) {
-            yield* fetchAbortable(
+            yield* fetchExchange(
               `${base}/api/browser-bridge/session/${encodeURIComponent(previous.sessionId)}`,
               {
                 method: "DELETE",
                 headers: authHeaders(settings),
               },
-            ).pipe(Effect.timeoutOption(Duration.millis(DELETE_SESSION_TIMEOUT_MS)), Effect.ignore);
+              DELETE_SESSION_TIMEOUT_MS,
+            ).pipe(Effect.ignore);
           }
         }
       });
@@ -914,11 +1077,17 @@ export const BrowserChannelLive = Layer.effect(
           );
           return yield* getStatus();
         }
+        const boundCredentialGen = initialSettings.credentialGeneration;
 
-        const opened = yield* openRemoteSession(generation, initialSettings, boundOrigin);
+        const opened = yield* openRemoteSession(
+          generation,
+          initialSettings,
+          boundOrigin,
+          boundCredentialGen,
+        );
         if (opened.ok) {
           const fiber = yield* Effect.forkDetach(
-            runPollLoop(generation, opened.sessionId, boundOrigin, onUseState),
+            runPollLoop(generation, opened.sessionId, boundOrigin, boundCredentialGen, onUseState),
           );
           yield* Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, pollFiber: fiber } : state,
@@ -933,6 +1102,7 @@ export const BrowserChannelLive = Layer.effect(
       start,
       stop,
       refreshAdvertisedAccess,
+      ensureFreshSettings,
     };
   }),
 );

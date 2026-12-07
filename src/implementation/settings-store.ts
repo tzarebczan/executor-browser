@@ -69,9 +69,19 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
     executorApiKey.length > 0 || oauthAccessToken.length > 0 || oauthRefreshToken.length > 0;
   const rawCredentialOrigin = typeof raw.credentialOrigin === "string" ? raw.credentialOrigin : "";
   const credentialOrigin = hasStoredSecret ? rawCredentialOrigin || originOf(executorUrl) : "";
+  const credentialGeneration =
+    typeof raw.credentialGeneration === "number" && Number.isFinite(raw.credentialGeneration)
+      ? raw.credentialGeneration
+      : SETTINGS_DEFAULTS.credentialGeneration;
+  const authRejectedGeneration =
+    typeof raw.authRejectedGeneration === "number" && Number.isFinite(raw.authRejectedGeneration)
+      ? raw.authRejectedGeneration
+      : SETTINGS_DEFAULTS.authRejectedGeneration;
   return {
     executorUrl,
     credentialOrigin,
+    credentialGeneration,
+    authRejectedGeneration,
     executorApiKey,
     authMethod,
     oauthAccessToken,
@@ -128,6 +138,13 @@ export class SettingsStore extends Context.Service<
     readonly setSettings: (
       partial: SettingsPatch,
     ) => Effect.Effect<ExtensionSettings, ChromeApiError>;
+    readonly setSettingsIfGeneration: (
+      expectedGeneration: number,
+      partial: SettingsPatch,
+    ) => Effect.Effect<
+      { readonly applied: boolean; readonly settings: ExtensionSettings },
+      ChromeApiError
+    >;
     readonly getActivity: () => Effect.Effect<readonly ActivityEntry[], ChromeApiError>;
     readonly pushActivity: (
       entry: Partial<ActivityEntry> & { readonly kind: string; readonly message: string },
@@ -188,12 +205,39 @@ export const SettingsStoreLive = Layer.effect(
           const merged: Record<string, unknown> = {
             ...raw,
             credentialOrigin: existing.credentialOrigin,
+            credentialGeneration: existing.credentialGeneration,
+            authRejectedGeneration: existing.authRejectedGeneration,
             ...patchRecord,
           };
           delete merged.activity;
           const next = hydrateSettings(merged, cdpMode);
           yield* storage.set({ [SETTINGS_KEY]: next });
           return next;
+        }),
+      );
+
+    const setSettingsIfGeneration = (expectedGeneration: number, partial: SettingsPatch) =>
+      settingsLock.withPermits(1)(
+        Effect.gen(function* () {
+          const raw = yield* readRawSettings;
+          const existing = hydrateSettings(raw, normalizeCdpMode(raw));
+          if (existing.credentialGeneration !== expectedGeneration) {
+            return { applied: false as const, settings: existing };
+          }
+          const patchRecord: Record<string, unknown> = { ...partial };
+          delete patchRecord.activity;
+          const cdpMode = resolveCdpMode(raw, patchRecord);
+          const merged: Record<string, unknown> = {
+            ...raw,
+            credentialOrigin: existing.credentialOrigin,
+            credentialGeneration: existing.credentialGeneration,
+            authRejectedGeneration: existing.authRejectedGeneration,
+            ...patchRecord,
+          };
+          delete merged.activity;
+          const next = hydrateSettings(merged, cdpMode);
+          yield* storage.set({ [SETTINGS_KEY]: next });
+          return { applied: true as const, settings: next };
         }),
       );
 
@@ -256,6 +300,7 @@ export const SettingsStoreLive = Layer.effect(
     return {
       getSettings,
       setSettings,
+      setSettingsIfGeneration,
       getActivity,
       pushActivity,
       clearActivity,

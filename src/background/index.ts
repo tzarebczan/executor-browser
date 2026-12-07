@@ -56,7 +56,6 @@ import {
 import {
   discoverOAuth,
   pollDeviceTokenOnce,
-  refreshOAuthToken,
   revokeOAuthToken,
   startDeviceAuthorization,
   type StartedDeviceAuthorization,
@@ -67,6 +66,7 @@ const REMEMBERED_LIMIT = 5;
 const OAUTH_DISCOVERY_OK_CACHE_MS = 60_000;
 const OAUTH_DISCOVERY_FAIL_CACHE_MS = 3_000;
 const PROBE_CACHE_MS = 10_000;
+const PROBE_BEARER_TIMEOUT_MS = 10_000;
 const DEVICE_SIGNIN_SESSION_KEY = "executorPendingDeviceSignIn";
 
 interface PersistedDeviceSignIn {
@@ -329,35 +329,49 @@ const probeBearer = (executorUrl: string, bearer: string) =>
   Effect.gen(function* () {
     const http = yield* HttpFetch;
     const url = `${executorUrl.trim().replace(/\/$/, "")}${BRIDGE_PROBE_PATH}`;
-    return yield* http
-      .fetch(url, {
+    const controller = new AbortController();
+    const exchange = Effect.gen(function* () {
+      const response = yield* http.fetch(url, {
         method: "GET",
         cache: "no-store",
         credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
         headers: {
           authorization: `Bearer ${bearer}`,
           accept: "application/json",
         },
-      })
-      .pipe(
-        Effect.flatMap((response) =>
-          Effect.tryPromise({
-            try: () => response.text(),
-            catch: () => "",
-          }).pipe(
-            Effect.catch(() => Effect.succeed("")),
-            Effect.map((text) => interpretCredentialCheck(response.status, text)),
-          ),
-        ),
-        Effect.catch((error) =>
-          Effect.succeed({
+      });
+      const text = yield* Effect.tryPromise({
+        try: () => response.text(),
+        catch: () => "",
+      }).pipe(Effect.catch(() => Effect.succeed("")));
+      return interpretCredentialCheck(response.status, text);
+    });
+    const settled = yield* exchange.pipe(
+      Effect.onInterrupt(() => Effect.sync(() => controller.abort())),
+      Effect.timeoutOption(Duration.millis(PROBE_BEARER_TIMEOUT_MS)),
+      Effect.catch((error) =>
+        Effect.succeed(
+          Option.some({
             ok: false,
             invalid: false,
             status: 0,
             error: error.message,
           } satisfies CredentialCheckResult),
         ),
-      );
+      ),
+    );
+    if (Option.isNone(settled)) {
+      controller.abort();
+      return {
+        ok: false,
+        invalid: false,
+        status: 0,
+        error: "Credential verification timed out.",
+      } satisfies CredentialCheckResult;
+    }
+    return settled.value;
   });
 
 const clearCurrentCredentials = Effect.gen(function* () {
@@ -374,6 +388,8 @@ const clearCurrentCredentials = Effect.gen(function* () {
     executorApiKey: "",
     authMethod: "none",
     credentialOrigin: "",
+    credentialGeneration: current.credentialGeneration + 1,
+    authRejectedGeneration: -1,
     ...clearOAuthFields,
     registeredAt: 0,
   });
@@ -382,8 +398,8 @@ const clearCurrentCredentials = Effect.gen(function* () {
 const verifyExecutorAuth = Effect.gen(function* () {
   const settingsStore = yield* SettingsStore;
   const channel = yield* BrowserChannel;
-  let settings = yield* settingsStore.getSettings();
-  if (!settings.executorUrl) {
+  const initial = yield* settingsStore.getSettings();
+  if (!initial.executorUrl) {
     return {
       ok: false,
       invalid: false,
@@ -391,7 +407,7 @@ const verifyExecutorAuth = Effect.gen(function* () {
       error: "Set Executor base URL",
     } satisfies CredentialCheckResult;
   }
-  const method = activeAuthMethod(settings);
+  const method = activeAuthMethod(initial);
   if (method === "none") {
     return {
       ok: false,
@@ -400,40 +416,32 @@ const verifyExecutorAuth = Effect.gen(function* () {
       error: "Sign in with Executor or paste an API key",
     } satisfies CredentialCheckResult;
   }
-  if (method === "oauth" && settings.oauthRefreshToken) {
-    const now = yield* Clock.currentTimeMillis;
-    if (
-      !settings.oauthAccessToken ||
-      (settings.oauthExpiresAt > 0 && settings.oauthExpiresAt <= now + 60_000)
-    ) {
-      const refreshed = yield* refreshOAuthToken(settings);
-      if (refreshed.ok) {
-        settings = yield* settingsStore.setSettings({
-          authMethod: "oauth",
-          credentialOrigin: settings.credentialOrigin || originOf(settings.executorUrl),
-          oauthAccessToken: refreshed.accessToken,
-          oauthRefreshToken: refreshed.refreshToken,
-          oauthExpiresAt: refreshed.expiresAt,
-        });
-      } else if (refreshed.invalid) {
-        yield* settingsStore
-          .setSettings({
-            authMethod: "none",
-            credentialOrigin: "",
-            ...clearOAuthFields,
-            registeredAt: 0,
-          })
-          .pipe(Effect.ignore);
-        yield* channel.stop();
-        yield* setReadyIndicators;
-        return {
-          ok: false,
-          invalid: true,
-          status: 401,
-          error: refreshed.error,
-        } satisfies CredentialCheckResult;
-      }
+  const snapshotGen = initial.credentialGeneration;
+  yield* settingsStore
+    .setSettingsIfGeneration(snapshotGen, { authRejectedGeneration: -1 })
+    .pipe(Effect.ignore);
+
+  const fresh = yield* channel.ensureFreshSettings(false);
+  if (!fresh.ok) {
+    if (fresh.invalid) {
+      yield* channel.stop();
+      yield* setReadyIndicators;
     }
+    return {
+      ok: false,
+      invalid: fresh.invalid,
+      status: fresh.invalid ? 401 : 0,
+      error: fresh.error,
+    } satisfies CredentialCheckResult;
+  }
+  let settings = fresh.settings;
+  if (settings.credentialGeneration !== snapshotGen) {
+    return {
+      ok: false,
+      invalid: false,
+      status: 0,
+      error: "Executor connection changed while verifying.",
+    } satisfies CredentialCheckResult;
   }
   let bearer = activeBearerToken(settings);
   if (!bearer) {
@@ -446,28 +454,14 @@ const verifyExecutorAuth = Effect.gen(function* () {
   }
   let verdict = yield* probeBearer(settings.executorUrl, bearer);
   if (verdict.status === 401 && method === "oauth" && settings.oauthRefreshToken) {
-    const forced = yield* refreshOAuthToken(settings);
-    if (forced.ok) {
-      settings = yield* settingsStore.setSettings({
-        authMethod: "oauth",
-        credentialOrigin: settings.credentialOrigin || originOf(settings.executorUrl),
-        oauthAccessToken: forced.accessToken,
-        oauthRefreshToken: forced.refreshToken,
-        oauthExpiresAt: forced.expiresAt,
-      });
+    const forced = yield* channel.ensureFreshSettings(true);
+    if (forced.ok && forced.settings.credentialGeneration === snapshotGen) {
+      settings = forced.settings;
       bearer = activeBearerToken(settings);
       if (bearer) {
         verdict = yield* probeBearer(settings.executorUrl, bearer);
       }
-    } else if (forced.invalid) {
-      yield* settingsStore
-        .setSettings({
-          authMethod: "none",
-          credentialOrigin: "",
-          ...clearOAuthFields,
-          registeredAt: 0,
-        })
-        .pipe(Effect.ignore);
+    } else if (!forced.ok && forced.invalid) {
       yield* channel.stop();
       yield* setReadyIndicators;
       return {
@@ -478,24 +472,44 @@ const verifyExecutorAuth = Effect.gen(function* () {
       } satisfies CredentialCheckResult;
     }
   }
+
+  const latest = yield* settingsStore.getSettings();
+  if (latest.credentialGeneration !== snapshotGen) {
+    return {
+      ok: false,
+      invalid: false,
+      status: 0,
+      error: "Executor connection changed while verifying.",
+    } satisfies CredentialCheckResult;
+  }
+
   if (verdict.invalid) {
-    yield* settingsStore.setSettings({ registeredAt: 0 }).pipe(Effect.ignore);
+    yield* settingsStore
+      .setSettingsIfGeneration(snapshotGen, {
+        registeredAt: 0,
+        authRejectedGeneration: snapshotGen,
+      })
+      .pipe(Effect.ignore);
     yield* channel.stop();
     yield* setReadyIndicators;
   } else if (verdict.ok) {
-    yield* settingsStore
-      .setSettings({
+    const saved = yield* settingsStore
+      .setSettingsIfGeneration(snapshotGen, {
         registeredAt: yield* Clock.currentTimeMillis,
         credentialOrigin: originOf(settings.executorUrl),
+        authRejectedGeneration: -1,
       })
-      .pipe(Effect.ignore);
-    yield* settingsStore
-      .pushActivity({
-        kind: "executor",
-        message: method === "oauth" ? "Signed in with Executor" : "API key verified with Executor",
-      })
-      .pipe(Effect.ignore);
-    yield* startChannel;
+      .pipe(Effect.catch(() => Effect.succeed({ applied: false as const, settings })));
+    if (saved.applied) {
+      yield* settingsStore
+        .pushActivity({
+          kind: "executor",
+          message:
+            method === "oauth" ? "Signed in with Executor" : "API key verified with Executor",
+        })
+        .pipe(Effect.ignore);
+      yield* startChannel;
+    }
   }
   return verdict;
 });
@@ -558,71 +572,77 @@ const runDevicePollFiber = (
         return;
       }
 
-      yield* Ref.set(deviceSignInRef, {
-        ...pendingState,
-        status: "verifying" as const,
-      });
+      const candidateRevocation = {
+        oauthAccessToken: outcome.accessToken,
+        oauthRefreshToken: outcome.refreshToken,
+        oauthClientId: started.clientId,
+        oauthRevocationEndpoint: started.revocationEndpoint ?? "",
+      };
 
-      const verdict = yield* probeBearer(targetUrl, outcome.accessToken);
-      if ((yield* Ref.get(deviceSignInGenRef)) !== generation) {
-        yield* revokeOAuthToken({
-          oauthAccessToken: outcome.accessToken,
-          oauthRefreshToken: outcome.refreshToken,
-          oauthClientId: started.clientId,
-          oauthRevocationEndpoint: started.revocationEndpoint ?? "",
-        }).pipe(Effect.ignore);
-        return;
-      }
+      let committed = false;
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          yield* Ref.set(deviceSignInRef, {
+            ...pendingState,
+            status: "verifying" as const,
+          });
 
-      if (!verdict.ok) {
-        yield* revokeOAuthToken({
-          oauthAccessToken: outcome.accessToken,
-          oauthRefreshToken: outcome.refreshToken,
-          oauthClientId: started.clientId,
-          oauthRevocationEndpoint: started.revocationEndpoint ?? "",
-        }).pipe(Effect.ignore);
-        yield* Ref.set(deviceSignInRef, {
-          status: "error",
-          executorUrl: targetUrl,
-          error: verdict.error || "Could not complete sign-in with Executor.",
-        });
-        yield* writeSessionDeviceSignIn(null);
-        return;
-      }
+          const verdict = yield* restore(probeBearer(targetUrl, outcome.accessToken));
+          if ((yield* Ref.get(deviceSignInGenRef)) !== generation) return;
 
-      const previous = yield* settingsStore.getSettings();
-      yield* channel.stop({ notifyServer: true });
-      if (activeAuthMethod(previous) === "oauth") {
-        yield* revokeOAuthToken(previous).pipe(Effect.ignore);
-      }
+          if (!verdict.ok) {
+            yield* Ref.set(deviceSignInRef, {
+              status: "error",
+              executorUrl: targetUrl,
+              error: verdict.error || "Could not complete sign-in with Executor.",
+            });
+            yield* writeSessionDeviceSignIn(null);
+            return;
+          }
 
-      const signedInAt = yield* Clock.currentTimeMillis;
-      yield* settingsStore
-        .setSettings({
-          executorUrl: targetUrl,
-          credentialOrigin: originOf(targetUrl),
-          executorApiKey: "",
-          authMethod: "oauth",
-          oauthAccessToken: outcome.accessToken,
-          oauthRefreshToken: outcome.refreshToken,
-          oauthExpiresAt: outcome.expiresAt,
-          oauthClientId: started.clientId,
-          oauthTokenEndpoint: started.tokenEndpoint,
-          oauthRevocationEndpoint: started.revocationEndpoint ?? "",
-          oauthResource: started.resource,
-          registeredAt: signedInAt,
-        })
-        .pipe(Effect.ignore);
-      yield* rememberExecutorUrl(targetUrl);
-      yield* settingsStore
-        .pushActivity({
-          kind: "executor",
-          message: "Signed in with Executor",
-        })
-        .pipe(Effect.ignore);
-      yield* Ref.set(deviceSignInRef, null);
-      yield* writeSessionDeviceSignIn(null);
-      yield* startChannel;
+          const previous = yield* settingsStore.getSettings();
+          yield* channel.stop({ notifyServer: true });
+          if (activeAuthMethod(previous) === "oauth") {
+            yield* revokeOAuthToken(previous).pipe(Effect.ignore);
+          }
+
+          const signedInAt = yield* Clock.currentTimeMillis;
+          yield* settingsStore.setSettings({
+            executorUrl: targetUrl,
+            credentialOrigin: originOf(targetUrl),
+            credentialGeneration: previous.credentialGeneration + 1,
+            authRejectedGeneration: -1,
+            executorApiKey: "",
+            authMethod: "oauth",
+            oauthAccessToken: outcome.accessToken,
+            oauthRefreshToken: outcome.refreshToken,
+            oauthExpiresAt: outcome.expiresAt,
+            oauthClientId: started.clientId,
+            oauthTokenEndpoint: started.tokenEndpoint,
+            oauthRevocationEndpoint: started.revocationEndpoint ?? "",
+            oauthResource: started.resource,
+            registeredAt: signedInAt,
+          });
+          committed = true;
+
+          yield* rememberExecutorUrl(targetUrl);
+          yield* settingsStore
+            .pushActivity({
+              kind: "executor",
+              message: "Signed in with Executor",
+            })
+            .pipe(Effect.ignore);
+          yield* Ref.set(deviceSignInRef, null);
+          yield* writeSessionDeviceSignIn(null);
+          yield* startChannel;
+        }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            committed ? Effect.void : revokeOAuthToken(candidateRevocation).pipe(Effect.ignore),
+          ),
+        ),
+      );
       return;
     }
   }).pipe(Effect.ignore);
@@ -699,7 +719,13 @@ const handleRequest = (request: RuntimeRequest) =>
           const next = yield* settingsStore.setSettings(
             labelChanged ? { ...patch, connectionName: "" } : patch,
           );
-          if (next.cdpMode === "off" && current.cdpMode !== "off") {
+          if (
+            next.cdpMode === "off" ||
+            next.cdpMode !== current.cdpMode ||
+            next.accessMode !== current.accessMode ||
+            next.fullAccess !== current.fullAccess ||
+            JSON.stringify(next.allowedHosts) !== JSON.stringify(current.allowedHosts)
+          ) {
             yield* tools.detachAll();
           }
           if (labelChanged) {
@@ -730,12 +756,15 @@ const handleRequest = (request: RuntimeRequest) =>
           if (hasNewKey || originChanged) {
             yield* cancelDeviceSignIn;
           }
+          let latest = current;
           if (originChanged) {
-            yield* clearCurrentCredentials;
+            latest = yield* clearCurrentCredentials;
           } else if (hasNewKey && activeAuthMethod(current) === "oauth") {
             yield* revokeOAuthToken(current).pipe(Effect.ignore);
           }
 
+          const clearingApiKey =
+            executorApiKey !== undefined && !hasNewKey && activeAuthMethod(latest) === "api-key";
           const patch = {
             ...(executorUrl !== undefined ? { executorUrl } : {}),
             ...(executorApiKey !== undefined
@@ -745,9 +774,19 @@ const handleRequest = (request: RuntimeRequest) =>
                     ? {
                         authMethod: "api-key" as const,
                         credentialOrigin: nextOrigin,
+                        credentialGeneration: latest.credentialGeneration + 1,
+                        authRejectedGeneration: -1,
                         ...clearOAuthFields,
                       }
-                    : {}),
+                    : clearingApiKey
+                      ? {
+                          authMethod: "none" as const,
+                          credentialOrigin: "",
+                          credentialGeneration: latest.credentialGeneration + 1,
+                          authRejectedGeneration: -1,
+                          registeredAt: 0,
+                        }
+                      : {}),
                 }
               : {}),
           };
@@ -838,7 +877,10 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
           const channel = yield* BrowserChannel;
+          const tools = yield* BrowserTools;
+          yield* tools.detachAll();
           const session = yield* startControlSession("User");
+          chrome.alarms?.create("control-session-expire", { when: session.expiresAt });
           yield* settingsStore
             .pushActivity({
               kind: "session",
@@ -854,6 +896,7 @@ const handleRequest = (request: RuntimeRequest) =>
           const channel = yield* BrowserChannel;
           const tools = yield* BrowserTools;
           yield* endControlSession;
+          chrome.alarms?.clear("control-session-expire").catch(() => {});
           yield* tools.detachAll();
           yield* settingsStore
             .pushActivity({ kind: "session", message: "Control session ended" })
@@ -895,9 +938,50 @@ const handleRequest = (request: RuntimeRequest) =>
 
 chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  appRuntime
+    .runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        yield* tools.detachTab(tabId);
+      }).pipe(Effect.ignore),
+    )
+    .catch(() => {});
+});
+
+chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  appRuntime
+    .runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        if (!tools.hasAttachedTab(tabId)) return;
+        const allowed = yield* tools.checkTabScope(tab);
+        if (!allowed) {
+          yield* tools.detachTab(tabId);
+        } else if (changeInfo.url !== undefined) {
+          yield* tools.purgeTab(tabId);
+        }
+      }).pipe(Effect.ignore),
+    )
+    .catch(() => {});
+});
+
+chrome.tabs?.onDetached?.addListener((tabId) => {
+  appRuntime
+    .runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        if (tools.hasAttachedTab(tabId)) {
+          yield* tools.detachTab(tabId);
+        }
+      }).pipe(Effect.ignore),
+    )
+    .catch(() => {});
+});
+
 chrome.alarms?.create("bridge-keepalive", { periodInMinutes: 1 });
 chrome.alarms?.onAlarm.addListener((alarm) => {
-  if (alarm.name !== "bridge-keepalive") return;
+  if (alarm.name !== "bridge-keepalive" && alarm.name !== "control-session-expire") return;
   appRuntime
     .runPromise(
       Effect.gen(function* () {
@@ -909,7 +993,11 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
           yield* tools.detachAll();
         }
         const settings = yield* settingsStore.getSettings();
-        if (settings.executorUrl && activeAuthMethod(settings) !== "none") {
+        if (
+          settings.executorUrl &&
+          activeAuthMethod(settings) !== "none" &&
+          settings.authRejectedGeneration !== settings.credentialGeneration
+        ) {
           const status = yield* channel.getStatus();
           if (status.authRejected) {
             yield* setReadyIndicators;
@@ -967,7 +1055,11 @@ appRuntime
       }
 
       const settings = yield* settingsStore.getSettings();
-      if (settings.executorUrl && activeAuthMethod(settings) !== "none") {
+      if (
+        settings.executorUrl &&
+        activeAuthMethod(settings) !== "none" &&
+        settings.authRejectedGeneration !== settings.credentialGeneration
+      ) {
         yield* startChannel;
       } else {
         yield* setReadyIndicators;

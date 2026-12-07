@@ -15,6 +15,19 @@ interface FakeTab {
   status?: string;
 }
 
+interface FakeDownloadItem {
+  id: number;
+  url: string;
+  finalUrl?: string;
+  filename: string;
+  state: string;
+  danger: string;
+  startTime: string;
+  endTime?: string;
+  bytesReceived: number;
+  totalBytes: number;
+}
+
 const state: {
   groupId: number | null;
   store: Record<string, unknown>;
@@ -26,6 +39,8 @@ const state: {
     args: unknown[];
   }) => Array<{ frameId?: number; result: unknown }>;
   captureDataUrl: string;
+  onCapture: (() => void) | null;
+  downloads: FakeDownloadItem[];
 } = {
   groupId: 11,
   store: {},
@@ -36,6 +51,8 @@ const state: {
     throw new Error("unexpected script execution");
   },
   captureDataUrl: "data:image/jpeg;base64,full-image-data",
+  onCapture: null,
+  downloads: [],
 };
 
 function installFakeChrome() {
@@ -53,8 +70,12 @@ function installFakeChrome() {
       async update() {},
     },
     tabs: {
-      async query() {
-        return [...state.tabs.values()];
+      async query(filter?: { active?: boolean; windowId?: number }) {
+        return [...state.tabs.values()].filter((tab) => {
+          if (filter?.active !== undefined && tab.active !== filter.active) return false;
+          if (filter?.windowId !== undefined && tab.windowId !== filter.windowId) return false;
+          return true;
+        });
       },
       async get(tabId: number) {
         const tab = state.tabs.get(tabId);
@@ -79,10 +100,18 @@ function installFakeChrome() {
       },
       async update(tabId: number, patch: Partial<FakeTab>) {
         const tab = state.tabs.get(tabId);
-        if (tab) Object.assign(tab, patch);
+        if (tab) {
+          if (patch.active) {
+            for (const other of state.tabs.values()) {
+              if (other.windowId === tab.windowId) other.active = false;
+            }
+          }
+          Object.assign(tab, patch);
+        }
         return tab;
       },
       async captureVisibleTab() {
+        state.onCapture?.();
         return state.captureDataUrl;
       },
       onUpdated: {
@@ -92,6 +121,11 @@ function installFakeChrome() {
         removeListener(fn: (id: number, info: { status?: string; url?: string }) => void) {
           state.tabListeners.delete(fn);
         },
+      },
+    },
+    downloads: {
+      async search() {
+        return state.downloads;
       },
     },
     scripting: {
@@ -108,6 +142,9 @@ function makeToolsLayer() {
   const cdpLayer = Layer.succeed(CdpTools, {
     runCdpTool: () => Effect.succeed({ ok: true }),
     detachAll: () => Effect.void,
+    detachTab: () => Effect.void,
+    purgeTab: () => Effect.void,
+    hasAttachedTab: () => false,
   });
   return BrowserToolsLive.pipe(Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)));
 }
@@ -142,6 +179,8 @@ beforeEach(() => {
   ]);
   state.tabListeners = new Set();
   state.pendingCreate = null;
+  state.onCapture = null;
+  state.downloads = [];
   state.executeScript = () => {
     throw new Error("unexpected script execution");
   };
@@ -166,7 +205,7 @@ describe("browser-tools", () => {
     expect(stopped).toEqual({ ok: true, stopped: true });
   });
 
-  test("opening a tab reports where it landed, not an empty URL", async () => {
+  test("opening a tab reports where it landed, not an empty URL, and cleans up its listener", async () => {
     state.pendingCreate = (tab) => {
       setTimeout(() => completeNavigation(tab.id, "https://example.test/landed"), 10);
     };
@@ -174,6 +213,7 @@ describe("browser-tools", () => {
     const result = await runTool("tabs.open", { url: "https://example.test/landed" });
     expect(result.ok).toBe(true);
     expect((result.tab as { url: string }).url).toBe("https://example.test/landed");
+    expect(state.tabListeners.size).toBe(0);
   });
 
   test("a click that navigates reports the new URL and retires the old snapshot", async () => {
@@ -387,6 +427,72 @@ describe("browser-tools", () => {
     const result = await runTool("screenshot", { tabId: 1 });
     expect(result.ok).toBe(true);
     expect(result.dataUrl).toBe(state.captureDataUrl);
+  });
+
+  test("discards screenshot pixels if a personal tab becomes active during capture", async () => {
+    state.onCapture = () => {
+      const owned = state.tabs.get(1);
+      const personal = state.tabs.get(7);
+      if (owned) owned.active = false;
+      if (personal) personal.active = true;
+    };
+
+    const result = await runTool("screenshot", { tabId: 1 });
+    expect(result.ok).toBe(false);
+    expect(result.dataUrl).toBeUndefined();
+    expect(result.code).toBe("TAB_OUTSIDE_EXECUTOR_GROUP");
+  });
+
+  test("downloads.list refuses profile-wide history in Limited mode without an allowlist and filters when allowlisted", async () => {
+    state.downloads = [
+      {
+        id: 1,
+        url: "https://allowed.example/report.pdf?token=secret",
+        finalUrl: "https://allowed.example/report.pdf",
+        filename: "/tmp/report.pdf",
+        state: "complete",
+        danger: "safe",
+        startTime: "2026-01-01T00:00:00Z",
+        bytesReceived: 100,
+        totalBytes: 100,
+      },
+      {
+        id: 2,
+        url: "https://bank.example/statement.pdf",
+        finalUrl: "https://bank.example/statement.pdf",
+        filename: "/tmp/statement.pdf",
+        state: "complete",
+        danger: "safe",
+        startTime: "2026-01-01T00:00:00Z",
+        bytesReceived: 200,
+        totalBytes: 200,
+      },
+    ];
+
+    const blocked = await runTool("downloads.list", {});
+    expect(blocked.ok).toBe(false);
+    expect(blocked.code).toBe("TAB_OUTSIDE_EXECUTOR_GROUP");
+
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["allowed.example"],
+    };
+    const scoped = await runTool("downloads.list", {});
+    expect(scoped.ok).toBe(true);
+    const downloads = scoped.downloads as Array<{ id: string; url: string }>;
+    expect(downloads).toHaveLength(1);
+    expect(downloads[0]?.id).toBe("1");
+    expect(downloads[0]?.url).not.toContain("secret");
+
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "full",
+      fullAccess: "always",
+    };
+    const full = await runTool("downloads.list", {});
+    expect(full.ok).toBe(true);
+    expect((full.downloads as unknown[]).length).toBe(2);
   });
 
   test("type rejects restricted chrome URLs", async () => {

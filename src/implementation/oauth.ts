@@ -72,15 +72,49 @@ function parseJson(response: Response): Effect.Effect<Record<string, unknown> | 
   );
 }
 
+const fetchOmitCookiesJson = (url: string, init: RequestInit, timeoutMs: number) =>
+  Effect.gen(function* () {
+    const http = yield* HttpFetch;
+    const controller = new AbortController();
+    const exchange = Effect.gen(function* () {
+      const response = yield* http.fetch(url, {
+        ...init,
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      const payload = yield* parseJson(response);
+      return { response, payload };
+    });
+    const settled = yield* exchange.pipe(
+      Effect.onInterrupt(() => Effect.sync(() => controller.abort())),
+      Effect.timeoutOption(Duration.millis(timeoutMs)),
+      Effect.catch(() =>
+        Effect.succeed(
+          Option.none<{
+            readonly response: Response;
+            readonly payload: Record<string, unknown> | null;
+          }>(),
+        ),
+      ),
+    );
+    if (Option.isNone(settled)) {
+      controller.abort();
+    }
+    return settled;
+  });
+
 const fetchOmitCookies = (url: string, init: RequestInit, timeoutMs: number) =>
   Effect.gen(function* () {
     const http = yield* HttpFetch;
     const controller = new AbortController();
-    return yield* http
+    const settled = yield* http
       .fetch(url, {
         ...init,
         credentials: "omit",
         cache: "no-store",
+        redirect: "error",
         signal: controller.signal,
       })
       .pipe(
@@ -88,6 +122,10 @@ const fetchOmitCookies = (url: string, init: RequestInit, timeoutMs: number) =>
         Effect.timeoutOption(Duration.millis(timeoutMs)),
         Effect.catch(() => Effect.succeed(Option.none<Response>())),
       );
+    if (Option.isNone(settled)) {
+      controller.abort();
+    }
+    return settled;
   });
 
 export const discoverOAuth = (
@@ -108,15 +146,15 @@ export const discoverOAuth = (
       return { supported: false };
     }
 
-    const authServerRes = yield* fetchOmitCookies(
+    const authServerRes = yield* fetchOmitCookiesJson(
       `${origin}/.well-known/oauth-authorization-server`,
       { method: "GET", headers: { accept: "application/json" } },
       DISCOVERY_TIMEOUT_MS,
     );
-    if (Option.isNone(authServerRes) || !authServerRes.value.ok) {
+    if (Option.isNone(authServerRes) || !authServerRes.value.response.ok) {
       return { supported: false };
     }
-    const meta = yield* parseJson(authServerRes.value);
+    const meta = authServerRes.value.payload;
     if (!meta) return { supported: false };
 
     const registrationEndpoint = safeOAuthUrl(meta.registration_endpoint, requireHttps);
@@ -132,13 +170,13 @@ export const discoverOAuth = (
     }
 
     let resource = `${origin}/api`;
-    const protectedRes = yield* fetchOmitCookies(
+    const protectedRes = yield* fetchOmitCookiesJson(
       `${origin}/.well-known/oauth-protected-resource/api`,
       { method: "GET", headers: { accept: "application/json" } },
       DISCOVERY_TIMEOUT_MS,
     );
-    if (Option.isSome(protectedRes) && protectedRes.value.ok) {
-      const protectedMeta = yield* parseJson(protectedRes.value);
+    if (Option.isSome(protectedRes) && protectedRes.value.response.ok) {
+      const protectedMeta = protectedRes.value.payload;
       const declared = safeOAuthUrl(protectedMeta?.resource, requireHttps);
       if (declared) resource = declared;
     }
@@ -172,7 +210,7 @@ export const startDeviceAuthorization = (
       return { ok: false as const, error: "This Executor does not offer browser sign-in." };
     }
 
-    const regRes = yield* fetchOmitCookies(
+    const regRes = yield* fetchOmitCookiesJson(
       discovery.registrationEndpoint,
       {
         method: "POST",
@@ -187,13 +225,13 @@ export const startDeviceAuthorization = (
       },
       REQUEST_TIMEOUT_MS,
     );
-    if (Option.isNone(regRes) || !regRes.value.ok) {
+    if (Option.isNone(regRes) || !regRes.value.response.ok) {
       return {
         ok: false as const,
         error: "Could not register with Executor. Use an API key instead.",
       };
     }
-    const regBody = yield* parseJson(regRes.value);
+    const regBody = regRes.value.payload;
     const clientId = typeof regBody?.client_id === "string" ? regBody.client_id : "";
     if (!clientId) {
       return { ok: false as const, error: "Executor did not return a client id." };
@@ -204,7 +242,7 @@ export const startDeviceAuthorization = (
       scope: OAUTH_SCOPE,
       resource: discovery.resource,
     });
-    const deviceRes = yield* fetchOmitCookies(
+    const deviceRes = yield* fetchOmitCookiesJson(
       discovery.deviceAuthorizationEndpoint,
       {
         method: "POST",
@@ -216,13 +254,13 @@ export const startDeviceAuthorization = (
       },
       REQUEST_TIMEOUT_MS,
     );
-    if (Option.isNone(deviceRes) || !deviceRes.value.ok) {
+    if (Option.isNone(deviceRes) || !deviceRes.value.response.ok) {
       return {
         ok: false as const,
         error: "Could not start Executor sign-in. Try again or use an API key.",
       };
     }
-    const deviceBody = yield* parseJson(deviceRes.value);
+    const deviceBody = deviceRes.value.payload;
     const deviceCode = typeof deviceBody?.device_code === "string" ? deviceBody.device_code : "";
     const userCode = typeof deviceBody?.user_code === "string" ? deviceBody.user_code : "";
     const requireHttps = discovery.tokenEndpoint.startsWith("https:");
@@ -273,7 +311,7 @@ export const pollDeviceTokenOnce = (
       device_code: started.deviceCode,
       client_id: started.clientId,
     });
-    const res = yield* fetchOmitCookies(
+    const res = yield* fetchOmitCookiesJson(
       started.tokenEndpoint,
       {
         method: "POST",
@@ -288,7 +326,7 @@ export const pollDeviceTokenOnce = (
     if (Option.isNone(res)) {
       return { kind: "error" as const, message: "Could not reach Executor while waiting." };
     }
-    const response = res.value;
+    const { response, payload } = res.value;
     if (response.status === 429) {
       const retry = Number(response.headers.get("retry-after") ?? "0");
       return {
@@ -296,7 +334,6 @@ export const pollDeviceTokenOnce = (
         ...(Number.isFinite(retry) && retry > 0 ? { retryAfterSec: retry } : {}),
       };
     }
-    const payload = yield* parseJson(response);
     if (response.ok) {
       const accessToken = typeof payload?.access_token === "string" ? payload.access_token : "";
       const refreshToken = typeof payload?.refresh_token === "string" ? payload.refresh_token : "";
@@ -345,7 +382,7 @@ export const refreshOAuthToken = (
       client_id: settings.oauthClientId,
       ...(settings.oauthResource ? { resource: settings.oauthResource } : {}),
     });
-    const res = yield* fetchOmitCookies(
+    const res = yield* fetchOmitCookiesJson(
       settings.oauthTokenEndpoint,
       {
         method: "POST",
@@ -360,8 +397,7 @@ export const refreshOAuthToken = (
     if (Option.isNone(res)) {
       return { ok: false as const, invalid: false, error: "Could not refresh Executor sign-in." };
     }
-    const response = res.value;
-    const payload = yield* parseJson(response);
+    const { response, payload } = res.value;
     if (response.ok) {
       const accessToken = typeof payload?.access_token === "string" ? payload.access_token : "";
       const refreshToken =
@@ -383,7 +419,12 @@ export const refreshOAuthToken = (
         expiresAt: now + expiresIn * 1000,
       };
     }
-    const invalid = response.status === 400 || response.status === 401 || response.status === 403;
+    const errorCode = typeof payload?.error === "string" ? payload.error : "";
+    const invalid =
+      errorCode === "invalid_grant" ||
+      errorCode === "unauthorized_client" ||
+      errorCode === "invalid_client" ||
+      (response.status === 401 && errorCode !== "temporarily_unavailable");
     return {
       ok: false as const,
       invalid,

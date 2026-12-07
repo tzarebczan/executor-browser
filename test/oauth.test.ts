@@ -50,6 +50,7 @@ describe("oauth device authorization and token lifecycle", () => {
       resource: "https://executor.example/api",
     });
     expect(calls.every((call) => call.init?.credentials === "omit")).toBe(true);
+    expect(calls.every((call) => call.init?.redirect === "error")).toBe(true);
   });
 
   test("returns supported: false when device_authorization_endpoint is absent (local server)", async () => {
@@ -186,5 +187,45 @@ describe("oauth device authorization and token lifecycle", () => {
     );
     expect(discovery.supported).toBe(false);
     expect(fetchCount).toBe(0);
+  });
+
+  test("refreshOAuthToken classifies OAuth revocation errors without clearing on transient 403/500", async () => {
+    const baseSettings = {
+      oauthRefreshToken: "rt_live",
+      oauthClientId: "cli_1",
+      oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      oauthResource: "https://executor.example/api",
+    };
+
+    const waf403 = await Effect.runPromise(
+      refreshOAuthToken(baseSettings).pipe(
+        Effect.provide(
+          makeFetchLayer((_url, init) => {
+            expect(init?.redirect).toBe("error");
+            return new Response("Forbidden by proxy", { status: 403 });
+          }),
+        ),
+      ),
+    );
+    expect(waf403.ok).toBe(false);
+    if (!waf403.ok) expect(waf403.invalid).toBe(false);
+
+    const temp400 = await Effect.runPromise(
+      refreshOAuthToken(baseSettings).pipe(
+        Effect.provide(
+          makeFetchLayer(() => jsonResponse({ error: "temporarily_unavailable" }, 400)),
+        ),
+      ),
+    );
+    expect(temp400.ok).toBe(false);
+    if (!temp400.ok) expect(temp400.invalid).toBe(false);
+
+    const revoked = await Effect.runPromise(
+      refreshOAuthToken(baseSettings).pipe(
+        Effect.provide(makeFetchLayer(() => jsonResponse({ error: "invalid_grant" }, 400))),
+      ),
+    );
+    expect(revoked.ok).toBe(false);
+    if (!revoked.ok) expect(revoked.invalid).toBe(true);
   });
 });

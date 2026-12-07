@@ -182,4 +182,29 @@ describe("settings-store", () => {
       expect(activeBearerToken(switched)).toBe("");
     }).pipe(Effect.provide(makeStoreLayer(store)));
   });
+
+  it.effect(
+    "setSettingsIfGeneration rejects stale writes after credentialGeneration advances",
+    () => {
+      const store: Record<string, unknown> = {
+        [SETTINGS_KEY]: {
+          executorUrl: "https://one.example",
+          credentialOrigin: "https://one.example",
+          credentialGeneration: 4,
+          authMethod: "oauth",
+          oauthAccessToken: "at_current",
+        },
+      };
+      return Effect.gen(function* () {
+        const svc = yield* SettingsStore;
+        const stale = yield* svc.setSettingsIfGeneration(3, { oauthAccessToken: "at_stale" });
+        expect(stale.applied).toBe(false);
+        expect(stale.settings.oauthAccessToken).toBe("at_current");
+
+        const current = yield* svc.setSettingsIfGeneration(4, { oauthAccessToken: "at_updated" });
+        expect(current.applied).toBe(true);
+        expect(current.settings.oauthAccessToken).toBe("at_updated");
+      }).pipe(Effect.provide(makeStoreLayer(store)));
+    },
+  );
 });

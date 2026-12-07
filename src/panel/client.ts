@@ -29,6 +29,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           throw new Error("Extension service worker did not respond");
         }
         if (
+          request._tag !== "StartDeviceSignIn" &&
           typeof response === "object" &&
           response !== null &&
           "ok" in response &&
@@ -78,7 +79,11 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
         }
       };
       chrome.storage.onChanged.addListener(handler);
-      cleanups.push(() => chrome.storage.onChanged.removeListener(handler));
+      cleanups.push(() => {
+        if (typeof chrome !== "undefined") {
+          chrome.storage?.onChanged?.removeListener(handler);
+        }
+      });
     }
 
     if (typeof chrome !== "undefined" && chrome.tabs) {
@@ -92,9 +97,11 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
       chrome.tabs.onUpdated?.addListener(onUpdated);
       cleanups.push(() => {
         if (tabTimer !== undefined) clearTimeout(tabTimer);
-        chrome.tabs.onCreated?.removeListener(onCreated);
-        chrome.tabs.onRemoved?.removeListener(onRemoved);
-        chrome.tabs.onUpdated?.removeListener(onUpdated);
+        if (typeof chrome !== "undefined") {
+          chrome.tabs?.onCreated?.removeListener(onCreated);
+          chrome.tabs?.onRemoved?.removeListener(onRemoved);
+          chrome.tabs?.onUpdated?.removeListener(onUpdated);
+        }
       });
     }
 

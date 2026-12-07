@@ -8,7 +8,7 @@ import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/c
 import { OptionsApp } from "../src/options/OptionsApp.tsx";
 import { PanelApp } from "../src/panel/App.tsx";
 import { createExtensionAtoms } from "../src/panel/atoms.ts";
-import { ExtensionClient } from "../src/panel/client.ts";
+import { ExtensionClient, ExtensionClientLive } from "../src/panel/client.ts";
 
 afterEach(() => {
   cleanup();
@@ -430,5 +430,55 @@ describe("panel UI", () => {
         ),
       ).toBe(true);
     });
+  });
+
+  test("production ExtensionClientLive preserves StartDeviceSignIn error so panel reveals API key form", async () => {
+    const base = makeStatus();
+    const initial = makeStatus({
+      settings: { ...base.settings, hasApiKey: false, authMethod: "none", hasCredential: false },
+      channel: { ...base.channel, running: false, mode: "idle" },
+    });
+    const prevChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: {
+        async sendMessage(request: RuntimeRequest) {
+          if (request._tag === "GetStatus") return initial;
+          if (request._tag === "StartDeviceSignIn") {
+            return {
+              ok: false,
+              error: "Device authorization rejected by server (400).",
+            };
+          }
+          return { ok: true };
+        },
+        openOptionsPage() {},
+      },
+      storage: {
+        onChanged: {
+          addListener() {},
+          removeListener() {},
+        },
+      },
+    };
+    try {
+      const atoms = createExtensionAtoms(ExtensionClientLive);
+      const { unmount } = render(
+        <RegistryProvider>
+          <PanelApp atoms={atoms} autoBoot={false} />
+        </RegistryProvider>,
+      );
+
+      const signInBtn = await screen.findByRole("button", { name: "Sign in with Executor" });
+      fireEvent.click(signInBtn);
+
+      await waitFor(() => {
+        expect(screen.getByText("Device authorization rejected by server (400).")).toBeTruthy();
+      });
+      const apiKeyDetails = screen.getByText("Or use an API key").closest("details");
+      expect(apiKeyDetails?.open).toBe(true);
+      unmount();
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });

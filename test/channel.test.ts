@@ -1,4 +1,4 @@
-import { Effect, Layer } from "effect";
+import { Effect, Fiber, Layer } from "effect";
 import { describe, expect, test } from "vitest";
 import { JOB_ID_HEADER } from "../src/contracts/protocol.ts";
 import { BrowserTools } from "../src/implementation/browser-tools.ts";
@@ -17,6 +17,10 @@ function makeChannelLayer(
     listAgentTabs: () => Effect.succeed([]),
     ensureAgentTabGroup: () => Effect.succeed(null),
     detachAll: () => Effect.void,
+    detachTab: () => Effect.void,
+    purgeTab: () => Effect.void,
+    hasAttachedTab: () => false,
+    checkTabScope: () => Effect.succeed(true),
     runBrowserTool: (tool) => Effect.succeed({ ok: true, tool, mode: "extension-reverse" }),
   });
   return BrowserChannelLive.pipe(Layer.provideMerge(Layer.mergeAll(settings, tools)));
@@ -252,6 +256,8 @@ describe("channel", () => {
         expect(status.authRejected).toBe(true);
         expect(status.lastError).toMatch(/All apps/);
         expect(refreshCalls).toBe(0);
+        const persisted = yield* (yield* SettingsStore).getSettings();
+        expect(persisted.authRejectedGeneration).toBe(persisted.credentialGeneration);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -371,6 +377,132 @@ describe("channel", () => {
         expect(after.authMethod).toBe("none");
         expect(after.oauthRefreshToken).toBe("");
         expect(after.oauthAccessToken).toBe("");
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("malformed job entries do not crash the poll loop or drop valid jobs, and bridge fetches reject redirects", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "http://exec:4400",
+        executorApiKey: "exp_test",
+        cdpMode: "off",
+        accessMode: "limited",
+      },
+    };
+    const posted: string[] = [];
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    let jobsServed = false;
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      seenRedirects.push(init.redirect);
+      const method = init.method || "GET";
+      if (method === "POST" && url.endsWith("/session")) {
+        return new Response(JSON.stringify({ sessionId: "bbs_1", connection: "desktop" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/jobs")) {
+        if (!jobsServed) {
+          jobsServed = true;
+          return new Response(
+            JSON.stringify({
+              jobs: [null, "bad-entry", 42, { id: "job_good", tool: "ping", args: {} }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Promise((_resolve, reject) => {
+          const abort = () => reject(new Error("aborted"));
+          if (init.signal?.aborted) abort();
+          else init.signal?.addEventListener("abort", abort, { once: true });
+        });
+      }
+      if (method === "POST" && url.endsWith("/result")) {
+        const body = JSON.parse(String(init.body)) as { jobId: string };
+        posted.push(body.jobId);
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        const deadline = Date.now() + 1000;
+        while (!posted.includes("job_good") && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+        }
+        expect(posted).toEqual(["job_good"]);
+        expect(seenRedirects.length).toBeGreaterThan(0);
+        expect(seenRedirects.every((mode) => mode === "error")).toBe(true);
+        yield* channel.stop();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("stale OAuth refresh does not overwrite credentials after disconnect or replacement", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        credentialOrigin: "https://executor.example",
+        credentialGeneration: 2,
+        authMethod: "oauth",
+        oauthAccessToken: "at_old",
+        oauthRefreshToken: "rt_old",
+        oauthExpiresAt: Date.now() - 10_000,
+        oauthClientId: "cli_1",
+        oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      },
+    };
+    let resolveRefresh!: (response: Response) => void;
+
+    const layer = makeChannelLayer(store, (url) => {
+      if (url.endsWith("/token")) {
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const storeSvc = yield* SettingsStore;
+        const refreshFiber = yield* Effect.forkDetach(channel.ensureFreshSettings(true));
+        // Wait until the refresh HTTP request is in flight.
+        while (!resolveRefresh) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 5)));
+        }
+        // User disconnects while refresh is in flight (bumps credentialGeneration).
+        yield* storeSvc.setSettings({
+          authMethod: "none",
+          credentialOrigin: "",
+          credentialGeneration: 3,
+          executorApiKey: "",
+          oauthAccessToken: "",
+          oauthRefreshToken: "",
+          oauthExpiresAt: 0,
+        });
+        resolveRefresh(
+          new Response(
+            JSON.stringify({
+              access_token: "at_stale_should_drop",
+              refresh_token: "rt_stale_should_drop",
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+        const outcome = yield* Fiber.await(refreshFiber);
+        expect(outcome._tag).toBe("Success");
+        const finalSettings = yield* storeSvc.getSettings();
+        expect(finalSettings.authMethod).toBe("none");
+        expect(finalSettings.oauthAccessToken).toBe("");
+        expect(finalSettings.credentialGeneration).toBe(3);
       }).pipe(Effect.provide(layer)),
     );
   });

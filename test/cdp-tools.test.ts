@@ -1,0 +1,167 @@
+import { Effect } from "effect";
+import { beforeEach, describe, expect, test } from "vitest";
+import { CdpTools, CdpToolsLive } from "../src/implementation/cdp-tools.ts";
+
+type EventListener = (source: { tabId?: number }, method: string, params?: unknown) => void;
+type DetachListener = (source: { tabId?: number }) => void;
+
+const state: {
+  attached: Set<number>;
+  detachedCalls: number[];
+  eventListeners: Set<EventListener>;
+  detachListeners: Set<DetachListener>;
+} = {
+  attached: new Set(),
+  detachedCalls: [],
+  eventListeners: new Set(),
+  detachListeners: new Set(),
+};
+
+function installFakeDebugger() {
+  (globalThis as unknown as { chrome: unknown }).chrome = {
+    debugger: {
+      async attach({ tabId }: { tabId: number }) {
+        state.attached.add(tabId);
+      },
+      async detach({ tabId }: { tabId: number }) {
+        state.attached.delete(tabId);
+        state.detachedCalls.push(tabId);
+      },
+      async sendCommand() {
+        return {};
+      },
+      onEvent: {
+        addListener(fn: EventListener) {
+          state.eventListeners.add(fn);
+        },
+      },
+      onDetach: {
+        addListener(fn: DetachListener) {
+          state.detachListeners.add(fn);
+        },
+      },
+    },
+  };
+}
+
+function emitEvent(tabId: number, method: string, params: Record<string, unknown>) {
+  for (const listener of state.eventListeners) {
+    listener({ tabId }, method, params);
+  }
+}
+
+beforeEach(() => {
+  state.attached = new Set();
+  state.detachedCalls = [];
+  state.eventListeners = new Set();
+  state.detachListeners = new Set();
+  installFakeDebugger();
+});
+
+describe("cdp-tools buffer isolation", () => {
+  test("purges console and network buffers on top-frame navigation and on detach", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://allowed.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.runCdpTool("console.list", 5, {}, scope);
+        expect(cdp.hasAttachedTab(5)).toBe(true);
+
+        emitEvent(5, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "secret from prior page" }],
+          timestamp: 1,
+        });
+        emitEvent(5, "Network.requestWillBeSent", {
+          requestId: "r1",
+          request: { method: "GET", url: "https://allowed.example/api" },
+          type: "Fetch",
+          timestamp: 1,
+        });
+
+        const beforeNav = yield* cdp.runCdpTool("console.list", 5, {}, scope);
+        expect((beforeNav.messages as unknown[]).length).toBe(1);
+
+        // Top-frame navigation purges buffered records immediately.
+        emitEvent(5, "Page.frameNavigated", { frame: { id: "main" } });
+        const afterNavConsole = yield* cdp.runCdpTool("console.list", 5, {}, scope);
+        const afterNavNet = yield* cdp.runCdpTool("network.list", 5, {}, scope);
+        expect((afterNavConsole.messages as unknown[]).length).toBe(0);
+        expect((afterNavNet.requests as unknown[]).length).toBe(0);
+
+        // Detaching tab removes debugger and purges any newly buffered records.
+        emitEvent(5, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "before detach" }],
+          timestamp: 2,
+        });
+        yield* cdp.detachTab(5);
+        expect(cdp.hasAttachedTab(5)).toBe(false);
+        expect(state.detachedCalls).toEqual([5]);
+
+        const afterReattach = yield* cdp.runCdpTool("console.list", 5, {}, scope);
+        expect((afterReattach.messages as unknown[]).length).toBe(0);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("drops events and detaches automatically once a timed access window expires", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const expiredScope = {
+          origin: "https://allowed.example",
+          sessionId: "s_old",
+          expiresAt: Date.now() - 1_000,
+        };
+        yield* cdp.runCdpTool("console.list", 9, {}, expiredScope);
+        expect(cdp.hasAttachedTab(9)).toBe(true);
+
+        emitEvent(9, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "collected after window expired" }],
+          timestamp: 3,
+        });
+
+        expect(cdp.hasAttachedTab(9)).toBe(false);
+        expect(state.detachedCalls).toEqual([9]);
+
+        // Reattaching under a new access window starts with an empty buffer.
+        const freshScope = {
+          origin: "https://allowed.example",
+          sessionId: "s_new",
+          expiresAt: Date.now() + 60_000,
+        };
+        const fresh = yield* cdp.runCdpTool("console.list", 9, {}, freshScope);
+        expect((fresh.messages as unknown[]).length).toBe(0);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("clears prior buffers when origin or sessionId changes on an attached tab", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        yield* cdp.runCdpTool(
+          "console.list",
+          3,
+          {},
+          { origin: "https://one.example", sessionId: "s1", expiresAt: null },
+        );
+        emitEvent(3, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "origin one log" }],
+          timestamp: 1,
+        });
+
+        const nextOrigin = yield* cdp.runCdpTool(
+          "console.list",
+          3,
+          {},
+          { origin: "https://two.example", sessionId: "s1", expiresAt: null },
+        );
+        expect((nextOrigin.messages as unknown[]).length).toBe(0);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+});

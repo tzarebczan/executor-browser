@@ -37,6 +37,12 @@ function sendCdp(tabId: number, method: string, params: Record<string, unknown> 
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
+export interface CdpAccessScope {
+  readonly origin?: string | undefined;
+  readonly sessionId?: string | null | undefined;
+  readonly expiresAt?: number | null | undefined;
+}
+
 export class CdpTools extends Context.Service<
   CdpTools,
   {
@@ -44,28 +50,65 @@ export class CdpTools extends Context.Service<
       tool: string,
       tabId: number,
       args?: Record<string, unknown>,
+      scope?: CdpAccessScope,
     ) => Effect.Effect<Record<string, unknown>, Error>;
     readonly detachAll: () => Effect.Effect<void>;
+    readonly detachTab: (tabId: number) => Effect.Effect<void>;
+    readonly purgeTab: (tabId: number) => Effect.Effect<void>;
+    readonly hasAttachedTab: (tabId: number) => boolean;
   }
 >()("executor-browser/CdpTools") {}
 
 export const CdpToolsLive = Layer.effect(
   CdpTools,
   Effect.sync(() => {
-    const attachedTabs = new Set<number>();
+    const attachedTabs = new Map<number, CdpAccessScope>();
     const consoleByTab = new Map<number, ConsoleRecord[]>();
     const networkByTab = new Map<number, NetworkRecord[]>();
     const dialogByTab = new Map<number, DialogRecord>();
 
+    const clearBuffers = (tabId: number): void => {
+      consoleByTab.delete(tabId);
+      networkByTab.delete(tabId);
+      dialogByTab.delete(tabId);
+    };
+
+    const detachNow = (tabId: number): void => {
+      const wasAttached = attachedTabs.delete(tabId);
+      clearBuffers(tabId);
+      if (wasAttached && typeof chrome !== "undefined" && chrome.debugger?.detach) {
+        chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+    };
+
     if (typeof chrome !== "undefined" && chrome.debugger) {
       chrome.debugger.onDetach?.addListener((source) => {
-        if (source.tabId != null) attachedTabs.delete(source.tabId);
+        if (source.tabId != null) {
+          attachedTabs.delete(source.tabId);
+          clearBuffers(source.tabId);
+        }
       });
 
       chrome.debugger.onEvent?.addListener((source, method, rawParams) => {
         const tabId = source.tabId;
         if (tabId == null) return;
+        const scope = attachedTabs.get(tabId);
+        if (!scope) {
+          clearBuffers(tabId);
+          return;
+        }
+        if (scope.expiresAt != null && Date.now() > scope.expiresAt) {
+          detachNow(tabId);
+          return;
+        }
         const params = (rawParams ?? {}) as Record<string, unknown>;
+        if (method === "Page.frameNavigated") {
+          const frame = (params.frame ?? {}) as { parentId?: unknown };
+          if (!frame.parentId) {
+            clearBuffers(tabId);
+          }
+          return;
+        }
         if (method === "Runtime.consoleAPICalled") {
           const args = Array.isArray(params.args)
             ? (params.args as Array<{ value?: unknown; description?: unknown; type?: unknown }>)
@@ -119,13 +162,25 @@ export const CdpToolsLive = Layer.effect(
       });
     }
 
-    const ensureDebugger = async (tabId: number): Promise<void> => {
+    const ensureDebugger = async (tabId: number, scope: CdpAccessScope = {}): Promise<void> => {
       if (!chrome.debugger?.attach) {
         throw new Error("Chrome debugger API is unavailable");
       }
-      if (attachedTabs.has(tabId)) return;
+      const existing = attachedTabs.get(tabId);
+      if (existing) {
+        if (
+          existing.origin !== scope.origin ||
+          existing.sessionId !== scope.sessionId ||
+          (existing.expiresAt != null && Date.now() > existing.expiresAt)
+        ) {
+          clearBuffers(tabId);
+        }
+        attachedTabs.set(tabId, scope);
+        return;
+      }
+      clearBuffers(tabId);
       await chrome.debugger.attach({ tabId }, "1.3");
-      attachedTabs.add(tabId);
+      attachedTabs.set(tabId, scope);
       await Promise.all([
         sendCdp(tabId, "Runtime.enable"),
         sendCdp(tabId, "Log.enable"),
@@ -138,8 +193,9 @@ export const CdpToolsLive = Layer.effect(
       tool: string,
       tabId: number,
       args: Record<string, unknown> = {},
+      scope: CdpAccessScope = {},
     ): Promise<Record<string, unknown>> => {
-      await ensureDebugger(tabId);
+      await ensureDebugger(tabId, scope);
       if (tool === "console.list") {
         let messages = consoleByTab.get(tabId) ?? [];
         if (typeof args.level === "string" && args.level !== "all") {
@@ -233,9 +289,23 @@ export const CdpToolsLive = Layer.effect(
       return { ok: false, error: `Unsupported Advanced tool: ${tool}` };
     };
 
+    const detachTab = (tabId: number) =>
+      Effect.gen(function* () {
+        const wasAttached = attachedTabs.delete(tabId);
+        clearBuffers(tabId);
+        if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;
+        yield* Effect.tryPromise({
+          try: () => chrome.debugger.detach({ tabId }),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+      });
+
     const detachAll = Effect.gen(function* () {
-      const tabIds = Array.from(attachedTabs);
+      const tabIds = Array.from(attachedTabs.keys());
       attachedTabs.clear();
+      consoleByTab.clear();
+      networkByTab.clear();
+      dialogByTab.clear();
       if (typeof chrome === "undefined" || !chrome.debugger?.detach) return;
       for (const tabId of tabIds) {
         yield* Effect.tryPromise({
@@ -246,12 +316,15 @@ export const CdpToolsLive = Layer.effect(
     });
 
     return {
-      runCdpTool: (tool, tabId, args) =>
+      runCdpTool: (tool, tabId, args, scope) =>
         Effect.tryPromise({
-          try: () => execute(tool, tabId, args),
+          try: () => execute(tool, tabId, args, scope),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
       detachAll: () => detachAll,
+      detachTab,
+      purgeTab: (tabId) => Effect.sync(() => clearBuffers(tabId)),
+      hasAttachedTab: (tabId) => attachedTabs.has(tabId),
     };
   }),
 );

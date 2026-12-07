@@ -15,6 +15,8 @@ export type AuthMethod = typeof AuthMethod.Type;
 export const ExtensionSettings = Schema.Struct({
   executorUrl: Schema.String,
   credentialOrigin: Schema.String,
+  credentialGeneration: Schema.Number,
+  authRejectedGeneration: Schema.Number,
   executorApiKey: Schema.String,
   authMethod: AuthMethod,
   oauthAccessToken: Schema.String,
@@ -66,6 +68,8 @@ export type SettingsPatch = Partial<ExtensionSettings>;
 export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   executorUrl: "",
   credentialOrigin: "",
+  credentialGeneration: 0,
+  authRejectedGeneration: -1,
   executorApiKey: "",
   authMethod: "none",
   oauthAccessToken: "",
