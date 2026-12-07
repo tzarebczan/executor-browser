@@ -2,6 +2,7 @@ import { Clock, Duration, Effect, Option } from "effect";
 import type { OAuthDiscovery } from "../contracts/protocol.ts";
 import { HttpFetch } from "../contracts/services.ts";
 import type { ExtensionSettings } from "../contracts/settings.ts";
+import { isPrivateHost } from "./discovery.ts";
 
 export const DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export const OAUTH_SCOPE = "executor offline_access";
@@ -43,11 +44,15 @@ export type RefreshTokenOutcome =
     }
   | { readonly ok: false; readonly invalid: boolean; readonly error: string };
 
-function httpUrl(value: unknown): string | undefined {
+function safeOAuthUrl(value: unknown, requireHttps = false): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
   try {
     const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : undefined;
+    if (parsed.protocol === "https:") return parsed.href;
+    if (parsed.protocol === "http:" && !requireHttps && isPrivateHost(parsed.hostname)) {
+      return parsed.href;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -90,9 +95,12 @@ export const discoverOAuth = (
 ): Effect.Effect<OAuthDiscovery, never, HttpFetch> =>
   Effect.gen(function* () {
     let origin: string;
+    let requireHttps = false;
     try {
       const parsed = new URL(executorUrl.trim());
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      if (parsed.protocol === "https:") {
+        requireHttps = true;
+      } else if (parsed.protocol !== "http:" || !isPrivateHost(parsed.hostname)) {
         return { supported: false };
       }
       origin = parsed.origin;
@@ -111,10 +119,13 @@ export const discoverOAuth = (
     const meta = yield* parseJson(authServerRes.value);
     if (!meta) return { supported: false };
 
-    const registrationEndpoint = httpUrl(meta.registration_endpoint);
-    const deviceAuthorizationEndpoint = httpUrl(meta.device_authorization_endpoint);
-    const tokenEndpoint = httpUrl(meta.token_endpoint);
-    const revocationEndpoint = httpUrl(meta.revocation_endpoint);
+    const registrationEndpoint = safeOAuthUrl(meta.registration_endpoint, requireHttps);
+    const deviceAuthorizationEndpoint = safeOAuthUrl(
+      meta.device_authorization_endpoint,
+      requireHttps,
+    );
+    const tokenEndpoint = safeOAuthUrl(meta.token_endpoint, requireHttps);
+    const revocationEndpoint = safeOAuthUrl(meta.revocation_endpoint, requireHttps);
 
     if (!registrationEndpoint || !deviceAuthorizationEndpoint || !tokenEndpoint) {
       return { supported: false };
@@ -128,7 +139,7 @@ export const discoverOAuth = (
     );
     if (Option.isSome(protectedRes) && protectedRes.value.ok) {
       const protectedMeta = yield* parseJson(protectedRes.value);
-      const declared = httpUrl(protectedMeta?.resource);
+      const declared = safeOAuthUrl(protectedMeta?.resource, requireHttps);
       if (declared) resource = declared;
     }
 
@@ -214,8 +225,12 @@ export const startDeviceAuthorization = (
     const deviceBody = yield* parseJson(deviceRes.value);
     const deviceCode = typeof deviceBody?.device_code === "string" ? deviceBody.device_code : "";
     const userCode = typeof deviceBody?.user_code === "string" ? deviceBody.user_code : "";
-    const verificationUri = httpUrl(deviceBody?.verification_uri);
-    const verificationUriComplete = httpUrl(deviceBody?.verification_uri_complete);
+    const requireHttps = discovery.tokenEndpoint.startsWith("https:");
+    const verificationUri = safeOAuthUrl(deviceBody?.verification_uri, requireHttps);
+    const verificationUriComplete = safeOAuthUrl(
+      deviceBody?.verification_uri_complete,
+      requireHttps,
+    );
     const expiresIn =
       typeof deviceBody?.expires_in === "number" && deviceBody.expires_in > 0
         ? deviceBody.expires_in

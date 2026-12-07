@@ -12,8 +12,49 @@ const LOCAL_HOSTS = ["127.0.0.1", "localhost"] as const;
 const PROBE_TIMEOUT_MS = 2500;
 const POOL = 6;
 
+export function parseBridgeError(body = ""): {
+  readonly code?: string | undefined;
+  readonly error?: string | undefined;
+} {
+  if (!body) return {};
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    if (parsed !== null && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      return {
+        code: typeof record.code === "string" ? record.code : undefined,
+        error: typeof record.error === "string" ? record.error : undefined,
+      };
+    }
+  } catch {
+    return {};
+  }
+  return {};
+}
+
 export function interpretCredentialCheck(status: number, body = ""): CredentialCheckResult {
-  if (status === 401 || status === 403) {
+  if (status === 403) {
+    const { code, error } = parseBridgeError(body);
+    if (code === "limited_grant") {
+      return {
+        ok: false,
+        invalid: true,
+        error:
+          "This sign-in only allows selected apps. Approve All apps on Executor, or use an API key.",
+        status,
+      };
+    }
+    if (code === "forbidden") {
+      return {
+        ok: false,
+        invalid: true,
+        error: error || "This account does not have access to this organization's browser channel.",
+        status,
+      };
+    }
+    return { ok: false, invalid: true, error: error || "Access refused (403)", status };
+  }
+  if (status === 401) {
     return { ok: false, invalid: true, error: "Invalid API key (401/403)", status };
   }
   if (status === 503) {

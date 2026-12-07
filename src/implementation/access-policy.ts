@@ -153,10 +153,37 @@ export const endControlSession = Effect.gen(function* () {
   yield* storage.remove(SESSION_KEY);
 });
 
+export function isAllowedPageUrl(urlValue: string | undefined): boolean {
+  if (!urlValue) return false;
+  try {
+    const parsed = new URL(urlValue);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "chromewebstore.google.com") return false;
+    if (host === "chrome.google.com" && parsed.pathname.toLowerCase().startsWith("/webstore")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const TAB_LIFECYCLE_TOOLS = new Set([
+  "navigate",
+  "open",
+  "tabs.open",
+  "open_tab",
+  "openTab",
+  "tabs.activate",
+  "tabs.close",
+]);
+
 export interface TabCandidate {
   readonly id?: number | undefined;
   readonly groupId?: number | undefined;
   readonly url?: string | undefined;
+  readonly pendingUrl?: string | undefined;
 }
 
 export const assertToolAccess = (input: {
@@ -196,14 +223,34 @@ export const assertToolAccess = (input: {
         code: ACCESS_CODES.outsideGroup,
       });
     }
-    if (
-      state.settings.accessMode === "limited" &&
-      !hostAllowed(tab.url, state.settings.allowedHosts)
-    ) {
-      return yield* new BrowserAccessError({
-        message: `Host is outside the Limited access scope: ${accessHostLabel(tab.url)}`,
-        code: ACCESS_CODES.hostNotAllowed,
-      });
+    const isLifecycleTool = input.tool !== undefined && TAB_LIFECYCLE_TOOLS.has(input.tool);
+    if (!isLifecycleTool) {
+      const urlsToCheck = [tab.url, tab.pendingUrl].filter(
+        (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
+      );
+      if (
+        urlsToCheck.length === 0 ||
+        urlsToCheck.some((candidate) => !isAllowedPageUrl(candidate))
+      ) {
+        return yield* new BrowserAccessError({
+          message: `Cannot run browser tools on restricted URL: ${tab.pendingUrl || tab.url || "empty"}`,
+          code: ACCESS_CODES.hostNotAllowed,
+        });
+      }
+    }
+    if (state.settings.accessMode === "limited") {
+      if (!hostAllowed(tab.url, state.settings.allowedHosts)) {
+        return yield* new BrowserAccessError({
+          message: `Host is outside the Limited access scope: ${accessHostLabel(tab.url)}`,
+          code: ACCESS_CODES.hostNotAllowed,
+        });
+      }
+      if (tab.pendingUrl && !hostAllowed(tab.pendingUrl, state.settings.allowedHosts)) {
+        return yield* new BrowserAccessError({
+          message: `Host is outside the Limited access scope: ${accessHostLabel(tab.pendingUrl)}`,
+          code: ACCESS_CODES.hostNotAllowed,
+        });
+      }
     }
     return state;
   });

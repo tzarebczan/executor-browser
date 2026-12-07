@@ -1,7 +1,7 @@
 import { useAtomMount, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Option } from "effect";
+import { Exit, Option } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import { useState } from "react";
 import type { ExtensionAtoms } from "../panel/atoms.ts";
@@ -11,25 +11,37 @@ import { Input } from "../ui/components/input.tsx";
 export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
   useAtomMount(atoms.subscribeStorageAtom);
   const statusResult = useAtomValue(atoms.statusAtom);
-  const saveSettings = useAtomSet(atoms.saveSettingsAtom);
+  const saveSettings = useAtomSet(atoms.saveSettingsAtom, { mode: "promiseExit" });
   const openSidePanel = useAtomSet(atoms.openSidePanelAtom);
 
   const status = Option.getOrUndefined(AsyncResult.value(statusResult));
+  const ready = status !== undefined;
   const [groupTitleDraft, setGroupTitleDraft] = useState<string | null>(null);
   const [connectionLabelDraft, setConnectionLabelDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState("");
+  const [saveError, setSaveError] = useState("");
 
   const groupTitle = groupTitleDraft ?? (status?.settings.groupTitle || "Executor");
   const connectionLabel = connectionLabelDraft ?? (status?.settings.connectionLabel || "");
 
-  const handleSave = () => {
-    saveSettings({
+  const handleSave = async () => {
+    if (!ready || saving) return;
+    setSaving(true);
+    setSavedNotice("");
+    setSaveError("");
+    const exit = await saveSettings({
       groupTitle: groupTitle.trim() || "Executor",
       connectionLabel: connectionLabel.trim(),
     });
-    setGroupTitleDraft(null);
-    setConnectionLabelDraft(null);
-    setSavedNotice("Saved.");
+    setSaving(false);
+    if (Exit.isSuccess(exit)) {
+      setGroupTitleDraft(null);
+      setConnectionLabelDraft(null);
+      setSavedNotice("Saved.");
+    } else {
+      setSaveError("Could not save settings.");
+    }
   };
 
   return (
@@ -55,7 +67,7 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
         className="flex flex-col gap-3.5 rounded-lg border border-border bg-card p-3.5"
         onSubmit={(event) => {
           event.preventDefault();
-          handleSave();
+          void handleSave();
         }}
       >
         <div className="flex flex-col gap-1.5">
@@ -67,10 +79,12 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
             type="text"
             placeholder="Optional (e.g. work, brave)"
             autoComplete="off"
+            disabled={!ready}
             value={connectionLabel}
             onChange={(event) => {
               setConnectionLabelDraft(event.target.value);
               if (savedNotice) setSavedNotice("");
+              if (saveError) setSaveError("");
             }}
           />
           <p className="text-[11px] text-muted-foreground">
@@ -87,15 +101,17 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
             id="groupTitle"
             type="text"
             autoComplete="off"
+            disabled={!ready}
             value={groupTitle}
             onChange={(event) => {
               setGroupTitleDraft(event.target.value);
               if (savedNotice) setSavedNotice("");
+              if (saveError) setSaveError("");
             }}
           />
         </div>
 
-        <Button type="submit" id="save">
+        <Button type="submit" id="save" disabled={!ready} loading={saving}>
           Save
         </Button>
 
@@ -103,10 +119,17 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
           <p
             id="optStatus"
             role="status"
+            aria-live="polite"
             className="inline-flex items-center gap-1.5 text-xs text-live"
           >
             <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.2} aria-hidden />
             <span>{savedNotice}</span>
+          </p>
+        )}
+
+        {saveError && (
+          <p id="optError" role="alert" className="text-xs text-destructive">
+            {saveError}
           </p>
         )}
       </form>

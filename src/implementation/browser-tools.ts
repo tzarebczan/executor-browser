@@ -9,6 +9,7 @@ import {
   endControlSession,
   getAccessState,
   hostAllowed,
+  isAllowedPageUrl,
   reachesAllTabs,
 } from "./access-policy.ts";
 import { CdpTools } from "./cdp-tools.ts";
@@ -42,7 +43,7 @@ interface SnapshotCacheEntry {
 }
 
 function isRestrictedUrl(url = ""): boolean {
-  return /^(chrome|chrome-extension|devtools|edge|about):/i.test(url);
+  return !isAllowedPageUrl(url);
 }
 
 const delay = (ms: number) => Effect.sleep(Duration.millis(ms));
@@ -52,6 +53,7 @@ export class BrowserTools extends Context.Service<
   {
     readonly listAgentTabs: () => Effect.Effect<readonly ControlledTab[]>;
     readonly ensureAgentTabGroup: (tabIds: readonly number[]) => Effect.Effect<number | null>;
+    readonly detachAll: () => Effect.Effect<void>;
     readonly runBrowserTool: (
       tool: string,
       args?: Record<string, unknown>,
@@ -264,10 +266,14 @@ export const BrowserToolsLive = Layer.effect(
             tab: { id: tab.id, url: tab.url },
           };
         }
+        const accessState = yield* getAccessState;
+        const restrictFrames =
+          accessState.settings.accessMode === "limited" &&
+          accessState.settings.allowedHosts.length > 0;
         const frames = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
-              target: { tabId: tab.id!, allFrames: true },
+              target: { tabId: tab.id!, allFrames: !restrictFrames },
               args: [
                 {
                   max: Math.min(1000, Math.max(1, Number(options.maxNodes) || 200)),
@@ -397,6 +403,13 @@ export const BrowserToolsLive = Layer.effect(
           frameId = handle.frameId;
         }
 
+        const clickAccess = yield* getAccessState;
+        const clickRestrictFrames =
+          clickAccess.settings.accessMode === "limited" &&
+          clickAccess.settings.allowedHosts.length > 0;
+        if (clickRestrictFrames && frameId != null && frameId !== 0) {
+          frameId = undefined;
+        }
         const settle = watchNavigation(tab.id);
         const execResults = yield* Effect.tryPromise({
           try: () =>
@@ -687,7 +700,12 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
-        const frameId = typeof target.frameId === "number" ? target.frameId : undefined;
+        const actionAccess = yield* getAccessState;
+        const actionRestrictFrames =
+          actionAccess.settings.accessMode === "limited" &&
+          actionAccess.settings.allowedHosts.length > 0;
+        const rawFrameId = typeof target.frameId === "number" ? target.frameId : undefined;
+        const frameId = actionRestrictFrames && rawFrameId !== 0 ? undefined : rawFrameId;
         const scriptTarget =
           frameId == null ? { tabId: tab.id } : { tabId: tab.id, frameIds: [frameId] };
         const settle = action === "press" || action === "dblclick" ? watchNavigation(tab.id) : null;
@@ -932,6 +950,7 @@ export const BrowserToolsLive = Layer.effect(
         }
         if (name === "session.stop" || name === "session_stop") {
           yield* endControlSession;
+          yield* cdpTools.detachAll();
           return { ok: true, stopped: true };
         }
 
@@ -1109,6 +1128,7 @@ export const BrowserToolsLive = Layer.effect(
     return {
       listAgentTabs,
       ensureAgentTabGroup,
+      detachAll: () => cdpTools.detachAll(),
       runBrowserTool,
     };
   }),

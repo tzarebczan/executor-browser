@@ -174,4 +174,17 @@ describe("oauth device authorization and token lifecycle", () => {
     expect(seen[0]?.body).toContain(OAUTH_SCOPE);
     expect(seen.some((entry) => entry.url.endsWith("/revoke"))).toBe(true);
   });
+
+  test("rejects plaintext http OAuth discovery on non-private public hosts", async () => {
+    let fetchCount = 0;
+    const http = makeFetchLayer(() => {
+      fetchCount += 1;
+      return jsonResponse({});
+    });
+    const discovery = await Effect.runPromise(
+      discoverOAuth("http://public-executor.example").pipe(Effect.provide(http)),
+    );
+    expect(discovery.supported).toBe(false);
+    expect(fetchCount).toBe(0);
+  });
 });

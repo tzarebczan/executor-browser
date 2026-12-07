@@ -171,4 +171,49 @@ describe("access-policy", () => {
       expect(state.sessionActive).toBe(false);
     }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
   });
+
+  it.effect(
+    "blocks file:, view-source:, data:, blob:, Web Store, and restricted pendingUrl even on CDP tools",
+    () => {
+      const store: Record<string, unknown> = {
+        settings: { accessMode: "full", fullAccess: "always", cdpMode: "always" },
+      };
+      return Effect.gen(function* () {
+        for (const badUrl of [
+          "file:///etc/passwd",
+          "view-source:https://example.com",
+          "data:text/html,<h1>hi</h1>",
+          "blob:https://example.com/123",
+          "https://chromewebstore.google.com/detail/foo",
+          "https://chrome.google.com/webstore/detail/foo",
+          "chrome://settings",
+        ]) {
+          const exit = yield* Effect.exit(
+            assertToolAccess({
+              tool: "evaluate",
+              advanced: true,
+              groupId: 1,
+              tab: { id: 9, groupId: 1, url: badUrl },
+            }),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+        }
+
+        const pendingExit = yield* Effect.exit(
+          assertToolAccess({
+            tool: "evaluate",
+            advanced: true,
+            groupId: 1,
+            tab: {
+              id: 9,
+              groupId: 1,
+              url: "https://example.com",
+              pendingUrl: "file:///etc/hosts",
+            },
+          }),
+        );
+        expect(Exit.isFailure(pendingExit)).toBe(true);
+      }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+    },
+  );
 });

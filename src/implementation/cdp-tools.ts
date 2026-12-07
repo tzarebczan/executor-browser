@@ -45,6 +45,7 @@ export class CdpTools extends Context.Service<
       tabId: number,
       args?: Record<string, unknown>,
     ) => Effect.Effect<Record<string, unknown>, Error>;
+    readonly detachAll: () => Effect.Effect<void>;
   }
 >()("executor-browser/CdpTools") {}
 
@@ -232,12 +233,25 @@ export const CdpToolsLive = Layer.effect(
       return { ok: false, error: `Unsupported Advanced tool: ${tool}` };
     };
 
+    const detachAll = Effect.gen(function* () {
+      const tabIds = Array.from(attachedTabs);
+      attachedTabs.clear();
+      if (typeof chrome === "undefined" || !chrome.debugger?.detach) return;
+      for (const tabId of tabIds) {
+        yield* Effect.tryPromise({
+          try: () => chrome.debugger.detach({ tabId }),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+      }
+    });
+
     return {
       runCdpTool: (tool, tabId, args) =>
         Effect.tryPromise({
           try: () => execute(tool, tabId, args),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
+      detachAll: () => detachAll,
     };
   }),
 );

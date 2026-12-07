@@ -198,6 +198,8 @@ export function PanelApp({
   const [handoffCopyState, setHandoffCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [now, setNow] = useState(() => Date.now());
   const bootedRef = useRef(false);
+  const wasLiveRef = useRef(false);
+  const statusFailed = AsyncResult.isFailure(statusResult) && status === undefined;
 
   const settings = status?.settings;
   const channel = status?.channel;
@@ -213,6 +215,17 @@ export function PanelApp({
   const allowedHosts = settings?.allowedHosts ?? [];
   const controlExpiresAt = status?.controlSession?.expiresAt ?? null;
   const sessionRunning = Boolean(controlExpiresAt && controlExpiresAt > now);
+
+  useEffect(() => {
+    const wasLive = wasLiveRef.current;
+    wasLiveRef.current = live;
+    if (!wasLive && live && forceEdit) {
+      setForceEdit(false);
+      setUrlDirty(false);
+      setKeyInput("");
+      setConnectHint("");
+    }
+  }, [forceEdit, live]);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -359,7 +372,8 @@ export function PanelApp({
       setConnectHint(`Found ${hostLabel(res.url)}`);
       await saveUrl(res.url);
       await probeOAuthForUrl(res.url);
-      if (settings?.hasCredential || keyInput.trim()) {
+      const sameOrigin = Boolean(saved) && executorOrigin(res.url) === executorOrigin(saved);
+      if ((settings?.hasCredential && sameOrigin) || keyInput.trim()) {
         const authExit = await runConnect({
           executorUrl: res.url,
           executorApiKey: keyInput.trim() || undefined,
@@ -450,6 +464,9 @@ export function PanelApp({
   };
 
   const handleCancelEdit = () => {
+    if (deviceSignInActive) {
+      void runCancelDeviceSignIn();
+    }
     setForceEdit(false);
     setUrlDirty(false);
     setKeyInput("");
@@ -458,12 +475,15 @@ export function PanelApp({
   };
 
   const handleSelectCandidate = async (candidate: string) => {
+    const previousUrl = settings?.executorUrl ?? "";
     setUrlInput(candidate);
     setUrlDirty(false);
     setFoundCandidates([]);
     await saveUrl(candidate);
     await probeOAuthForUrl(candidate);
-    if (settings?.hasCredential || keyInput.trim()) {
+    const sameOrigin =
+      Boolean(previousUrl) && executorOrigin(candidate) === executorOrigin(previousUrl);
+    if ((settings?.hasCredential && sameOrigin) || keyInput.trim()) {
       const exit = await runConnect({
         executorUrl: candidate,
         executorApiKey: keyInput.trim() || undefined,
@@ -540,7 +560,16 @@ export function PanelApp({
       </header>
 
       <section aria-label="Connection status" className="flex flex-col gap-2">
-        {live && !forceEdit ? (
+        {statusFailed ? (
+          <div className="flex flex-col gap-3 rounded-lg border border-destructive/35 bg-card p-3.5">
+            <p role="alert" className="text-xs text-destructive">
+              Could not reach the extension background worker.
+            </p>
+            <Button type="button" variant="outline" size="sm" onClick={() => refreshStatus()}>
+              Retry
+            </Button>
+          </div>
+        ) : live && !forceEdit ? (
           <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
@@ -705,6 +734,8 @@ export function PanelApp({
               {deviceSignInActive ? (
                 <div
                   id="deviceSignInBox"
+                  role="status"
+                  aria-live="polite"
                   className="flex flex-col gap-3 rounded-md border border-border bg-muted p-3 text-xs"
                 >
                   {deviceSignIn?.userCode && (
@@ -992,7 +1023,12 @@ export function PanelApp({
               )}
 
               {(connectHint || (deviceSignIn?.status === "error" && deviceSignIn.error)) && (
-                <p id="connectHint" role="status" className="text-xs text-muted-foreground">
+                <p
+                  id="connectHint"
+                  role="status"
+                  aria-live="polite"
+                  className="text-xs text-muted-foreground"
+                >
                   {connectHint || deviceSignIn?.error}
                 </p>
               )}

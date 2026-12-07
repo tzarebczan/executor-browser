@@ -3,6 +3,7 @@ import type { ActiveUse, ActivityEntry } from "../contracts/activity.ts";
 import {
   BRIDGE_TRANSPORT,
   BROWSER_TOOLS_META,
+  JOB_ID_HEADER,
   type ChannelMode,
   type ChannelStatus,
   type WireJob,
@@ -11,18 +12,35 @@ import { ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.t
 import {
   activeAuthMethod,
   activeBearerToken,
+  originOf,
   type ExtensionSettings,
 } from "../contracts/settings.ts";
 import { accessAdvertisement } from "./access-policy.ts";
 import { browserActivityEntry, buildActiveUse } from "./activity.ts";
 import { localToolAddress, resolveClientIdentity } from "./browser-identity.ts";
 import { BrowserTools } from "./browser-tools.ts";
+import { parseBridgeError } from "./discovery.ts";
 import { refreshOAuthToken } from "./oauth.ts";
 import { SettingsStore } from "./settings-store.ts";
 
 const CAPABILITY_REFRESH_MS = 5_000;
 const DELETE_SESSION_TIMEOUT_MS = 2_000;
+const POLL_FETCH_TIMEOUT_MS = 35_000;
 const TOKEN_REFRESH_LEAD_MS = 60_000;
+const MAX_CONSECUTIVE_404_RECONNECTS = 3;
+
+const CLEAR_REVOKED_OAUTH = {
+  authMethod: "none" as const,
+  credentialOrigin: "",
+  oauthAccessToken: "",
+  oauthRefreshToken: "",
+  oauthExpiresAt: 0,
+  oauthClientId: "",
+  oauthTokenEndpoint: "",
+  oauthRevocationEndpoint: "",
+  oauthResource: "",
+  registeredAt: 0,
+};
 
 export interface UseStateEvent {
   readonly active: boolean;
@@ -43,6 +61,7 @@ interface ChannelState {
   readonly advertisedAccess: string | null;
   readonly connection: string | null;
   readonly browser: string | null;
+  readonly authRejected: boolean;
   readonly generation: number;
   readonly pollFiber: Fiber.Fiber<void, never> | null;
 }
@@ -58,6 +77,7 @@ const initialState: ChannelState = {
   advertisedAccess: null,
   connection: null,
   browser: null,
+  authRejected: false,
   generation: 0,
   pollFiber: null,
 };
@@ -69,15 +89,40 @@ function baseUrl(settings: Pick<ExtensionSettings, "executorUrl">): string {
 function authHeaders(
   settings: Pick<
     ExtensionSettings,
-    "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
+    | "executorUrl"
+    | "credentialOrigin"
+    | "authMethod"
+    | "executorApiKey"
+    | "oauthAccessToken"
+    | "oauthRefreshToken"
   >,
+  extra?: Record<string, string>,
 ): Record<string, string> {
   const token = activeBearerToken(settings);
   return {
     "content-type": "application/json",
     accept: "application/json",
     ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...extra,
   };
+}
+
+function formatForbiddenMessage(bodyText: string): string {
+  const { code, error } = parseBridgeError(bodyText);
+  if (code === "limited_grant") {
+    return "This sign-in only allows selected apps. Sign in again and choose All apps.";
+  }
+  if (code === "forbidden") {
+    return error || "This account does not have access to this organization's browser channel.";
+  }
+  return error || "Executor refused browser access (403).";
+}
+
+function readTextSafe(response: Response): Effect.Effect<string> {
+  return Effect.tryPromise({
+    try: () => response.text(),
+    catch: () => "",
+  }).pipe(Effect.catch(() => Effect.succeed("")));
 }
 
 function toPublicStatus(state: ChannelState): ChannelStatus {
@@ -94,6 +139,7 @@ function toPublicStatus(state: ChannelState): ChannelStatus {
     connection: state.connection,
     address: state.connection ? localToolAddress(state.connection) : null,
     browser: state.browser,
+    ...(state.authRejected ? { authRejected: true } : {}),
   };
 }
 
@@ -141,15 +187,27 @@ export const BrowserChannelLive = Layer.effect(
           }
           const refreshed = yield* refreshOAuthToken(settings).pipe(Effect.provide(httpEnv));
           if (!refreshed.ok) {
+            if (refreshed.invalid) {
+              const cleared = yield* settingsStore
+                .setSettings(CLEAR_REVOKED_OAUTH)
+                .pipe(Effect.catch(() => Effect.succeed(settings)));
+              return {
+                ok: false as const,
+                settings: cleared,
+                invalid: true,
+                error: refreshed.error,
+              };
+            }
             return {
               ok: false as const,
               settings,
-              invalid: refreshed.invalid,
+              invalid: false,
               error: refreshed.error,
             };
           }
           const updated = yield* settingsStore.setSettings({
             authMethod: "oauth",
+            credentialOrigin: settings.credentialOrigin || originOf(settings.executorUrl),
             oauthAccessToken: refreshed.accessToken,
             oauthRefreshToken: refreshed.refreshToken,
             oauthExpiresAt: refreshed.expiresAt,
@@ -162,7 +220,7 @@ export const BrowserChannelLive = Layer.effect(
       Effect.gen(function* () {
         const controller = new AbortController();
         return yield* http
-          .fetch(url, { ...init, signal: controller.signal })
+          .fetch(url, { ...init, credentials: "omit", signal: controller.signal })
           .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())));
       });
 
@@ -174,9 +232,11 @@ export const BrowserChannelLive = Layer.effect(
         if (!current.sessionId || current.mode !== "reverse") return false;
         const sessionId = current.sessionId;
         const work = Effect.gen(function* () {
-          const settings = yield* settingsStore.getSettings();
+          const fresh = yield* ensureFreshSettings(false);
+          if (!fresh.ok) return false;
+          const settings = fresh.settings;
           const base = baseUrl(settings);
-          if (!base) return false;
+          if (!base || !activeBearerToken(settings)) return false;
           const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
           const response = yield* fetchAbortable(
             `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}`,
@@ -214,32 +274,80 @@ export const BrowserChannelLive = Layer.effect(
     });
 
     const postResult = (
-      settings: ExtensionSettings,
+      boundOrigin: string,
       sessionId: string,
       jobId: string,
       result: Record<string, unknown>,
     ) =>
       Effect.gen(function* () {
         if (!sessionId || !jobId) return;
-        const base = baseUrl(settings);
         const payload = { ...result };
+        let refreshedOnce = false;
         let lastError = "Could not return browser tool result";
+
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const outcome = yield* fetchAbortable(
-            `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}/result`,
-            {
-              method: "POST",
-              headers: authHeaders(settings),
-              body: JSON.stringify({ jobId, result: payload }),
-            },
-          ).pipe(
-            Effect.map((response) => ({ ok: true as const, response })),
-            Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+          const fresh = yield* ensureFreshSettings(false).pipe(
+            Effect.catch(() => Effect.succeed(null)),
           );
+          if (!fresh || !fresh.ok) {
+            lastError = fresh?.error || "Could not refresh Executor sign-in";
+            break;
+          }
+          let settings = fresh.settings;
+          if (originOf(settings.executorUrl) !== boundOrigin || !activeBearerToken(settings)) {
+            lastError = "Executor connection changed before result was sent";
+            break;
+          }
+          const base = baseUrl(settings);
+          const sendOnce = (current: ExtensionSettings, body: unknown) =>
+            fetchAbortable(
+              `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}/result`,
+              {
+                method: "POST",
+                headers: authHeaders(current, { [JOB_ID_HEADER]: jobId }),
+                body: JSON.stringify(body),
+              },
+            ).pipe(
+              Effect.map((response) => ({ ok: true as const, response })),
+              Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+            );
+
+          let outcome = yield* sendOnce(settings, { jobId, result: payload });
+
+          if (
+            outcome.ok &&
+            outcome.response.status === 401 &&
+            !refreshedOnce &&
+            activeAuthMethod(settings) === "oauth" &&
+            settings.oauthRefreshToken
+          ) {
+            refreshedOnce = true;
+            const forced = yield* ensureFreshSettings(true).pipe(
+              Effect.catch(() => Effect.succeed(null)),
+            );
+            if (forced?.ok && originOf(forced.settings.executorUrl) === boundOrigin) {
+              settings = forced.settings;
+              outcome = yield* sendOnce(settings, { jobId, result: payload });
+            }
+          }
 
           if (outcome.ok) {
-            if (outcome.response.ok) return;
-            if (outcome.response.status === 404) return;
+            if (outcome.response.ok || outcome.response.status === 404) return;
+            if (outcome.response.status === 413) {
+              yield* sendOnce(settings, {
+                jobId,
+                result: {
+                  ok: false,
+                  error: "Result exceeded the 6 MB browser channel size limit.",
+                  code: "result_too_large",
+                },
+              }).pipe(Effect.ignore);
+              return;
+            }
+            if (outcome.response.status === 401 || outcome.response.status === 403) {
+              lastError = `result ${outcome.response.status}`;
+              break;
+            }
             lastError = `result ${outcome.response.status}`;
           } else {
             lastError = outcome.error;
@@ -251,12 +359,226 @@ export const BrowserChannelLive = Layer.effect(
         return yield* Effect.fail(new Error(lastError));
       });
 
+    const openRemoteSession = (
+      generation: number,
+      initialSettings: ExtensionSettings,
+      boundOrigin: string,
+    ): Effect.Effect<
+      | { readonly ok: true; readonly sessionId: string }
+      | { readonly ok: false; readonly retryable: boolean }
+    > =>
+      Effect.gen(function* () {
+        let settings = initialSettings;
+        const base = baseUrl(settings);
+        const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
+        const identity = yield* resolveClientIdentity(settings).pipe(Effect.provide(storageEnv));
+        yield* Ref.update(stateRef, (state) =>
+          state.generation === generation ? { ...state, browser: identity.browser } : state,
+        );
+
+        const openRequest = (current: ExtensionSettings) =>
+          fetchAbortable(`${base}/api/browser-bridge/session`, {
+            method: "POST",
+            headers: authHeaders(current),
+            body: JSON.stringify({
+              kind: "chrome-extension",
+              transport: BRIDGE_TRANSPORT,
+              client: identity.client,
+              capabilities: { ...BROWSER_TOOLS_META, access },
+              connection: identity.connection,
+            }),
+          });
+
+        let response = yield* openRequest(settings);
+        if (
+          response.status === 401 &&
+          activeAuthMethod(settings) === "oauth" &&
+          settings.oauthRefreshToken
+        ) {
+          const retried = yield* ensureFreshSettings(true);
+          if (retried.ok && originOf(retried.settings.executorUrl) === boundOrigin) {
+            settings = retried.settings;
+            response = yield* openRequest(settings);
+          } else if (!retried.ok && retried.invalid) {
+            yield* Ref.update(stateRef, (state): ChannelState =>
+              state.generation === generation
+                ? {
+                    ...state,
+                    running: false,
+                    mode: "error",
+                    authRejected: true,
+                    lastError: retried.error,
+                  }
+                : state,
+            );
+            return { ok: false as const, retryable: false };
+          }
+        }
+        const advertised = JSON.stringify(access);
+
+        if (response.status === 404 || response.status === 501) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "unsupported",
+                  advertisedAccess: advertised,
+                  lastError:
+                    "This Executor cannot accept browser control yet; the extension is ready and waiting on the server",
+                }
+              : state,
+          );
+          yield* settingsStore
+            .pushActivity({
+              kind: "bridge",
+              message: "Agent control unavailable on this Executor",
+            })
+            .pipe(Effect.ignore);
+          return { ok: false as const, retryable: false };
+        }
+
+        if (response.status === 403) {
+          const text = yield* readTextSafe(response);
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  authRejected: true,
+                  advertisedAccess: advertised,
+                  lastError: formatForbiddenMessage(text),
+                }
+              : state,
+          );
+          return { ok: false as const, retryable: false };
+        }
+
+        if (response.status === 401) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  authRejected: true,
+                  advertisedAccess: advertised,
+                  lastError:
+                    activeAuthMethod(settings) === "oauth"
+                      ? "Your Executor sign-in was rejected. Sign in again."
+                      : "Invalid API key.",
+                }
+              : state,
+          );
+          return { ok: false as const, retryable: false };
+        }
+
+        if (!response.ok) {
+          const text = yield* readTextSafe(response);
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  advertisedAccess: advertised,
+                  lastError: `session ${response.status}: ${text.slice(0, 120)}`,
+                }
+              : state,
+          );
+          return { ok: false as const, retryable: true };
+        }
+
+        const payload = yield* Effect.tryPromise({
+          try: () => response.json() as Promise<Record<string, unknown>>,
+          catch: () => ({}) as Record<string, unknown>,
+        }).pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+
+        const rawId = payload.sessionId ?? payload.id ?? payload.session_id;
+        const sessionId = typeof rawId === "string" && rawId ? rawId : null;
+        if (!sessionId) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  lastError: "No sessionId in response",
+                }
+              : state,
+          );
+          return { ok: false as const, retryable: false };
+        }
+
+        const assignedConnection =
+          typeof payload.connection === "string" && payload.connection
+            ? payload.connection
+            : identity.connectionName;
+        if (assignedConnection && assignedConnection !== settings.connectionName) {
+          yield* settingsStore
+            .setSettings({ connectionName: assignedConnection })
+            .pipe(Effect.ignore);
+        }
+
+        const now = yield* Clock.currentTimeMillis;
+        const current = yield* Ref.get(stateRef);
+        if (current.generation !== generation) return { ok: false as const, retryable: false };
+
+        yield* Ref.update(stateRef, (state): ChannelState =>
+          state.generation === generation
+            ? {
+                ...state,
+                sessionId,
+                connection: assignedConnection,
+                advertisedAccess: advertised,
+                mode: "reverse",
+                authRejected: false,
+                lastError: null,
+                lastOkAt: now,
+              }
+            : state,
+        );
+        yield* settingsStore
+          .pushActivity({ kind: "bridge", message: "Agent control connected" })
+          .pipe(Effect.ignore);
+        return { ok: true as const, sessionId };
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            const current = yield* Ref.get(stateRef);
+            if (current.generation !== generation) return { ok: false as const, retryable: false };
+            const message =
+              error && typeof error === "object" && "message" in error
+                ? String((error as { message: unknown }).message)
+                : String(error);
+            yield* Ref.update(stateRef, (state): ChannelState =>
+              state.generation === generation
+                ? { ...state, running: false, mode: "error", lastError: message }
+                : state,
+            );
+            yield* settingsStore
+              .pushActivity({
+                kind: "bridge",
+                message: "Could not open agent control; retrying shortly",
+              })
+              .pipe(Effect.ignore);
+            return { ok: false as const, retryable: true };
+          }),
+        ),
+      );
+
     const runPollLoop = (
       generation: number,
-      pollSessionId: string,
+      initialSessionId: string,
+      boundOrigin: string,
       onUseState?: UseStateListener,
     ) =>
       Effect.gen(function* () {
+        let pollSessionId = initialSessionId;
+        let refreshedFor401 = false;
+        let consecutive404s = 0;
+
         while (true) {
           const current = yield* Ref.get(stateRef);
           if (!current.running || current.generation !== generation) break;
@@ -267,7 +589,7 @@ export const BrowserChannelLive = Layer.effect(
               if (fresh.invalid) {
                 yield* Ref.update(stateRef, (state): ChannelState =>
                   state.generation === generation
-                    ? { ...state, mode: "error", lastError: fresh.error }
+                    ? { ...state, mode: "error", authRejected: true, lastError: fresh.error }
                     : state,
                 );
                 return "break" as const;
@@ -279,20 +601,68 @@ export const BrowserChannelLive = Layer.effect(
               return "continue" as const;
             }
             const settings = fresh.settings;
+            if (originOf(settings.executorUrl) !== boundOrigin || !activeBearerToken(settings)) {
+              return "break" as const;
+            }
             const base = baseUrl(settings);
-            const response = yield* fetchAbortable(
+            const maybeResponse = yield* fetchAbortable(
               `${base}/api/browser-bridge/session/${encodeURIComponent(pollSessionId)}/jobs?waitMs=25000`,
               {
                 method: "GET",
                 headers: authHeaders(settings),
               },
-            );
+            ).pipe(Effect.timeoutOption(Duration.millis(POLL_FETCH_TIMEOUT_MS)));
 
-            if (response.status === 401 || response.status === 403) {
-              if (activeAuthMethod(settings) === "oauth" && settings.oauthRefreshToken) {
+            if (Option.isNone(maybeResponse)) {
+              yield* Ref.update(stateRef, (state) =>
+                state.generation === generation
+                  ? { ...state, lastError: "Poll timed out; reconnecting" }
+                  : state,
+              );
+              yield* Effect.sleep(Duration.millis(1000));
+              return "continue" as const;
+            }
+            const response = maybeResponse.value;
+
+            if (response.status === 403) {
+              const text = yield* readTextSafe(response);
+              yield* Ref.update(stateRef, (state): ChannelState =>
+                state.generation === generation
+                  ? {
+                      ...state,
+                      mode: "error",
+                      authRejected: true,
+                      lastError: formatForbiddenMessage(text),
+                    }
+                  : state,
+              );
+              return "break" as const;
+            }
+
+            if (response.status === 401) {
+              if (
+                !refreshedFor401 &&
+                activeAuthMethod(settings) === "oauth" &&
+                settings.oauthRefreshToken
+              ) {
+                refreshedFor401 = true;
                 const retryRefresh = yield* ensureFreshSettings(true);
                 if (retryRefresh.ok) {
+                  yield* Effect.sleep(Duration.millis(500));
                   return "continue" as const;
+                }
+                if (retryRefresh.invalid) {
+                  yield* Ref.update(stateRef, (state): ChannelState =>
+                    state.generation === generation
+                      ? {
+                          ...state,
+                          mode: "error",
+                          authRejected: true,
+                          lastError: retryRefresh.error,
+                        }
+                      : state,
+                  );
+                  return "break" as const;
                 }
               }
               yield* Ref.update(stateRef, (state): ChannelState =>
@@ -300,23 +670,54 @@ export const BrowserChannelLive = Layer.effect(
                   ? {
                       ...state,
                       mode: "error",
+                      authRejected: true,
                       lastError:
                         activeAuthMethod(settings) === "oauth"
-                          ? "Sign-in expired or restricted to selected apps. Sign in again with All apps."
+                          ? "Your Executor sign-in expired or was rejected. Sign in again."
                           : "Auth failed on poll",
                     }
                   : state,
               );
               return "break" as const;
             }
+
             if (response.status === 404) {
+              consecutive404s += 1;
+              if (consecutive404s <= MAX_CONSECUTIVE_404_RECONNECTS) {
+                yield* Ref.update(stateRef, (state) =>
+                  state.generation === generation
+                    ? { ...state, sessionId: null, mode: "polling" as const }
+                    : state,
+                );
+                yield* Effect.sleep(Duration.millis(1500));
+                const latest = yield* ensureFreshSettings(false).pipe(
+                  Effect.catch(() => Effect.succeed(null)),
+                );
+                if (
+                  latest?.ok &&
+                  originOf(latest.settings.executorUrl) === boundOrigin &&
+                  activeBearerToken(latest.settings)
+                ) {
+                  const reopened = yield* openRemoteSession(
+                    generation,
+                    latest.settings,
+                    boundOrigin,
+                  );
+                  if (reopened.ok) {
+                    pollSessionId = reopened.sessionId;
+                    refreshedFor401 = false;
+                    return "continue" as const;
+                  }
+                }
+              }
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
-                  ? { ...state, mode: "unsupported", lastError: "Executor ended the session." }
+                  ? { ...state, mode: "error", lastError: "Executor ended the session." }
                   : state,
               );
               return "break" as const;
             }
+
             if (!response.ok) {
               yield* Ref.update(stateRef, (state) =>
                 state.generation === generation
@@ -326,6 +727,9 @@ export const BrowserChannelLive = Layer.effect(
               yield* Effect.sleep(Duration.millis(2000));
               return "continue" as const;
             }
+
+            refreshedFor401 = false;
+            consecutive404s = 0;
 
             const body = yield* Effect.tryPromise({
               try: () => response.json() as Promise<Record<string, unknown>>,
@@ -368,7 +772,7 @@ export const BrowserChannelLive = Layer.effect(
                 }
 
                 let result = yield* browserTools.runBrowserTool(tool, args);
-                const delivery = yield* postResult(settings, pollSessionId, id, result).pipe(
+                const delivery = yield* postResult(boundOrigin, pollSessionId, id, result).pipe(
                   Effect.as<Error | null>(null),
                   Effect.catch((error) => Effect.succeed(error)),
                 );
@@ -387,7 +791,6 @@ export const BrowserChannelLive = Layer.effect(
                 if (onUseState) {
                   yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
                 }
-                if (delivery !== null) return yield* Effect.fail(delivery);
               }
               return "continue" as const;
             }).pipe(
@@ -488,6 +891,7 @@ export const BrowserChannelLive = Layer.effect(
                   ...state,
                   running: false,
                   mode: "error",
+                  authRejected: fresh.invalid,
                   lastError: fresh.error,
                 }
               : state,
@@ -496,7 +900,8 @@ export const BrowserChannelLive = Layer.effect(
         }
         const initialSettings = fresh?.settings ?? null;
         const base = initialSettings ? baseUrl(initialSettings) : "";
-        if (!initialSettings || !base || !activeBearerToken(initialSettings)) {
+        const boundOrigin = originOf(base);
+        if (!initialSettings || !base || !boundOrigin || !activeBearerToken(initialSettings)) {
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -510,160 +915,11 @@ export const BrowserChannelLive = Layer.effect(
           return yield* getStatus();
         }
 
-        const opened = yield* Effect.gen(function* () {
-          let settings = initialSettings;
-          const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
-          const identity = yield* resolveClientIdentity(settings).pipe(Effect.provide(storageEnv));
-          yield* Ref.update(stateRef, (state) =>
-            state.generation === generation ? { ...state, browser: identity.browser } : state,
+        const opened = yield* openRemoteSession(generation, initialSettings, boundOrigin);
+        if (opened.ok) {
+          const fiber = yield* Effect.forkDetach(
+            runPollLoop(generation, opened.sessionId, boundOrigin, onUseState),
           );
-
-          const openRequest = (current: ExtensionSettings) =>
-            fetchAbortable(`${base}/api/browser-bridge/session`, {
-              method: "POST",
-              headers: authHeaders(current),
-              body: JSON.stringify({
-                kind: "chrome-extension",
-                transport: BRIDGE_TRANSPORT,
-                client: identity.client,
-                capabilities: { ...BROWSER_TOOLS_META, access },
-                connection: identity.connection,
-              }),
-            });
-
-          let response = yield* openRequest(settings);
-          if (
-            response.status === 401 &&
-            activeAuthMethod(settings) === "oauth" &&
-            settings.oauthRefreshToken
-          ) {
-            const retried = yield* ensureFreshSettings(true);
-            if (retried.ok) {
-              settings = retried.settings;
-              response = yield* openRequest(settings);
-            }
-          }
-          const advertised = JSON.stringify(access);
-
-          if (response.status === 404 || response.status === 501) {
-            yield* Ref.update(stateRef, (state): ChannelState =>
-              state.generation === generation
-                ? {
-                    ...state,
-                    running: false,
-                    mode: "unsupported",
-                    advertisedAccess: advertised,
-                    lastError:
-                      "This Executor cannot accept browser control yet; the extension is ready and waiting on the server",
-                  }
-                : state,
-            );
-            yield* settingsStore
-              .pushActivity({
-                kind: "bridge",
-                message: "Agent control unavailable on this Executor",
-              })
-              .pipe(Effect.ignore);
-            return null;
-          }
-
-          if (!response.ok) {
-            const text = yield* Effect.tryPromise({
-              try: () => response.text(),
-              catch: () => "",
-            }).pipe(Effect.catch(() => Effect.succeed("")));
-            yield* Ref.update(stateRef, (state): ChannelState =>
-              state.generation === generation
-                ? {
-                    ...state,
-                    running: false,
-                    mode: "error",
-                    advertisedAccess: advertised,
-                    lastError: `session ${response.status}: ${text.slice(0, 120)}`,
-                  }
-                : state,
-            );
-            return null;
-          }
-
-          const payload = yield* Effect.tryPromise({
-            try: () => response.json() as Promise<Record<string, unknown>>,
-            catch: () => ({}) as Record<string, unknown>,
-          }).pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
-
-          const rawId = payload.sessionId ?? payload.id ?? payload.session_id;
-          const sessionId = typeof rawId === "string" && rawId ? rawId : null;
-          if (!sessionId) {
-            yield* Ref.update(stateRef, (state): ChannelState =>
-              state.generation === generation
-                ? {
-                    ...state,
-                    running: false,
-                    mode: "error",
-                    lastError: "No sessionId in response",
-                  }
-                : state,
-            );
-            return null;
-          }
-
-          const assignedConnection =
-            typeof payload.connection === "string" && payload.connection
-              ? payload.connection
-              : identity.connectionName;
-          if (assignedConnection && assignedConnection !== settings.connectionName) {
-            yield* settingsStore
-              .setSettings({ connectionName: assignedConnection })
-              .pipe(Effect.ignore);
-          }
-
-          const now = yield* Clock.currentTimeMillis;
-          const current = yield* Ref.get(stateRef);
-          if (current.generation !== generation) return null;
-
-          yield* Ref.update(stateRef, (state): ChannelState =>
-            state.generation === generation
-              ? {
-                  ...state,
-                  sessionId,
-                  connection: assignedConnection,
-                  advertisedAccess: advertised,
-                  mode: "reverse",
-                  lastOkAt: now,
-                }
-              : state,
-          );
-          yield* settingsStore
-            .pushActivity({ kind: "bridge", message: "Agent control connected" })
-            .pipe(Effect.ignore);
-          return sessionId;
-        }).pipe(
-          Effect.catch((error) =>
-            Effect.gen(function* () {
-              const current = yield* Ref.get(stateRef);
-              if (current.generation !== generation) return null;
-              const message =
-                error && typeof error === "object" && "message" in error
-                  ? String((error as { message: unknown }).message)
-                  : String(error);
-              yield* Ref.update(stateRef, (state): ChannelState =>
-                state.generation === generation
-                  ? { ...state, running: false, mode: "error", lastError: message }
-                  : state,
-              );
-              yield* settingsStore
-                .pushActivity({
-                  kind: "bridge",
-                  message: "Could not open agent control; retrying shortly",
-                })
-                .pipe(Effect.ignore);
-              return null;
-            }),
-          ),
-        );
-
-        if (opened !== null) {
-          const fiber = yield* Effect.forkDetach(runPollLoop(generation, opened, onUseState));
           yield* Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, pollFiber: fiber } : state,
           );

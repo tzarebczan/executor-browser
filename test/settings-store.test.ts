@@ -1,7 +1,12 @@
 import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
 import { describe, expect } from "vitest";
-import { ACTIVITY_KEY, SETTINGS_KEY } from "../src/contracts/settings.ts";
+import {
+  ACTIVITY_KEY,
+  SETTINGS_KEY,
+  activeAuthMethod,
+  activeBearerToken,
+} from "../src/contracts/settings.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeMemoryStorageLayer } from "./helpers.ts";
 
@@ -156,6 +161,25 @@ describe("settings-store", () => {
 
       expect(yield* svc.clearActivity()).toEqual([]);
       expect(yield* svc.getActivity()).toEqual([]);
+    }).pipe(Effect.provide(makeStoreLayer(store)));
+  });
+
+  it.effect("binds stored credentials to their origin so changing URL never leaks tokens", () => {
+    const store: Record<string, unknown> = {
+      [SETTINGS_KEY]: {
+        executorUrl: "https://one.example",
+        executorApiKey: "ex_secret_token_123456",
+      },
+    };
+    return Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const initial = yield* svc.getSettings();
+      expect(initial.credentialOrigin).toBe("https://one.example");
+      expect(activeBearerToken(initial)).toBe("ex_secret_token_123456");
+
+      const switched = yield* svc.setSettings({ executorUrl: "https://other.example" });
+      expect(activeAuthMethod(switched)).toBe("none");
+      expect(activeBearerToken(switched)).toBe("");
     }).pipe(Effect.provide(makeStoreLayer(store)));
   });
 });

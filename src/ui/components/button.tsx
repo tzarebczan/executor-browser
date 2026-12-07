@@ -63,7 +63,7 @@ export function Button({
       {showLoading ? (
         <>
           <span className="invisible inline-flex items-center gap-1.5">{children}</span>
-          <span className="absolute inset-0 flex items-center justify-center">
+          <span className="absolute inset-0 flex items-center justify-center" aria-hidden="true">
             <Spinner className="size-3.5" />
           </span>
         </>

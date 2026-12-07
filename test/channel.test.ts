@@ -1,8 +1,9 @@
 import { Effect, Layer } from "effect";
 import { describe, expect, test } from "vitest";
+import { JOB_ID_HEADER } from "../src/contracts/protocol.ts";
 import { BrowserTools } from "../src/implementation/browser-tools.ts";
 import { BrowserChannel, BrowserChannelLive } from "../src/implementation/channel.ts";
-import { SettingsStoreLive } from "../src/implementation/settings-store.ts";
+import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeFetchLayer, makeMemoryStorageLayer, makeRuntimeLayer } from "./helpers.ts";
 
 function makeChannelLayer(
@@ -15,6 +16,7 @@ function makeChannelLayer(
   const tools = Layer.succeed(BrowserTools, {
     listAgentTabs: () => Effect.succeed([]),
     ensureAgentTabGroup: () => Effect.succeed(null),
+    detachAll: () => Effect.void,
     runBrowserTool: (tool) => Effect.succeed({ ok: true, tool, mode: "extension-reverse" }),
   });
   return BrowserChannelLive.pipe(Layer.provideMerge(Layer.mergeAll(settings, tools)));
@@ -192,6 +194,183 @@ describe("channel", () => {
         expect(started.sessionId).toBe("bbs_42");
         yield* channel.stop({ notifyServer: true });
         expect(deleted).toEqual(["http://exec:4400/api/browser-bridge/session/bbs_42"]);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("403 limited_grant stops cleanly without refreshing tokens in a loop", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        credentialOrigin: "https://executor.example",
+        authMethod: "oauth",
+        oauthAccessToken: "at_live",
+        oauthRefreshToken: "rt_live",
+        oauthExpiresAt: Date.now() + 300_000,
+        oauthClientId: "cli_1",
+        oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      },
+    };
+    let refreshCalls = 0;
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url.endsWith("/token")) {
+        refreshCalls += 1;
+        return new Response(
+          JSON.stringify({ access_token: "at_next", refresh_token: "rt_next", expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url.endsWith("/session")) {
+        return new Response(JSON.stringify({ sessionId: "bbs_1", connection: "desktop" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/jobs")) {
+        return new Response(
+          JSON.stringify({ code: "limited_grant", error: "Selected apps only" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        const deadline = Date.now() + 1000;
+        let status = yield* channel.getStatus();
+        while (status.running && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+          status = yield* channel.getStatus();
+        }
+        expect(status.running).toBe(false);
+        expect(status.mode).toBe("error");
+        expect(status.authRejected).toBe(true);
+        expect(status.lastError).toMatch(/All apps/);
+        expect(refreshCalls).toBe(0);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("postResult sends x-executor-job-id, refreshes on 401, and falls back cleanly on 413", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        credentialOrigin: "https://executor.example",
+        authMethod: "oauth",
+        oauthAccessToken: "at_old",
+        oauthRefreshToken: "rt_1",
+        oauthExpiresAt: Date.now() + 300_000,
+        oauthClientId: "cli_1",
+        oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      },
+    };
+    let jobsServed = false;
+    let resultCalls = 0;
+    const seenResultAuth: string[] = [];
+    const seenJobHeaders: Array<string | null> = [];
+    const seenResultPayloads: Array<{ jobId: string; result: Record<string, unknown> }> = [];
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      const headers = new Headers(init.headers);
+      if (method === "POST" && url.endsWith("/session")) {
+        return new Response(JSON.stringify({ sessionId: "bbs_9", connection: "desktop" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/token")) {
+        return new Response(
+          JSON.stringify({ access_token: "at_fresh", refresh_token: "rt_2", expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/jobs")) {
+        if (!jobsServed) {
+          jobsServed = true;
+          return new Response(
+            JSON.stringify({ jobs: [{ id: "job_big", tool: "snapshot", args: {} }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Promise((_resolve, reject) => {
+          const abort = () => reject(new Error("aborted"));
+          if (init.signal?.aborted) abort();
+          else init.signal?.addEventListener("abort", abort, { once: true });
+        });
+      }
+      if (method === "POST" && url.endsWith("/result")) {
+        resultCalls += 1;
+        seenResultAuth.push(headers.get("authorization") ?? "");
+        seenJobHeaders.push(headers.get(JOB_ID_HEADER));
+        seenResultPayloads.push(
+          JSON.parse(String(init.body)) as { jobId: string; result: Record<string, unknown> },
+        );
+        if (resultCalls === 1) return new Response("expired", { status: 401 });
+        if (resultCalls === 2) return new Response("too large", { status: 413 });
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const storeSvc = yield* SettingsStore;
+        yield* channel.start();
+        const deadline = Date.now() + 1000;
+        while (seenResultPayloads.length < 3 && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+        }
+        expect(seenJobHeaders).toEqual(["job_big", "job_big", "job_big"]);
+        expect(seenResultAuth).toEqual(["Bearer at_old", "Bearer at_fresh", "Bearer at_fresh"]);
+        expect(seenResultPayloads[2]?.result.code).toBe("result_too_large");
+        expect((yield* storeSvc.getSettings()).oauthAccessToken).toBe("at_fresh");
+        yield* channel.stop();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("revoked OAuth refresh token clears stored credentials so alarms do not loop", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        credentialOrigin: "https://executor.example",
+        authMethod: "oauth",
+        oauthAccessToken: "at_expired",
+        oauthRefreshToken: "rt_revoked",
+        oauthExpiresAt: Date.now() - 10_000,
+        oauthClientId: "cli_1",
+        oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      },
+    };
+
+    const layer = makeChannelLayer(store, (url) => {
+      if (url.endsWith("/token")) {
+        return new Response(JSON.stringify({ error: "invalid_grant" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const storeSvc = yield* SettingsStore;
+        const status = yield* channel.start();
+        expect(status.mode).toBe("error");
+        expect(status.authRejected).toBe(true);
+        const after = yield* storeSvc.getSettings();
+        expect(after.authMethod).toBe("none");
+        expect(after.oauthRefreshToken).toBe("");
+        expect(after.oauthAccessToken).toBe("");
       }).pipe(Effect.provide(layer)),
     );
   });

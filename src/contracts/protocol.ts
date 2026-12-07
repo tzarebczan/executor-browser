@@ -4,6 +4,7 @@ import { ActiveUse, ActivityEntry, CallerClaim } from "./activity.ts";
 export const BRIDGE_PROBE_PATH = "/api/browser-bridge/sessions";
 export const BRIDGE_MCP_PATH = "/api/browser-bridge/mcp";
 export const BRIDGE_TRANSPORT = "reverse-longpoll";
+export const JOB_ID_HEADER = "x-executor-job-id";
 
 export const BROWSER_TOOL_NAMES = Object.freeze([
   "session.status",
@@ -123,6 +124,7 @@ export const ChannelStatus = Schema.Struct({
   connection: Schema.NullOr(Schema.String),
   address: Schema.NullOr(Schema.String),
   browser: Schema.NullOr(Schema.String),
+  authRejected: Schema.optionalKey(Schema.Boolean),
 });
 export type ChannelStatus = typeof ChannelStatus.Type;
 

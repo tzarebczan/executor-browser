@@ -5,7 +5,7 @@ import type {
   CallerClaim,
 } from "../contracts/activity.ts";
 import type { WireJob } from "../contracts/protocol.ts";
-import { redactUrl } from "./redact.ts";
+import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_DETAIL_LENGTH = 160;
 
@@ -269,7 +269,7 @@ export function browserActivityEntry(
     detail: operation.detail,
     target: targetFrom(args, result),
     outcome: ok ? "ok" : "error",
-    error: ok ? "" : clean(result?.error || "Browser tool failed"),
+    error: ok ? "" : clean(redactText(result?.error || "Browser tool failed")),
     message: `${actor}: ${operation.summary}`,
   };
 }

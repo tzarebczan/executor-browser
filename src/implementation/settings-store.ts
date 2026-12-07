@@ -8,6 +8,7 @@ import {
   MAX_ACTIVITY,
   SETTINGS_DEFAULTS,
   SETTINGS_KEY,
+  originOf,
   type ExtensionSettings,
   type SettingsPatch,
 } from "../contracts/settings.ts";
@@ -62,9 +63,15 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
         : oauthAccessToken || oauthRefreshToken
           ? "oauth"
           : "none";
+  const executorUrl =
+    typeof raw.executorUrl === "string" ? raw.executorUrl : SETTINGS_DEFAULTS.executorUrl;
+  const hasStoredSecret =
+    executorApiKey.length > 0 || oauthAccessToken.length > 0 || oauthRefreshToken.length > 0;
+  const rawCredentialOrigin = typeof raw.credentialOrigin === "string" ? raw.credentialOrigin : "";
+  const credentialOrigin = hasStoredSecret ? rawCredentialOrigin || originOf(executorUrl) : "";
   return {
-    executorUrl:
-      typeof raw.executorUrl === "string" ? raw.executorUrl : SETTINGS_DEFAULTS.executorUrl,
+    executorUrl,
+    credentialOrigin,
     executorApiKey,
     authMethod,
     oauthAccessToken,
@@ -174,10 +181,15 @@ export const SettingsStoreLive = Layer.effect(
       settingsLock.withPermits(1)(
         Effect.gen(function* () {
           const raw = yield* readRawSettings;
+          const existing = hydrateSettings(raw, normalizeCdpMode(raw));
           const patchRecord: Record<string, unknown> = { ...partial };
           delete patchRecord.activity;
           const cdpMode = resolveCdpMode(raw, patchRecord);
-          const merged = { ...raw, ...patchRecord };
+          const merged: Record<string, unknown> = {
+            ...raw,
+            credentialOrigin: existing.credentialOrigin,
+            ...patchRecord,
+          };
           delete merged.activity;
           const next = hydrateSettings(merged, cdpMode);
           yield* storage.set({ [SETTINGS_KEY]: next });

@@ -14,6 +14,7 @@ export type AuthMethod = typeof AuthMethod.Type;
 
 export const ExtensionSettings = Schema.Struct({
   executorUrl: Schema.String,
+  credentialOrigin: Schema.String,
   executorApiKey: Schema.String,
   authMethod: AuthMethod,
   oauthAccessToken: Schema.String,
@@ -64,6 +65,7 @@ export type SettingsPatch = Partial<ExtensionSettings>;
 
 export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   executorUrl: "",
+  credentialOrigin: "",
   executorApiKey: "",
   authMethod: "none",
   oauthAccessToken: "",
@@ -83,12 +85,40 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   ...ACCESS_DEFAULTS,
 });
 
+export const originOf = (url: string | undefined): string => {
+  if (!url) return "";
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : "";
+  } catch {
+    return "";
+  }
+};
+
+export const credentialMatchesUrl = (
+  settings: Pick<ExtensionSettings, "executorUrl" | "credentialOrigin">,
+): boolean => {
+  if (!settings.credentialOrigin) return true;
+  const targetOrigin = originOf(settings.executorUrl);
+  return targetOrigin.length > 0 && targetOrigin === settings.credentialOrigin;
+};
+
 export const activeAuthMethod = (
   settings: Pick<
     ExtensionSettings,
     "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
-  >,
+  > &
+    Partial<Pick<ExtensionSettings, "executorUrl" | "credentialOrigin">>,
 ): AuthMethod => {
+  if (
+    settings.credentialOrigin &&
+    !credentialMatchesUrl({
+      executorUrl: settings.executorUrl ?? "",
+      credentialOrigin: settings.credentialOrigin,
+    })
+  ) {
+    return "none";
+  }
   if (
     settings.authMethod === "oauth" &&
     (settings.oauthAccessToken.length > 0 || settings.oauthRefreshToken.length > 0)
@@ -106,7 +136,8 @@ export const activeBearerToken = (
   settings: Pick<
     ExtensionSettings,
     "authMethod" | "executorApiKey" | "oauthAccessToken" | "oauthRefreshToken"
-  >,
+  > &
+    Partial<Pick<ExtensionSettings, "executorUrl" | "credentialOrigin">>,
 ): string => {
   const method = activeAuthMethod(settings);
   if (method === "oauth") return settings.oauthAccessToken;

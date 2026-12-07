@@ -107,6 +107,7 @@ function makeToolsLayer() {
   const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
   const cdpLayer = Layer.succeed(CdpTools, {
     runCdpTool: () => Effect.succeed({ ok: true }),
+    detachAll: () => Effect.void,
   });
   return BrowserToolsLive.pipe(Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)));
 }
