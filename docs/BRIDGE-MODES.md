@@ -4,12 +4,12 @@ Executor Browser supports **one** drive mode:
 
 ## Reverse bridge (default)
 
-| | |
-|--|--|
-| **Client** | This extension |
-| **Transport** | Authenticated HTTPS long-poll to Executor |
-| **Tools** | `tools.browser.user.<connection>.*` via extension `chrome.tabs` / `scripting`. One connection per extension instance. |
-| **Local process** | None |
+|                   |                                                                                                                                                                               |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Client**        | This extension                                                                                                                                                                |
+| **Transport**     | Authenticated HTTPS long-poll to Executor                                                                                                                                     |
+| **Tools**         | Short names on `POST /api/browser-bridge/mcp`, with optional bare `connection`. The display name is `tools.browser.user.<connection>`. One connection per extension instance. |
+| **Local process** | None                                                                                                                                                                          |
 
 ```text
 Agent → Executor browser channel → pending job

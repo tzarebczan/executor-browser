@@ -1,0 +1,174 @@
+import { it } from "@effect/vitest";
+import { Cause, Duration, Effect, Exit } from "effect";
+import { TestClock } from "effect/testing";
+import { describe, expect } from "vitest";
+import { ACCESS_CODES, BrowserAccessError } from "../src/contracts/errors.ts";
+import {
+  assertToolAccess,
+  getAccessState,
+  hostAllowed,
+  startControlSession,
+} from "../src/implementation/access-policy.ts";
+import { makeMemoryStorageLayer } from "./helpers.ts";
+
+describe("access-policy", () => {
+  it.effect("Limited mode restricts control to the owned group and configured hosts", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "limited", allowedHosts: ["example.com"], sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      yield* assertToolAccess({
+        tool: "snapshot",
+        groupId: 4,
+        tab: { id: 1, groupId: 4, url: "https://app.example.com/path" },
+      });
+      const exit = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 2, groupId: 7, url: "https://app.example.com" },
+        }),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const failure = Cause.squash(exit.cause);
+        expect(failure).toBeInstanceOf(BrowserAccessError);
+        expect((failure as BrowserAccessError).message).toMatch(/Executor group/);
+      }
+      expect(hostAllowed("https://notexample.com", ["example.com"])).toBe(false);
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+
+  it.effect("Full mode requires an active expiring session and ignores Limited host scope", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "full", allowedHosts: ["example.com"], sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const before = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 2, groupId: 7, url: "https://private.test" },
+        }),
+      );
+      expect(Exit.isFailure(before)).toBe(true);
+
+      yield* startControlSession();
+      expect((yield* getAccessState).sessionActive).toBe(true);
+      yield* assertToolAccess({
+        tool: "snapshot",
+        groupId: 4,
+        tab: { id: 2, groupId: 7, url: "https://private.test" },
+      });
+
+      // Deterministically advance the Effect TestClock past 30 minutes.
+      yield* TestClock.adjust(Duration.minutes(31));
+      expect((yield* getAccessState).sessionActive).toBe(false);
+      const afterExpiry = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 2, groupId: 7, url: "https://private.test" },
+        }),
+      );
+      expect(Exit.isFailure(afterExpiry)).toBe(true);
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+
+  it.effect("refusals carry a code so callers can tell denial from a missing tab", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "limited", allowedHosts: ["example.com"], sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      const hostExit = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 2, groupId: 4, url: "https://elsewhere.test" },
+        }),
+      );
+      expect(Exit.isFailure(hostExit)).toBe(true);
+      if (Exit.isFailure(hostExit)) {
+        expect((Cause.squash(hostExit.cause) as BrowserAccessError).code).toBe(
+          ACCESS_CODES.hostNotAllowed,
+        );
+      }
+
+      const groupExit = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 2, groupId: 9, url: "https://app.example.com" },
+        }),
+      );
+      expect(Exit.isFailure(groupExit)).toBe(true);
+      if (Exit.isFailure(groupExit)) {
+        expect((Cause.squash(groupExit.cause) as BrowserAccessError).code).toBe(
+          ACCESS_CODES.outsideGroup,
+        );
+      }
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+
+  it.effect("Advanced mode requires both its toggle and a control session", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "limited", allowedHosts: ["example.com"], sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      const disabledExit = yield* Effect.exit(
+        assertToolAccess({ tool: "evaluate", advanced: true }),
+      );
+      expect(Exit.isFailure(disabledExit)).toBe(true);
+      if (Exit.isFailure(disabledExit)) {
+        expect((Cause.squash(disabledExit.cause) as BrowserAccessError).code).toBe(
+          ACCESS_CODES.advancedDisabled,
+        );
+      }
+
+      store.settings = {
+        accessMode: "limited",
+        allowedHosts: ["example.com"],
+        advancedMode: true,
+        sessionMinutes: 30,
+      };
+      const sessionExit = yield* Effect.exit(
+        assertToolAccess({ tool: "evaluate", advanced: true }),
+      );
+      expect(Exit.isFailure(sessionExit)).toBe(true);
+      if (Exit.isFailure(sessionExit)) {
+        expect((Cause.squash(sessionExit.cause) as BrowserAccessError).code).toBe(
+          ACCESS_CODES.sessionRequired,
+        );
+      }
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+
+  it.effect("Always-allowed tabs do not need an access window", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "full", fullAccess: "always", sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      yield* assertToolAccess({
+        tool: "snapshot",
+        groupId: 4,
+        tab: { id: 2, groupId: 7, url: "https://private.test" },
+      });
+      const state = yield* getAccessState;
+      expect(state.sessionActive).toBe(false);
+      expect(state.settings.fullAccess).toBe("always");
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+
+  it.effect("Always-on developer tools do not need an access window", () => {
+    const store: Record<string, unknown> = {
+      settings: { accessMode: "limited", cdpMode: "always", sessionMinutes: 30 },
+    };
+    return Effect.gen(function* () {
+      yield* assertToolAccess({ tool: "evaluate", advanced: true });
+      const state = yield* getAccessState;
+      expect(state.settings.cdpMode).toBe("always");
+      expect(state.sessionActive).toBe(false);
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
+});

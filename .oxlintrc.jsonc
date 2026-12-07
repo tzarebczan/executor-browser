@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "react", "unicorn", "oxc"],
+  "rules": {
+    "typescript/no-explicit-any": "error",
+    "require-yield": "off",
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "lucide-react",
+            "message": "Executor uses one icon set: Hugeicons (@hugeicons/react with @hugeicons/core-free-icons).",
+          },
+        ],
+      },
+    ],
+  },
+  "ignorePatterns": ["extension/", "dist/", "node_modules/", "public/", "bun.lock"],
+}

@@ -1,0 +1,118 @@
+import { Context, Effect, Layer } from "effect";
+import { ExtensionRpcError } from "../contracts/errors.ts";
+import type { RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
+
+export class ExtensionClient extends Context.Service<
+  ExtensionClient,
+  {
+    readonly call: <K extends RuntimeRequest["_tag"]>(
+      request: Extract<RuntimeRequest, { _tag: K }>,
+    ) => Effect.Effect<RuntimeResponses[K], ExtensionRpcError>;
+    readonly openOptionsPage: () => Effect.Effect<void>;
+    readonly openSidePanel: () => Effect.Effect<void>;
+    readonly onStorageChange: (listener: () => void) => () => void;
+  }
+>()("executor-browser/ExtensionClient") {}
+
+export const hasChromeRuntime = (): boolean =>
+  typeof chrome !== "undefined" && typeof chrome.runtime?.sendMessage === "function";
+
+export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
+  call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
+    Effect.tryPromise({
+      try: async () => {
+        const response = (await chrome.runtime.sendMessage(request)) as
+          | RuntimeResponses[K]
+          | { ok?: false; error?: string }
+          | undefined;
+        if (response === undefined) {
+          throw new Error("Extension service worker did not respond");
+        }
+        if (
+          typeof response === "object" &&
+          response !== null &&
+          "ok" in response &&
+          response.ok === false &&
+          !("verdict" in response) &&
+          !("invalid" in response)
+        ) {
+          throw new Error(String((response as { error?: unknown }).error ?? "Request failed"));
+        }
+        return response as RuntimeResponses[K];
+      },
+      catch: (error) =>
+        new ExtensionRpcError({
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    }),
+  openOptionsPage: () =>
+    Effect.sync(() => {
+      chrome.runtime.openOptionsPage?.();
+    }),
+  openSidePanel: () =>
+    Effect.tryPromise({
+      try: async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.windowId != null && chrome.sidePanel?.open) {
+          await chrome.sidePanel.open({ windowId: tab.windowId });
+        }
+      },
+      catch: () => undefined,
+    }).pipe(Effect.ignore),
+  onStorageChange: (listener) => {
+    const cleanups: Array<() => void> = [];
+    let tabTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleTabRefresh = () => {
+      if (tabTimer !== undefined) clearTimeout(tabTimer);
+      tabTimer = setTimeout(() => {
+        tabTimer = undefined;
+        listener();
+      }, 200);
+    };
+
+    if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+      const handler = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+        if (area !== "local") return;
+        if (changes.settings || changes.activity || changes.browserControlSession) {
+          listener();
+        }
+      };
+      chrome.storage.onChanged.addListener(handler);
+      cleanups.push(() => chrome.storage.onChanged.removeListener(handler));
+    }
+
+    if (typeof chrome !== "undefined" && chrome.tabs) {
+      const onCreated = () => scheduleTabRefresh();
+      const onRemoved = () => scheduleTabRefresh();
+      const onUpdated = (_id: number, info: { groupId?: number; status?: string }) => {
+        if (info.groupId !== undefined || info.status === "complete") scheduleTabRefresh();
+      };
+      chrome.tabs.onCreated?.addListener(onCreated);
+      chrome.tabs.onRemoved?.addListener(onRemoved);
+      chrome.tabs.onUpdated?.addListener(onUpdated);
+      cleanups.push(() => {
+        if (tabTimer !== undefined) clearTimeout(tabTimer);
+        chrome.tabs.onCreated?.removeListener(onCreated);
+        chrome.tabs.onRemoved?.removeListener(onRemoved);
+        chrome.tabs.onUpdated?.removeListener(onUpdated);
+      });
+    }
+
+    if (typeof window !== "undefined") {
+      const onFocus = () => listener();
+      const onVisibility = () => {
+        if (document.visibilityState === "visible") listener();
+      };
+      window.addEventListener("focus", onFocus);
+      document.addEventListener("visibilitychange", onVisibility);
+      cleanups.push(() => {
+        window.removeEventListener("focus", onFocus);
+        document.removeEventListener("visibilitychange", onVisibility);
+      });
+    }
+
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  },
+});

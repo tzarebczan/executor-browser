@@ -1,0 +1,93 @@
+import { Schema } from "effect";
+import {
+  AccessAdvertisement,
+  AccessMode,
+  CdpMode,
+  ControlSession,
+  FullAccessMode,
+} from "./access.ts";
+import { ActivityEntry } from "./activity.ts";
+import {
+  ChannelStatus,
+  ControlledTab,
+  CredentialCheckResult,
+  DetectResult,
+  ProbeResult,
+} from "./protocol.ts";
+import { RedactedSettings } from "./settings.ts";
+
+export const ExtensionStatus = Schema.Struct({
+  settings: RedactedSettings,
+  executor: ProbeResult,
+  channel: ChannelStatus,
+  driveReady: Schema.Boolean,
+  access: AccessAdvertisement,
+  controlSession: Schema.NullOr(ControlSession),
+  tabs: Schema.Array(ControlledTab),
+  activity: Schema.Array(ActivityEntry),
+  manifestVersion: Schema.String,
+});
+export type ExtensionStatus = typeof ExtensionStatus.Type;
+
+const SettingsPatchSchema = Schema.Struct({
+  executorUrl: Schema.optionalKey(Schema.String),
+  groupTitle: Schema.optionalKey(Schema.String),
+  groupColor: Schema.optionalKey(Schema.String),
+  connectionLabel: Schema.optionalKey(Schema.String),
+  accessMode: Schema.optionalKey(AccessMode),
+  allowedHosts: Schema.optionalKey(Schema.Array(Schema.String)),
+  advancedMode: Schema.optionalKey(Schema.Boolean),
+  cdpMode: Schema.optionalKey(CdpMode),
+  fullAccess: Schema.optionalKey(FullAccessMode),
+  sessionMinutes: Schema.optionalKey(Schema.Number),
+});
+
+export const RuntimeRequest = Schema.Union([
+  Schema.Struct({ _tag: Schema.Literal("GetStatus") }),
+  Schema.Struct({
+    _tag: Schema.Literal("SaveSettings"),
+    settings: SettingsPatchSchema,
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("SaveSecrets"),
+    executorUrl: Schema.optionalKey(Schema.String),
+    executorApiKey: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({ _tag: Schema.Literal("DisconnectExecutor") }),
+  Schema.Struct({
+    _tag: Schema.Literal("DetectExecutor"),
+    candidates: Schema.Array(Schema.String),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("ProbeExecutor"),
+    url: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({ _tag: Schema.Literal("VerifyExecutorAuth") }),
+  Schema.Struct({ _tag: Schema.Literal("StartControlSession") }),
+  Schema.Struct({ _tag: Schema.Literal("EndControlSession") }),
+  Schema.Struct({
+    _tag: Schema.Literal("OpenAgentTab"),
+    url: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    _tag: Schema.Literal("RemoveActivity"),
+    id: Schema.String,
+  }),
+  Schema.Struct({ _tag: Schema.Literal("ClearActivity") }),
+]);
+export type RuntimeRequest = typeof RuntimeRequest.Type;
+
+export interface RuntimeResponses {
+  readonly GetStatus: ExtensionStatus;
+  readonly SaveSettings: { readonly ok: true; readonly settings: RedactedSettings };
+  readonly SaveSecrets: { readonly ok: true; readonly hasApiKey: boolean };
+  readonly DisconnectExecutor: { readonly ok: true; readonly hasApiKey: boolean };
+  readonly DetectExecutor: DetectResult;
+  readonly ProbeExecutor: ProbeResult;
+  readonly VerifyExecutorAuth: CredentialCheckResult;
+  readonly StartControlSession: { readonly ok: true; readonly session: ControlSession };
+  readonly EndControlSession: { readonly ok: true };
+  readonly OpenAgentTab: { readonly ok: true; readonly tabId: number | null };
+  readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
+  readonly ClearActivity: { readonly ok: true };
+}

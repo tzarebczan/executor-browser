@@ -1,0 +1,174 @@
+import { access, readdir, readFile } from "node:fs/promises";
+import { extname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "vitest";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const SELF = fileURLToPath(import.meta.url);
+const STATES = ["off", "error", "live", "active"] as const;
+
+async function* walk(
+  dir: string,
+  extensions: ReadonlySet<string>,
+  skip: ReadonlySet<string>,
+): AsyncGenerator<string> {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (skip.has(entry.name)) continue;
+      yield* walk(join(dir, entry.name), extensions, skip);
+    } else if (extensions.has(extname(entry.name))) {
+      yield join(dir, entry.name);
+    }
+  }
+}
+
+async function readPngMeta(relativePath: string) {
+  const bytes = await readFile(join(ROOT, relativePath));
+  expect(bytes.subarray(1, 4).toString("ascii"), relativePath).toBe("PNG");
+  return {
+    width: bytes.readUInt32BE(16),
+    height: bytes.readUInt32BE(20),
+    colourType: bytes.readUInt8(25),
+  };
+}
+
+describe("security and shipped-asset invariants", () => {
+  test("does not expose browser control to web pages", async () => {
+    const manifest = JSON.parse(await readFile(join(ROOT, "public/manifest.json"), "utf8")) as {
+      externally_connectable?: unknown;
+    };
+    const background = await readFile(join(ROOT, "src/background/index.ts"), "utf8");
+    expect(manifest.externally_connectable).toBeUndefined();
+    expect(background).not.toMatch(/onMessageExternal/);
+    expect(background).not.toMatch(/pairFromWeb/);
+  });
+
+  test("uses one owned-tab source for both UI status and remote tools", async () => {
+    const background = await readFile(join(ROOT, "src/background/index.ts"), "utf8");
+    expect(background).toContain('from "../implementation/browser-tools.ts"');
+    expect(background).not.toMatch(/async function listAgentTabs/);
+    expect(background).not.toMatch(/chrome\.windows\.getAll/);
+  });
+
+  test("does not truncate screenshot results", async () => {
+    const channel = await readFile(join(ROOT, "src/implementation/channel.ts"), "utf8");
+    expect(channel).not.toMatch(/delete payload\._fullDataUrl/);
+    expect(channel).not.toMatch(/payload\.dataUrl\s*=/);
+  });
+
+  test("reports the shipped version from the manifest, never a hand-written copy", async () => {
+    for (const file of [
+      "src/implementation/channel.ts",
+      "src/implementation/browser-identity.ts",
+      "src/background/index.ts",
+      "src/panel/App.tsx",
+      "sidebar.html",
+    ]) {
+      const source = await readFile(join(ROOT, file), "utf8");
+      expect(source, file).not.toMatch(/version:\s*["']\d+\.\d+\.\d+["']/);
+      expect(source, file).not.toMatch(/v\d+\.\d+\.\d+/);
+    }
+    const chromeLive = await readFile(join(ROOT, "src/implementation/chrome-live.ts"), "utf8");
+    expect(chromeLive).toContain("chrome.runtime.getManifest().version");
+  });
+
+  test("activity entries and UI do not leak bridge or reverse-channel jargon", async () => {
+    for (const file of ["src/implementation/channel.ts", "src/implementation/activity.ts"]) {
+      const text = await readFile(join(ROOT, file), "utf8");
+      for (const [, message] of text.matchAll(/message:\s*(["`])([^"`]*)\1/g)) {
+        expect(message, file).not.toMatch(/reverse|bridge/i);
+      }
+      for (const [, summary] of text.matchAll(/(?:summary|detail):\s*"([^"]*)"/g)) {
+        expect(summary, file).not.toMatch(/reverse|bridge/i);
+      }
+    }
+
+    const panel = await readFile(join(ROOT, "src/panel/App.tsx"), "utf8");
+    const allowed = new Set(['"reverse"', '"bridge-missing"', '"/api/browser-bridge/mcp"']);
+    for (const line of panel.split("\n")) {
+      if (/^\s*(\/\/|\*|\/\*|import\b)/.test(line)) continue;
+      for (const literal of line.match(/"[^"\n]*"/g) ?? []) {
+        if (/reverse|bridge/i.test(literal)) {
+          expect(allowed.has(literal), `leaked literal ${literal}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("status icons exist as RGBA PNGs and badge text is never painted", async () => {
+    for (const size of [16, 48, 128]) {
+      const meta = await readPngMeta(`public/icons/icon${size}.png`);
+      expect(meta).toEqual({ width: size, height: size, colourType: 6 });
+    }
+    for (const state of STATES) {
+      for (const size of [16, 48]) {
+        const meta = await readPngMeta(`public/icons/icon${size}-${state}.png`);
+        expect(meta).toEqual({ width: size, height: size, colourType: 6 });
+      }
+    }
+    const chromeLive = await readFile(join(ROOT, "src/implementation/chrome-live.ts"), "utf8");
+    const badgeWrites = [...chromeLive.matchAll(/setBadgeText\(\{\s*text:\s*([^}]+?)\s*\}\)/g)];
+    expect(badgeWrites.length).toBeGreaterThan(0);
+    for (const [, value] of badgeWrites) {
+      expect(value).toBe('""');
+    }
+    expect(chromeLive).not.toMatch(/setBadgeBackgroundColor/);
+  });
+
+  test("the mark is the product's, not a look-alike", async () => {
+    await access(join(ROOT, "design/source/executor-mark.png"));
+    const generator = await readFile(join(ROOT, "design/make-icons.py"), "utf8");
+    expect(generator).toMatch(/favicon-192\.png/);
+    for (const googleColour of ["8ab4f8", "34a853", "ea4335"]) {
+      expect(generator).not.toMatch(new RegExp(googleColour, "i"));
+    }
+  });
+
+  test("ships no private hostnames or personal domains", async () => {
+    const forbidden = [
+      { pattern: /jiggytom/i, why: "personal domain" },
+      { pattern: /taile\d{6,}\.ts\.net/i, why: "private tailnet MagicDNS name" },
+      { pattern: /lab-agents/i, why: "private host name" },
+    ];
+    const offenders: string[] = [];
+    for await (const file of walk(
+      ROOT,
+      new Set([".ts", ".tsx", ".js", ".html", ".css", ".json", ".md"]),
+      new Set(["node_modules", ".git", ".claude", "extension", "dist"]),
+    )) {
+      if (file === SELF) continue;
+      const text = await readFile(file, "utf8");
+      for (const { pattern, why } of forbidden) {
+        if (pattern.test(text)) {
+          offenders.push(`${file.slice(ROOT.length)} contains a ${why}`);
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("no markup or stylesheet pulls an asset over the network, and Geist fonts are vendored", async () => {
+    const offenders: string[] = [];
+    for await (const file of walk(
+      ROOT,
+      new Set([".html", ".css"]),
+      new Set(["node_modules", ".git", ".claude", "fonts"]),
+    )) {
+      const text = await readFile(file, "utf8");
+      for (const match of text.matchAll(/(?:href|src)\s*=\s*["']https?:\/\/[^"']+["']/gi)) {
+        offenders.push(`${file.slice(ROOT.length)}: ${match[0]}`);
+      }
+      for (const match of text.matchAll(/url\(\s*["']?https?:\/\/[^)"']+/gi)) {
+        offenders.push(`${file.slice(ROOT.length)}: ${match[0]}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+
+    const css = await readFile(join(ROOT, "src/ui/styles/globals.css"), "utf8");
+    expect(css).toMatch(/@font-face/);
+    for (const font of ["geist-sans.woff2", "geist-mono.woff2"]) {
+      expect(css).toContain(font);
+      await access(join(ROOT, "public/fonts", font));
+    }
+  });
+});

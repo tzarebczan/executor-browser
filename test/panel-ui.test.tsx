@@ -1,0 +1,380 @@
+// @vitest-environment happy-dom
+import { RegistryProvider } from "@effect/atom-react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Effect, Layer, Match } from "effect";
+import { afterEach, describe, expect, test } from "vitest";
+import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
+import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/contracts/rpc.ts";
+import { OptionsApp } from "../src/options/OptionsApp.tsx";
+import { PanelApp } from "../src/panel/App.tsx";
+import { createExtensionAtoms } from "../src/panel/atoms.ts";
+import { ExtensionClient } from "../src/panel/client.ts";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
+  const now = Date.now();
+  return {
+    settings: {
+      executorUrl: "https://executor.example:8445",
+      hasApiKey: true,
+      registeredAt: now - 60_000,
+      mode: "existing",
+      groupTitle: "Executor",
+      groupColor: "blue",
+      connectionLabel: "",
+      connectionName: "desktop",
+      knownExecutorUrls: ["https://executor.example:8445"],
+      accessMode: "limited",
+      allowedHosts: [],
+      advancedMode: false,
+      cdpMode: "off",
+      fullAccess: "session",
+      sessionMinutes: 30,
+    },
+    executor: {
+      ok: true,
+      verdict: "executor",
+      status: 401,
+      ms: 12,
+      url: "https://executor.example:8445",
+    },
+    channel: {
+      running: true,
+      sessionId: "bbs_1",
+      mode: "reverse",
+      lastError: null,
+      lastOkAt: now,
+      tools: [...BROWSER_TOOL_NAMES],
+      transport: "extension-reverse",
+      activeUse: null,
+      lastUse: null,
+      connection: "desktop",
+      address: "tools.browser.user.desktop",
+      browser: "Chrome",
+    },
+    driveReady: true,
+    access: {
+      mode: "limited",
+      fullAccess: "session",
+      sessionActive: false,
+      cdpMode: "off",
+      advanced: false,
+      allowedHosts: [],
+      expiresAt: null,
+    },
+    controlSession: null,
+    tabs: [
+      {
+        id: 1,
+        title: "Example",
+        url: "https://example.test",
+        active: true,
+        windowId: 1,
+        groupId: 4,
+      },
+    ],
+    activity: [
+      {
+        id: "act-1",
+        t: now - 15_000,
+        kind: "browser-use",
+        actor: "Claude",
+        summary: "Inspected page structure",
+        detail: "12 accessible nodes",
+        outcome: "ok",
+        message: "Claude: Inspected page structure",
+      },
+    ],
+    manifestVersion: "0.12.1",
+    ...overrides,
+  };
+}
+
+function makeTestHarness(initial: ExtensionStatus) {
+  let current = initial;
+  const calls: RuntimeRequest[] = [];
+  const layer = Layer.succeed(ExtensionClient, {
+    call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
+      Effect.sync(() => {
+        calls.push(request);
+        const result = Match.value(request as RuntimeRequest).pipe(
+          Match.tagsExhaustive({
+            GetStatus: () => current,
+            SaveSettings: ({ settings }) => {
+              current = {
+                ...current,
+                settings: { ...current.settings, ...settings },
+              };
+              return { ok: true as const, settings: current.settings };
+            },
+            SaveSecrets: ({ executorUrl, executorApiKey }) => {
+              current = {
+                ...current,
+                settings: {
+                  ...current.settings,
+                  ...(executorUrl !== undefined ? { executorUrl } : {}),
+                  ...(executorApiKey !== undefined ? { hasApiKey: Boolean(executorApiKey) } : {}),
+                },
+              };
+              return { ok: true as const, hasApiKey: current.settings.hasApiKey };
+            },
+            DisconnectExecutor: () => {
+              current = {
+                ...current,
+                settings: { ...current.settings, hasApiKey: false },
+                channel: { ...current.channel, running: false, mode: "idle", sessionId: null },
+              };
+              return { ok: true as const, hasApiKey: false };
+            },
+            DetectExecutor: () => ({ ok: false, verdict: "unreachable", tried: [] }),
+            ProbeExecutor: () => current.executor,
+            VerifyExecutorAuth: () => ({ ok: true, invalid: false, status: 200 }),
+            StartControlSession: () => {
+              const now = Date.now();
+              const session = {
+                id: "ctrl_1",
+                mode: current.settings.accessMode,
+                actor: "User",
+                startedAt: now,
+                expiresAt: now + current.settings.sessionMinutes * 60_000,
+              };
+              current = { ...current, controlSession: session };
+              return { ok: true as const, session };
+            },
+            EndControlSession: () => {
+              current = { ...current, controlSession: null };
+              return { ok: true as const };
+            },
+            OpenAgentTab: () => ({ ok: true as const, tabId: 5 }),
+            RemoveActivity: ({ id }) => {
+              const activity = current.activity.filter((entry) => entry.id !== id);
+              current = { ...current, activity };
+              return { ok: true as const, activity };
+            },
+            ClearActivity: () => {
+              current = { ...current, activity: [] };
+              return { ok: true as const };
+            },
+          }),
+        );
+        return result as RuntimeResponses[K];
+      }),
+    openOptionsPage: () => Effect.void,
+    openSidePanel: () => Effect.void,
+    onStorageChange: () => () => undefined,
+  });
+
+  return { atoms: createExtensionAtoms(layer), calls };
+}
+
+describe("panel UI", () => {
+  test("renders a single-screen connected panel with radio groups, call details, and no tab set", async () => {
+    const { atoms } = makeTestHarness(makeStatus());
+    const { container } = render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Connected")).toBeTruthy();
+    });
+
+    expect(container.querySelector('[role="tablist"]')).toBeNull();
+    expect(container.querySelector('[role="tab"]')).toBeNull();
+    expect(container.querySelector("#previewImg")).toBeNull();
+    expect(container.querySelector("#tabList")).toBeNull();
+
+    expect(container.querySelector("#callName")?.textContent).toBe("desktop");
+    expect(container.querySelector("#serverLine")?.textContent).toBe("executor");
+    expect(container.querySelector("#versionLabel")?.textContent).toBe("0.12.1");
+
+    expect(screen.getByRole("radiogroup", { name: "Developer tools" })).toBeTruthy();
+    expect(screen.getByRole("radiogroup", { name: "Tabs" })).toBeTruthy();
+    expect(screen.getByText("What agents can do")).toBeTruthy();
+    expect(screen.getByText("Page scripts, console, and network")).toBeTruthy();
+    expect(screen.getByText("tools.browser.user.desktop")).toBeTruthy();
+    expect(container.querySelector("#addressRow")?.textContent).toContain(
+      "https://executor.example:8445/api/browser-bridge/mcp",
+    );
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
+  test("adding a site in the group appends a chip and clears the input", async () => {
+    const { atoms, calls } = makeTestHarness(makeStatus());
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const input = (await screen.findByLabelText("Sites in the group")) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "github.com, linear.app" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(input.value).toBe("");
+      expect(
+        calls.some(
+          (call) =>
+            call._tag === "SaveSettings" &&
+            JSON.stringify(call.settings.allowedHosts) ===
+              JSON.stringify(["github.com", "linear.app"]),
+        ),
+      ).toBe(true);
+      expect(screen.getByText("github.com")).toBeTruthy();
+      expect(screen.getByText("linear.app")).toBeTruthy();
+    });
+  });
+
+  test("shows wide-open warning when both developer tools and tabs are always on", async () => {
+    const base = makeStatus();
+    const { atoms } = makeTestHarness(
+      makeStatus({
+        settings: {
+          ...base.settings,
+          cdpMode: "always",
+          advancedMode: true,
+          accessMode: "full",
+          fullAccess: "always",
+        },
+      }),
+    );
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(
+        /Anyone with this server's key can run JavaScript in every tab/,
+      );
+      expect(screen.getByText("All Chrome tabs")).toBeTruthy();
+    });
+  });
+
+  test("shows timed access window controls and toggles session", async () => {
+    const base = makeStatus();
+    const { atoms, calls } = makeTestHarness(
+      makeStatus({
+        settings: { ...base.settings, cdpMode: "session", advancedMode: true },
+      }),
+    );
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const allowButton = await screen.findByRole("button", { name: "Allow 30 min" });
+    fireEvent.click(allowButton);
+
+    await waitFor(() => {
+      expect(calls.some((call) => call._tag === "StartControlSession")).toBe(true);
+      expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    });
+  });
+
+  test("hosted setup shows tokens link; loopback setup hides it", async () => {
+    const base = makeStatus();
+    const hosted = makeTestHarness(
+      makeStatus({
+        settings: { ...base.settings, hasApiKey: false },
+        channel: { ...base.channel, running: false, mode: "idle" },
+      }),
+    );
+    const { unmount } = render(
+      <RegistryProvider>
+        <PanelApp atoms={hosted.atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const createLink = await screen.findByRole("link", { name: "Create a key" });
+    expect(createLink.getAttribute("href")).toBe("https://executor.example:8445/account/tokens");
+    expect(screen.getByLabelText("Executor")).toBeTruthy();
+    expect(screen.getByLabelText("API key")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry connection" })).toBeNull();
+    unmount();
+
+    const local = makeTestHarness(
+      makeStatus({
+        settings: { ...base.settings, executorUrl: "http://[::1]:4312", hasApiKey: false },
+        channel: { ...base.channel, running: false, mode: "idle" },
+      }),
+    );
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={local.atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/server API key/)).toBeTruthy();
+    });
+    expect(screen.queryByRole("link", { name: "Create a key" })).toBeNull();
+  });
+
+  test("shows active agent use banner and supports removing activity entries", async () => {
+    const base = makeStatus();
+    const { atoms, calls } = makeTestHarness(
+      makeStatus({
+        channel: {
+          ...base.channel,
+          activeUse: {
+            startedAt: Date.now(),
+            actor: "Claude",
+            tool: "click",
+            summary: "Claude is running click…",
+          },
+        },
+      }),
+    );
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Claude is running click…").length).toBeGreaterThan(0);
+    });
+
+    const removeBtn = screen.getByRole("button", { name: "Remove Inspected page structure" });
+    fireEvent.click(removeBtn);
+
+    await waitFor(() => {
+      expect(calls.some((call) => call._tag === "RemoveActivity" && call.id === "act-1")).toBe(
+        true,
+      );
+    });
+  });
+
+  test("options page saves browser label and tab group title", async () => {
+    const { atoms, calls } = makeTestHarness(makeStatus());
+    render(
+      <RegistryProvider>
+        <OptionsApp atoms={atoms} />
+      </RegistryProvider>,
+    );
+
+    const labelInput = await screen.findByLabelText(/Browser label/);
+    fireEvent.change(labelInput, { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (call) => call._tag === "SaveSettings" && call.settings.connectionLabel === "work",
+        ),
+      ).toBe(true);
+    });
+  });
+});

@@ -1,0 +1,218 @@
+import { Clock, Context, Effect, Layer, Semaphore } from "effect";
+import type { ActivityEntry } from "../contracts/activity.ts";
+import type { CdpMode } from "../contracts/access.ts";
+import type { ChromeApiError } from "../contracts/errors.ts";
+import { ChromeStorage } from "../contracts/services.ts";
+import {
+  ACTIVITY_KEY,
+  MAX_ACTIVITY,
+  SETTINGS_DEFAULTS,
+  SETTINGS_KEY,
+  type ExtensionSettings,
+  type SettingsPatch,
+} from "../contracts/settings.ts";
+import {
+  normalizeAccessMode,
+  normalizeCdpMode,
+  normalizeFullAccess,
+  normalizeHosts,
+} from "./access-policy.ts";
+import { modernizeActivity } from "./activity.ts";
+
+function resolveCdpMode(
+  raw: Record<string, unknown> | undefined,
+  partial: Record<string, unknown> | undefined,
+): CdpMode {
+  if (
+    partial?.cdpMode === "always" ||
+    partial?.cdpMode === "session" ||
+    partial?.cdpMode === "off"
+  ) {
+    return partial.cdpMode;
+  }
+  if (partial && Object.hasOwn(partial, "advancedMode")) {
+    if (partial.advancedMode === false && raw?.cdpMode !== "always") return "off";
+    if (partial.advancedMode === true && (raw?.cdpMode === undefined || raw?.cdpMode === "off")) {
+      return "session";
+    }
+  }
+  return normalizeCdpMode(raw);
+}
+
+function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): ExtensionSettings {
+  const known = Array.isArray(raw.knownExecutorUrls)
+    ? raw.knownExecutorUrls.filter((item): item is string => typeof item === "string")
+    : SETTINGS_DEFAULTS.knownExecutorUrls;
+  return {
+    executorUrl:
+      typeof raw.executorUrl === "string" ? raw.executorUrl : SETTINGS_DEFAULTS.executorUrl,
+    executorApiKey:
+      typeof raw.executorApiKey === "string"
+        ? raw.executorApiKey
+        : SETTINGS_DEFAULTS.executorApiKey,
+    registeredAt:
+      typeof raw.registeredAt === "number" ? raw.registeredAt : SETTINGS_DEFAULTS.registeredAt,
+    mode: typeof raw.mode === "string" ? raw.mode : SETTINGS_DEFAULTS.mode,
+    groupTitle:
+      typeof raw.groupTitle === "string" && raw.groupTitle.trim()
+        ? raw.groupTitle
+        : SETTINGS_DEFAULTS.groupTitle,
+    groupColor: typeof raw.groupColor === "string" ? raw.groupColor : SETTINGS_DEFAULTS.groupColor,
+    connectionLabel:
+      typeof raw.connectionLabel === "string"
+        ? raw.connectionLabel
+        : SETTINGS_DEFAULTS.connectionLabel,
+    connectionName:
+      typeof raw.connectionName === "string"
+        ? raw.connectionName
+        : SETTINGS_DEFAULTS.connectionName,
+    knownExecutorUrls: known,
+    accessMode: normalizeAccessMode(raw.accessMode ?? SETTINGS_DEFAULTS.accessMode),
+    fullAccess: normalizeFullAccess(raw.fullAccess ?? SETTINGS_DEFAULTS.fullAccess),
+    allowedHosts: normalizeHosts(raw.allowedHosts ?? SETTINGS_DEFAULTS.allowedHosts),
+    cdpMode,
+    advancedMode: cdpMode !== "off",
+    sessionMinutes: Math.max(
+      5,
+      Math.min(240, Number(raw.sessionMinutes) || SETTINGS_DEFAULTS.sessionMinutes),
+    ),
+  };
+}
+
+export class SettingsStore extends Context.Service<
+  SettingsStore,
+  {
+    readonly getSettings: () => Effect.Effect<ExtensionSettings, ChromeApiError>;
+    readonly setSettings: (
+      partial: SettingsPatch,
+    ) => Effect.Effect<ExtensionSettings, ChromeApiError>;
+    readonly getActivity: () => Effect.Effect<readonly ActivityEntry[], ChromeApiError>;
+    readonly pushActivity: (
+      entry: Partial<ActivityEntry> & { readonly kind: string; readonly message: string },
+    ) => Effect.Effect<readonly ActivityEntry[], ChromeApiError>;
+    readonly clearActivity: () => Effect.Effect<readonly ActivityEntry[], ChromeApiError>;
+    readonly removeActivityEntry: (
+      id: string,
+    ) => Effect.Effect<readonly ActivityEntry[], ChromeApiError>;
+  }
+>()("executor-browser/SettingsStore") {}
+
+export const SettingsStoreLive = Layer.effect(
+  SettingsStore,
+  Effect.gen(function* () {
+    const storage = yield* ChromeStorage;
+    const settingsLock = yield* Semaphore.make(1);
+    const activityLock = yield* Semaphore.make(1);
+
+    const readRawSettings = Effect.gen(function* () {
+      const stored = yield* storage.get(SETTINGS_KEY);
+      const raw =
+        stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
+          ? { ...(stored[SETTINGS_KEY] as Record<string, unknown>) }
+          : {};
+      delete raw.activity;
+      return raw;
+    });
+
+    const readActivityUnlocked = Effect.gen(function* () {
+      const stored = yield* storage.get([ACTIVITY_KEY, SETTINGS_KEY]);
+      const settingsBlob =
+        stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
+          ? (stored[SETTINGS_KEY] as Record<string, unknown>)
+          : undefined;
+      const raw = Array.isArray(stored[ACTIVITY_KEY])
+        ? stored[ACTIVITY_KEY]
+        : Array.isArray(settingsBlob?.activity)
+          ? settingsBlob.activity
+          : [];
+      return modernizeActivity(raw).entries;
+    });
+
+    const getSettings = () =>
+      Effect.gen(function* () {
+        const raw = yield* readRawSettings;
+        const cdpMode = normalizeCdpMode(raw);
+        return hydrateSettings(raw, cdpMode);
+      });
+
+    const setSettings = (partial: SettingsPatch) =>
+      settingsLock.withPermits(1)(
+        Effect.gen(function* () {
+          const raw = yield* readRawSettings;
+          const patchRecord: Record<string, unknown> = { ...partial };
+          delete patchRecord.activity;
+          const cdpMode = resolveCdpMode(raw, patchRecord);
+          const merged = { ...raw, ...patchRecord };
+          delete merged.activity;
+          const next = hydrateSettings(merged, cdpMode);
+          yield* storage.set({ [SETTINGS_KEY]: next });
+          return next;
+        }),
+      );
+
+    const getActivity = () =>
+      activityLock.withPermits(1)(
+        Effect.gen(function* () {
+          const stored = yield* storage.get([ACTIVITY_KEY, SETTINGS_KEY]);
+          const own = Array.isArray(stored[ACTIVITY_KEY]) ? stored[ACTIVITY_KEY] : null;
+          const settingsBlob =
+            stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
+              ? (stored[SETTINGS_KEY] as Record<string, unknown>)
+              : undefined;
+          const legacy = Array.isArray(settingsBlob?.activity) ? settingsBlob.activity : [];
+          const source = own ?? legacy;
+          if (!own && source.length === 0) return [];
+          const { entries, changed } = modernizeActivity(source);
+          if (changed || !own) {
+            yield* storage.set({ [ACTIVITY_KEY]: entries });
+          }
+          return entries;
+        }),
+      );
+
+    const pushActivity = (
+      entry: Partial<ActivityEntry> & { readonly kind: string; readonly message: string },
+    ) =>
+      activityLock.withPermits(1)(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const current = yield* readActivityUnlocked;
+          const full: ActivityEntry = {
+            ...entry,
+            id: entry.id || `event-${now}-${Math.random().toString(36).slice(2, 8)}`,
+            t: entry.t ?? now,
+          };
+          const next = [full, ...current].slice(0, MAX_ACTIVITY);
+          yield* storage.set({ [ACTIVITY_KEY]: next });
+          return next;
+        }),
+      );
+
+    const clearActivity = () =>
+      activityLock.withPermits(1)(
+        Effect.gen(function* () {
+          yield* storage.set({ [ACTIVITY_KEY]: [] });
+          return [];
+        }),
+      );
+
+    const removeActivityEntry = (id: string) =>
+      activityLock.withPermits(1)(
+        Effect.gen(function* () {
+          const current = yield* readActivityUnlocked;
+          const next = current.filter((entry) => entry.id !== id);
+          yield* storage.set({ [ACTIVITY_KEY]: next });
+          return next;
+        }),
+      );
+
+    return {
+      getSettings,
+      setSettings,
+      getActivity,
+      pushActivity,
+      clearActivity,
+      removeActivityEntry,
+    };
+  }),
+);

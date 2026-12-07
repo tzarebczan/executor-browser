@@ -1,0 +1,403 @@
+import { Effect, Layer } from "effect";
+import { beforeEach, describe, expect, test } from "vitest";
+import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
+import { BrowserTools, BrowserToolsLive } from "../src/implementation/browser-tools.ts";
+import { CdpTools } from "../src/implementation/cdp-tools.ts";
+import { SettingsStoreLive } from "../src/implementation/settings-store.ts";
+import { makeMemoryStorageLayer } from "./helpers.ts";
+
+interface FakeTab {
+  id: number;
+  groupId: number;
+  windowId: number;
+  url: string;
+  active: boolean;
+  status?: string;
+}
+
+const state: {
+  groupId: number | null;
+  store: Record<string, unknown>;
+  tabs: Map<number, FakeTab>;
+  tabListeners: Set<(id: number, info: { status?: string; url?: string }) => void>;
+  pendingCreate: ((tab: FakeTab) => void) | null;
+  executeScript: (options: {
+    func: (...args: unknown[]) => unknown;
+    args: unknown[];
+  }) => Array<{ frameId?: number; result: unknown }>;
+  captureDataUrl: string;
+} = {
+  groupId: 11,
+  store: {},
+  tabs: new Map(),
+  tabListeners: new Set(),
+  pendingCreate: null,
+  executeScript: () => {
+    throw new Error("unexpected script execution");
+  },
+  captureDataUrl: "data:image/jpeg;base64,full-image-data",
+};
+
+function installFakeChrome() {
+  (globalThis as unknown as { chrome: unknown }).chrome = {
+    tabGroups: {
+      async query({ title }: { title: string }) {
+        return state.groupId != null && title === "Executor"
+          ? [{ id: state.groupId, title: "Executor" }]
+          : [];
+      },
+      async get(groupId: number) {
+        if (groupId !== state.groupId) throw new Error("missing group");
+        return { id: groupId, title: "Executor" };
+      },
+      async update() {},
+    },
+    tabs: {
+      async query() {
+        return [...state.tabs.values()];
+      },
+      async get(tabId: number) {
+        const tab = state.tabs.get(tabId);
+        if (!tab) throw new Error("missing tab");
+        return tab;
+      },
+      async group() {
+        return state.groupId ?? 11;
+      },
+      async create({ active }: { active: boolean }) {
+        const tab: FakeTab = {
+          id: 20,
+          groupId: -1,
+          windowId: 1,
+          url: "",
+          status: "loading",
+          active,
+        };
+        state.tabs.set(tab.id, tab);
+        state.pendingCreate?.(tab);
+        return tab;
+      },
+      async update(tabId: number, patch: Partial<FakeTab>) {
+        const tab = state.tabs.get(tabId);
+        if (tab) Object.assign(tab, patch);
+        return tab;
+      },
+      async captureVisibleTab() {
+        return state.captureDataUrl;
+      },
+      onUpdated: {
+        addListener(fn: (id: number, info: { status?: string; url?: string }) => void) {
+          state.tabListeners.add(fn);
+        },
+        removeListener(fn: (id: number, info: { status?: string; url?: string }) => void) {
+          state.tabListeners.delete(fn);
+        },
+      },
+    },
+    scripting: {
+      async executeScript(options: { func: (...args: unknown[]) => unknown; args: unknown[] }) {
+        return state.executeScript(options);
+      },
+    },
+  };
+}
+
+function makeToolsLayer() {
+  const storageLayer = makeMemoryStorageLayer(state.store);
+  const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
+  const cdpLayer = Layer.succeed(CdpTools, {
+    runCdpTool: () => Effect.succeed({ ok: true }),
+  });
+  return BrowserToolsLive.pipe(Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)));
+}
+
+async function runTool(tool: string, args: Record<string, unknown> = {}) {
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const tools = yield* BrowserTools;
+      return yield* tools.runBrowserTool(tool, args);
+    }).pipe(Effect.provide(makeToolsLayer())),
+  );
+}
+
+function completeNavigation(tabId: number, url: string) {
+  const tab = state.tabs.get(tabId);
+  if (tab) Object.assign(tab, { url, status: "complete" });
+  for (const listener of state.tabListeners) listener(tabId, { status: "loading", url });
+  for (const listener of state.tabListeners) listener(tabId, { status: "complete" });
+}
+
+beforeEach(() => {
+  installFakeChrome();
+  state.groupId = 11;
+  state.store = {
+    executorAgentGroupId: 11,
+    executorAgentGroupMigrated: true,
+    settings: { groupTitle: "Executor" },
+  };
+  state.tabs = new Map([
+    [1, { id: 1, groupId: 11, windowId: 1, url: "https://example.test", active: true }],
+    [7, { id: 7, groupId: 99, windowId: 1, url: "https://private.test", active: false }],
+  ]);
+  state.tabListeners = new Set();
+  state.pendingCreate = null;
+  state.executeScript = () => {
+    throw new Error("unexpected script execution");
+  };
+});
+
+describe("browser-tools", () => {
+  test("offers no tool that starts a control session", async () => {
+    expect(BROWSER_TOOL_NAMES.some((name) => /session[._]start/i.test(name))).toBe(false);
+    const result = await runTool("session.start", {});
+    expect(result.ok).toBe(false);
+  });
+
+  test("reports and ends a control session even while access is paused", async () => {
+    state.store.settings = { groupTitle: "Executor", accessMode: "full" };
+
+    const status = await runTool("session.status", {});
+    expect(status.ok).toBe(true);
+    expect(status.mode).toBe("full");
+    expect(status.sessionActive).toBe(false);
+
+    const stopped = await runTool("session.stop", {});
+    expect(stopped).toEqual({ ok: true, stopped: true });
+  });
+
+  test("opening a tab reports where it landed, not an empty URL", async () => {
+    state.pendingCreate = (tab) => {
+      setTimeout(() => completeNavigation(tab.id, "https://example.test/landed"), 10);
+    };
+
+    const result = await runTool("tabs.open", { url: "https://example.test/landed" });
+    expect(result.ok).toBe(true);
+    expect((result.tab as { url: string }).url).toBe("https://example.test/landed");
+  });
+
+  test("a click that navigates reports the new URL and retires the old snapshot", async () => {
+    state.executeScript = () => {
+      setTimeout(() => completeNavigation(1, "https://example.test/next"), 10);
+      return [{ result: { ok: true, tag: "a", text: "Learn more" } }];
+    };
+
+    const result = await runTool("click", { tabId: 1, selector: "a" });
+    expect(result.ok).toBe(true);
+    expect(result.navigated).toBe(true);
+    expect(result.url).toBe("https://example.test/next");
+  });
+
+  test("a click that does not navigate returns promptly and says so", async () => {
+    state.executeScript = () => [{ result: { ok: true, tag: "button", text: "Menu" } }];
+    const started = Date.now();
+    const result = await runTool("click", { tabId: 1, selector: "button" });
+    expect(result.ok).toBe(true);
+    expect(result.navigated).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("rejects an explicit tab outside the extension-owned group", async () => {
+    const result = await runTool("snapshot", { tabId: 7 });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("TAB_OUTSIDE_EXECUTOR_GROUP");
+  });
+
+  test("does not fall back to a personal active tab when no owned group exists", async () => {
+    delete state.store.executorAgentGroupId;
+    const result = await runTool("snapshot", {});
+    expect(result.ok).toBe(false);
+  });
+
+  test("enforces the site allowlist when no tabId is supplied", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["example.com"],
+    };
+    state.tabs = new Map([
+      [1, { id: 1, groupId: 11, windowId: 1, url: "https://out-of-scope.test/s", active: true }],
+    ]);
+
+    for (const [tool, args] of [
+      ["snapshot", {}],
+      ["click", { selector: "body" }],
+      ["type", { text: "x", selector: "input" }],
+      ["screenshot", {}],
+    ] as const) {
+      const result = await runTool(tool, args);
+      expect(result.ok, tool).toBe(false);
+      expect(result.code, tool).toBe("HOST_NOT_IN_ALLOWLIST");
+    }
+  });
+
+  test("a refusal names the host but never the forbidden URL", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["example.com"],
+    };
+    state.tabs = new Map([
+      [
+        1,
+        {
+          id: 1,
+          groupId: 11,
+          windowId: 1,
+          url: "https://bank.test/oauth/callback?code=SUPERSECRET&state=x",
+          active: true,
+        },
+      ],
+    ]);
+
+    const result = await runTool("snapshot", {});
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("HOST_NOT_IN_ALLOWLIST");
+    expect(String(result.error)).not.toContain("SUPERSECRET");
+    expect(String(result.error)).not.toContain("oauth/callback");
+    expect(String(result.error)).toContain("bank.test");
+  });
+
+  test("allows the implicit active tab when it is inside the allowlist", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["example.test"],
+    };
+    state.tabs = new Map([
+      [1, { id: 1, groupId: 11, windowId: 1, url: "https://app.example.test/ok", active: true }],
+    ]);
+    state.executeScript = () => [
+      { frameId: 0, result: { url: "https://app.example.test/ok", title: "ok", nodes: [] } },
+    ];
+
+    const result = await runTool("snapshot", {});
+    expect(result.ok).toBe(true);
+  });
+
+  test("migrates one existing legacy Executor group to owned storage", async () => {
+    delete state.store.executorAgentGroupId;
+    state.store.executorAgentGroupMigrated = false;
+
+    const result = await runTool("tabs.list", {});
+    expect(result.ok).toBe(true);
+    expect((result.tabs as unknown[]).length).toBe(1);
+    expect(state.store.executorAgentGroupId).toBe(11);
+    expect(state.store.executorAgentGroupMigrated).toBe(true);
+  });
+
+  test("submits a form exactly once", async () => {
+    let requestSubmitCalls = 0;
+    let submitCalls = 0;
+    const form = {
+      requestSubmit() {
+        requestSubmitCalls += 1;
+      },
+      submit() {
+        submitCalls += 1;
+      },
+    };
+    const element = {
+      value: "",
+      isContentEditable: false,
+      tagName: "INPUT",
+      focus() {},
+      dispatchEvent() {},
+      closest() {
+        return form;
+      },
+    };
+    (globalThis as unknown as { document: unknown }).document = {
+      activeElement: element,
+      body: {},
+      querySelector() {
+        return element;
+      },
+    };
+    (globalThis as unknown as { Event: unknown }).Event = class {};
+    (globalThis as unknown as { KeyboardEvent: unknown }).KeyboardEvent = class {};
+    state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+
+    const result = await runTool("type", {
+      tabId: 1,
+      selector: "#query",
+      text: "executor",
+      submit: true,
+    });
+    expect(result.ok).toBe(true);
+    expect(requestSubmitCalls).toBe(1);
+    expect(submitCalls).toBe(0);
+  });
+
+  test("uses the selector cached by snapshot for node-index clicks and clears it on navigate", async () => {
+    let call = 0;
+    let clickedSelector: string | null = null;
+    const layer = makeToolsLayer();
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        state.executeScript = ({ func, args }) => {
+          call += 1;
+          if (call === 1) {
+            return [
+              {
+                frameId: 0,
+                result: { url: "https://example.test", nodes: [{ selector: "#save", x: 4, y: 5 }] },
+              },
+            ];
+          }
+          (globalThis as unknown as { document: unknown }).document = {
+            querySelector(selector: string) {
+              clickedSelector = selector;
+              return {
+                tagName: "BUTTON",
+                innerText: "Save",
+                scrollIntoView() {},
+                focus() {},
+                click() {},
+              };
+            },
+            elementFromPoint() {
+              return null;
+            },
+          };
+          return [{ result: func(...args) }];
+        };
+
+        yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+        const clicked = yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: 0 });
+        expect(clicked.ok).toBe(true);
+        expect(clickedSelector).toBe("#save");
+
+        yield* tools.runBrowserTool("navigate", { tabId: 1, url: "https://example.test/next" });
+        const tab = state.tabs.get(1);
+        if (tab) tab.url = "https://example.test/next";
+        state.executeScript = () => {
+          throw new Error("should not execute after expired handle");
+        };
+        const stale = yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: 0 });
+        expect(stale.ok).toBe(false);
+        expect(String(stale.error)).toMatch(/Snapshot handle expired/i);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("returns the complete screenshot data URL", async () => {
+    const result = await runTool("screenshot", { tabId: 1 });
+    expect(result.ok).toBe(true);
+    expect(result.dataUrl).toBe(state.captureDataUrl);
+  });
+
+  test("type rejects restricted chrome URLs", async () => {
+    state.tabs.set(1, {
+      id: 1,
+      groupId: 11,
+      windowId: 1,
+      url: "chrome://settings",
+      active: true,
+    });
+    const result = await runTool("type", { tabId: 1, text: "x" });
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/Restricted/i);
+  });
+});

@@ -1,0 +1,224 @@
+import { Clock, Effect } from "effect";
+import {
+  ACCESS_DEFAULTS,
+  type AccessAdvertisement,
+  type AccessMode,
+  type AccessSettings,
+  type AccessState,
+  type CdpMode,
+  type ControlSession,
+  type FullAccessMode,
+  type TabReach,
+} from "../contracts/access.ts";
+import { ACCESS_CODES, BrowserAccessError } from "../contracts/errors.ts";
+import { ChromeStorage } from "../contracts/services.ts";
+import { SESSION_KEY, SETTINGS_KEY } from "../contracts/settings.ts";
+
+export function normalizeCdpMode(
+  settings: { readonly cdpMode?: unknown; readonly advancedMode?: unknown } | undefined,
+): CdpMode {
+  if (
+    settings?.cdpMode === "always" ||
+    settings?.cdpMode === "session" ||
+    settings?.cdpMode === "off"
+  ) {
+    return settings.cdpMode;
+  }
+  return settings?.advancedMode ? "session" : "off";
+}
+
+export function normalizeFullAccess(value: unknown): FullAccessMode {
+  return value === "always" ? "always" : "session";
+}
+
+export function normalizeAccessMode(value: unknown): AccessMode {
+  return value === "full" ? "full" : "limited";
+}
+
+export function normalizeHosts(value: unknown): string[] {
+  const values = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
+  return [...new Set(values.map((host) => String(host).trim().toLowerCase()).filter(Boolean))];
+}
+
+export function tabReachFrom(
+  settings: { readonly accessMode?: AccessMode; readonly fullAccess?: FullAccessMode } | undefined,
+): TabReach {
+  if (settings?.accessMode !== "full") return "group";
+  return settings.fullAccess === "always" ? "always" : "session";
+}
+
+export function reachesAllTabs(state: AccessState | undefined): boolean {
+  return (
+    state?.settings.accessMode === "full" &&
+    (state.settings.fullAccess === "always" || state.sessionActive)
+  );
+}
+
+export function accessHostLabel(urlValue: string | undefined): string {
+  if (!urlValue) return "unknown";
+  try {
+    return new URL(urlValue).hostname.toLowerCase() || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+export function hostAllowed(
+  urlValue: string | undefined,
+  allowedHosts: readonly string[] | undefined,
+): boolean {
+  if (!allowedHosts?.length) return true;
+  if (!urlValue) return false;
+  try {
+    const host = new URL(urlValue).hostname.toLowerCase();
+    return allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
+  }
+}
+
+function asControlSession(value: unknown): ControlSession | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.id === "string" &&
+    (record.mode === "limited" || record.mode === "full") &&
+    typeof record.actor === "string" &&
+    typeof record.startedAt === "number" &&
+    typeof record.expiresAt === "number"
+  ) {
+    return {
+      id: record.id,
+      mode: record.mode,
+      actor: record.actor,
+      startedAt: record.startedAt,
+      expiresAt: record.expiresAt,
+    };
+  }
+  return null;
+}
+
+export const getAccessState = Effect.gen(function* () {
+  const storage = yield* ChromeStorage;
+  const now = yield* Clock.currentTimeMillis;
+  const stored = yield* storage.get([SETTINGS_KEY, SESSION_KEY]);
+  const storedSettings =
+    stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
+      ? (stored[SETTINGS_KEY] as Record<string, unknown>)
+      : {};
+  const cdpMode = normalizeCdpMode(storedSettings);
+  const settings: AccessSettings = {
+    accessMode: normalizeAccessMode(storedSettings.accessMode ?? ACCESS_DEFAULTS.accessMode),
+    fullAccess: normalizeFullAccess(storedSettings.fullAccess ?? ACCESS_DEFAULTS.fullAccess),
+    allowedHosts: normalizeHosts(storedSettings.allowedHosts ?? ACCESS_DEFAULTS.allowedHosts),
+    cdpMode,
+    advancedMode: cdpMode !== "off",
+    sessionMinutes: Math.max(
+      5,
+      Math.min(240, Number(storedSettings.sessionMinutes) || ACCESS_DEFAULTS.sessionMinutes),
+    ),
+  };
+
+  let session = asControlSession(stored[SESSION_KEY]);
+  if (session && session.expiresAt <= now) {
+    yield* storage.remove(SESSION_KEY);
+    session = null;
+  }
+  const sessionActive = Boolean(session && session.mode === settings.accessMode);
+  return {
+    settings,
+    session: sessionActive ? session : null,
+    sessionActive,
+  } satisfies AccessState;
+});
+
+export const startControlSession = (actor = "User") =>
+  Effect.gen(function* () {
+    const storage = yield* ChromeStorage;
+    const { settings } = yield* getAccessState;
+    const startedAt = yield* Clock.currentTimeMillis;
+    const session: ControlSession = {
+      id: `control-${startedAt}-${Math.random().toString(36).slice(2, 8)}`,
+      mode: settings.accessMode,
+      actor,
+      startedAt,
+      expiresAt: startedAt + settings.sessionMinutes * 60_000,
+    };
+    yield* storage.set({ [SESSION_KEY]: session });
+    return session;
+  });
+
+export const endControlSession = Effect.gen(function* () {
+  const storage = yield* ChromeStorage;
+  yield* storage.remove(SESSION_KEY);
+});
+
+export interface TabCandidate {
+  readonly id?: number | undefined;
+  readonly groupId?: number | undefined;
+  readonly url?: string | undefined;
+}
+
+export const assertToolAccess = (input: {
+  readonly tool?: string | undefined;
+  readonly tab?: TabCandidate | null | undefined;
+  readonly groupId?: number | null | undefined;
+  readonly advanced?: boolean | undefined;
+}) =>
+  Effect.gen(function* () {
+    const state = yield* getAccessState;
+    if (input.advanced) {
+      if (state.settings.cdpMode === "off") {
+        return yield* new BrowserAccessError({
+          message: "Advanced mode is disabled in Executor Browser settings",
+          code: ACCESS_CODES.advancedDisabled,
+        });
+      }
+      if (state.settings.cdpMode !== "always" && !state.sessionActive) {
+        return yield* new BrowserAccessError({
+          message: "Start a control session before using Advanced browser tools",
+          code: ACCESS_CODES.sessionRequired,
+        });
+      }
+    }
+    if (state.settings.accessMode === "full" && !reachesAllTabs(state)) {
+      return yield* new BrowserAccessError({
+        message: "Full access is paused. Start a control session in Executor Browser.",
+        code: ACCESS_CODES.sessionRequired,
+      });
+    }
+    const tab = input.tab;
+    if (!tab) return state;
+    const isOwned = Number.isInteger(input.groupId) && tab.groupId === input.groupId;
+    if (state.settings.accessMode === "limited" && !isOwned) {
+      return yield* new BrowserAccessError({
+        message: "Limited access only permits tabs in the Executor group",
+        code: ACCESS_CODES.outsideGroup,
+      });
+    }
+    if (
+      state.settings.accessMode === "limited" &&
+      !hostAllowed(tab.url, state.settings.allowedHosts)
+    ) {
+      return yield* new BrowserAccessError({
+        message: `Host is outside the Limited access scope: ${accessHostLabel(tab.url)}`,
+        code: ACCESS_CODES.hostNotAllowed,
+      });
+    }
+    return state;
+  });
+
+export const accessAdvertisement = Effect.gen(function* () {
+  const state = yield* getAccessState;
+  return {
+    mode: state.settings.accessMode,
+    fullAccess: state.settings.fullAccess,
+    sessionActive: state.sessionActive,
+    cdpMode: state.settings.cdpMode,
+    advanced:
+      state.settings.cdpMode === "always" ||
+      (state.settings.cdpMode === "session" && state.sessionActive),
+    allowedHosts: state.settings.allowedHosts,
+    expiresAt: state.session?.expiresAt ?? null,
+  } satisfies AccessAdvertisement;
+});

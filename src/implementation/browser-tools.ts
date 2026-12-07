@@ -1,0 +1,1115 @@
+import { Clock, Context, Duration, Effect, Layer } from "effect";
+import { ACCESS_CODES, BrowserAccessError, TOOL_CODES } from "../contracts/errors.ts";
+import { BROWSER_TOOL_NAMES, type ControlledTab } from "../contracts/protocol.ts";
+import { ChromeStorage } from "../contracts/services.ts";
+import { GROUP_MIGRATION_KEY, GROUP_STORAGE_KEY } from "../contracts/settings.ts";
+import {
+  accessAdvertisement,
+  assertToolAccess,
+  endControlSession,
+  getAccessState,
+  hostAllowed,
+  reachesAllTabs,
+} from "./access-policy.ts";
+import { CdpTools } from "./cdp-tools.ts";
+import { redactUrl } from "./redact.ts";
+import { SettingsStore } from "./settings-store.ts";
+
+const GROUP_TITLE_DEFAULT = "Executor";
+const SNAPSHOT_HANDLE_MAX = 24;
+const NAV_COMMIT_MS = 400;
+const NAV_SETTLE_MS = 15_000;
+const TOOL_CAPTURE_GAP_MS = 1100;
+
+interface SnapshotNode {
+  i: number;
+  index: number;
+  readonly tag: string;
+  readonly role?: string | undefined;
+  readonly name?: string | undefined;
+  readonly text?: string | undefined;
+  readonly href?: string | undefined;
+  readonly type?: string | undefined;
+  readonly selector: string;
+  readonly x: number;
+  readonly y: number;
+  readonly frameId?: number | undefined;
+}
+
+interface SnapshotCacheEntry {
+  readonly url: string;
+  readonly nodes: readonly SnapshotNode[];
+}
+
+function isRestrictedUrl(url = ""): boolean {
+  return /^(chrome|chrome-extension|devtools|edge|about):/i.test(url);
+}
+
+const delay = (ms: number) => Effect.sleep(Duration.millis(ms));
+
+export class BrowserTools extends Context.Service<
+  BrowserTools,
+  {
+    readonly listAgentTabs: () => Effect.Effect<readonly ControlledTab[]>;
+    readonly ensureAgentTabGroup: (tabIds: readonly number[]) => Effect.Effect<number | null>;
+    readonly runBrowserTool: (
+      tool: string,
+      args?: Record<string, unknown>,
+    ) => Effect.Effect<Record<string, unknown>>;
+  }
+>()("executor-browser/BrowserTools") {}
+
+export const BrowserToolsLive = Layer.effect(
+  BrowserTools,
+  Effect.gen(function* () {
+    const storage = yield* ChromeStorage;
+    const settingsStore = yield* SettingsStore;
+    const cdpTools = yield* CdpTools;
+    const storageLayer = Layer.succeed(ChromeStorage, storage);
+    const snapshotHandles = new Map<number, SnapshotCacheEntry>();
+    let lastToolCaptureAt = 0;
+
+    const clearSnapshotHandle = (tabId: number | null | undefined) => {
+      if (tabId != null) snapshotHandles.delete(Number(tabId));
+    };
+
+    const rememberSnapshot = (tabId: number, snapshot: SnapshotCacheEntry) => {
+      snapshotHandles.set(Number(tabId), snapshot);
+      while (snapshotHandles.size > SNAPSHOT_HANDLE_MAX) {
+        const oldest = snapshotHandles.keys().next().value;
+        if (oldest === undefined) break;
+        snapshotHandles.delete(oldest);
+      }
+    };
+
+    const getGroupTitle = settingsStore.getSettings().pipe(
+      Effect.map((settings) => settings.groupTitle || GROUP_TITLE_DEFAULT),
+      Effect.catch(() => Effect.succeed(GROUP_TITLE_DEFAULT)),
+    );
+
+    const getOwnedGroupId = Effect.gen(function* () {
+      const stored = yield* storage
+        .get([GROUP_STORAGE_KEY, GROUP_MIGRATION_KEY])
+        .pipe(Effect.catch(() => Effect.succeed<Record<string, unknown>>({})));
+      const groupId = stored[GROUP_STORAGE_KEY];
+      if (typeof groupId === "number" && Number.isInteger(groupId)) {
+        const exists = yield* Effect.tryPromise({
+          try: () => chrome.tabGroups.get(groupId),
+          catch: () => null,
+        }).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        );
+        if (exists) return groupId;
+        yield* storage.remove(GROUP_STORAGE_KEY).pipe(Effect.ignore);
+        yield* storage.set({ [GROUP_MIGRATION_KEY]: true }).pipe(Effect.ignore);
+        return null;
+      }
+
+      if (stored[GROUP_MIGRATION_KEY]) return null;
+
+      const title = yield* getGroupTitle;
+      const legacyGroups = yield* Effect.tryPromise({
+        try: () => chrome.tabGroups.query({ title }),
+        catch: () => [] as chrome.tabGroups.TabGroup[],
+      }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabGroups.TabGroup[])));
+      yield* storage.set({ [GROUP_MIGRATION_KEY]: true }).pipe(Effect.ignore);
+      if (legacyGroups.length !== 1) return null;
+
+      const legacyGroupId = legacyGroups[0]?.id;
+      if (legacyGroupId === undefined) return null;
+      yield* storage.set({ [GROUP_STORAGE_KEY]: legacyGroupId }).pipe(Effect.ignore);
+      return legacyGroupId;
+    });
+
+    const listAgentTabs = () =>
+      Effect.gen(function* () {
+        const groupId = yield* getOwnedGroupId;
+        if (groupId == null) return [] as readonly ControlledTab[];
+        const tabs = yield* Effect.tryPromise({
+          try: () => chrome.tabs.query({}),
+          catch: () => [] as chrome.tabs.Tab[],
+        }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
+        return tabs
+          .filter(
+            (tab): tab is chrome.tabs.Tab & { id: number } =>
+              tab.groupId === groupId && tab.id != null,
+          )
+          .map((tab) => ({
+            id: tab.id,
+            title: tab.title ?? "",
+            url: tab.url ?? "",
+            active: Boolean(tab.active),
+            windowId: tab.windowId,
+            groupId: tab.groupId,
+          }));
+      });
+
+    const ensureAgentTabGroup = (tabIds: readonly number[]) =>
+      Effect.gen(function* () {
+        const title = yield* getGroupTitle;
+        let groupId = yield* getOwnedGroupId;
+        if (groupId == null && tabIds.length > 0) {
+          const ids = tabIds as [number, ...number[]];
+          groupId = yield* Effect.tryPromise({
+            try: () => chrome.tabs.group({ tabIds: ids }),
+            catch: () => null,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          if (groupId != null) {
+            yield* Effect.tryPromise({
+              try: () =>
+                chrome.tabGroups.update(groupId!, { title, color: "blue", collapsed: false }),
+              catch: () => undefined,
+            }).pipe(Effect.ignore);
+            yield* storage
+              .set({ [GROUP_STORAGE_KEY]: groupId, [GROUP_MIGRATION_KEY]: true })
+              .pipe(Effect.ignore);
+          }
+        } else if (groupId != null && tabIds.length > 0) {
+          const ids = tabIds as [number, ...number[]];
+          const targetGroupId = groupId;
+          yield* Effect.tryPromise({
+            try: () => chrome.tabs.group({ tabIds: ids, groupId: targetGroupId }),
+            catch: () => undefined,
+          }).pipe(Effect.ignore);
+        }
+        return groupId ?? null;
+      });
+
+    const resolveTab = (tabId: number | null, tool?: string) =>
+      Effect.gen(function* () {
+        const groupId = yield* getOwnedGroupId;
+        let candidate: chrome.tabs.Tab | null = null;
+        if (tabId != null) {
+          candidate = yield* Effect.tryPromise({
+            try: () => chrome.tabs.get(Number(tabId)),
+            catch: () => null,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          if (!candidate) return null;
+        } else {
+          const agent = yield* listAgentTabs();
+          const preferred = agent.find((tab) => tab.active) ?? agent[0];
+          if (!preferred) return null;
+          candidate = yield* Effect.tryPromise({
+            try: () => chrome.tabs.get(preferred.id),
+            catch: () => null,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          if (!candidate) return null;
+        }
+        yield* assertToolAccess({ tool, tab: candidate, groupId });
+        return candidate;
+      });
+
+    const settledUrl = (tabId: number, fallback: string) =>
+      Effect.tryPromise({
+        try: () => chrome.tabs.get(tabId),
+        catch: () => null,
+      }).pipe(
+        Effect.map((tab) => tab?.url || fallback),
+        Effect.catch(() => Effect.succeed(fallback)),
+      );
+
+    const watchNavigation = (tabId: number) => {
+      let started = false;
+      let finished = false;
+      const listener = (id: number, changeInfo: { url?: string; status?: string }) => {
+        if (id !== tabId) return;
+        if (changeInfo.url || changeInfo.status === "loading") started = true;
+        if (changeInfo.status === "complete") finished = true;
+      };
+      chrome.tabs.onUpdated.addListener(listener);
+      return Effect.gen(function* () {
+        const commitBy = (yield* Clock.currentTimeMillis) + NAV_COMMIT_MS;
+        while (!started && (yield* Clock.currentTimeMillis) < commitBy) {
+          yield* delay(20);
+        }
+        if (!started) return false;
+        const settleBy = (yield* Clock.currentTimeMillis) + NAV_SETTLE_MS;
+        while (!finished && (yield* Clock.currentTimeMillis) < settleBy) {
+          yield* delay(25);
+        }
+        return true;
+      }).pipe(Effect.ensuring(Effect.sync(() => chrome.tabs.onUpdated.removeListener(listener))));
+    };
+
+    const settleTab = (tabId: number) =>
+      Effect.gen(function* () {
+        let finished = false;
+        const listener = (id: number, changeInfo: { status?: string }) => {
+          if (id === tabId && changeInfo.status === "complete") finished = true;
+        };
+        chrome.tabs.onUpdated.addListener(listener);
+        return yield* Effect.gen(function* () {
+          const settleBy = (yield* Clock.currentTimeMillis) + NAV_SETTLE_MS;
+          while (!finished && (yield* Clock.currentTimeMillis) < settleBy) {
+            const tab = yield* Effect.tryPromise({
+              try: () => chrome.tabs.get(tabId),
+              catch: () => null,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!tab) return;
+            if (tab.status === "complete" && tab.url) return;
+            yield* delay(25);
+          }
+        }).pipe(Effect.ensuring(Effect.sync(() => chrome.tabs.onUpdated.removeListener(listener))));
+      });
+
+    const takeSnapshot = (tabId: number | null, options: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, "snapshot");
+        if (!tab?.id) return { ok: false, error: "No tab", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) {
+          return {
+            ok: false,
+            error: "Can't snapshot browser chrome pages",
+            tab: { id: tab.id, url: tab.url },
+          };
+        }
+        const frames = yield* Effect.tryPromise({
+          try: () =>
+            chrome.scripting.executeScript({
+              target: { tabId: tab.id!, allFrames: true },
+              args: [
+                {
+                  max: Math.min(1000, Math.max(1, Number(options.maxNodes) || 200)),
+                  includeHidden: Boolean(options.includeHidden),
+                },
+              ],
+              func: (opts: { max: number; includeHidden: boolean }) => {
+                const max = opts.max;
+                const nodes: SnapshotNode[] = [];
+                const selectorFor = (el: Element): string => {
+                  if (el === document.body) return "body";
+                  if (el.id) return `#${CSS.escape(el.id)}`;
+                  const path: string[] = [];
+                  let current: Element | null = el;
+                  while (current && current !== document.body) {
+                    const tag = current.tagName.toLowerCase();
+                    const siblings = current.parentElement
+                      ? [...current.parentElement.children].filter(
+                          (candidate) => candidate.tagName === current!.tagName,
+                        )
+                      : [];
+                    const suffix =
+                      siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(current) + 1})` : "";
+                    path.unshift(`${tag}${suffix}`);
+                    current = current.parentElement;
+                  }
+                  return `body > ${path.join(" > ")}`;
+                };
+                const walk = (el: Element | null, depth: number): void => {
+                  if (!el || nodes.length >= max || depth > 8) return;
+                  if (!(el instanceof Element)) return;
+                  const tag = el.tagName.toLowerCase();
+                  if (["script", "style", "noscript", "svg", "path"].includes(tag)) return;
+                  const role = el.getAttribute("role") || "";
+                  const htmlEl = el as HTMLElement;
+                  const name =
+                    el.getAttribute("aria-label") ||
+                    el.getAttribute("placeholder") ||
+                    (htmlEl.innerText || "").trim().slice(0, 80) ||
+                    el.getAttribute("name") ||
+                    el.getAttribute("href") ||
+                    "";
+                  const interactive =
+                    ["a", "button", "input", "textarea", "select", "option"].includes(tag) ||
+                    role === "button" ||
+                    htmlEl.onclick != null ||
+                    htmlEl.tabIndex >= 0;
+                  if (interactive || (name && name.length > 1)) {
+                    const r = el.getBoundingClientRect();
+                    if (opts.includeHidden || (r.width > 0 && r.height > 0)) {
+                      nodes.push({
+                        i: nodes.length,
+                        index: nodes.length,
+                        tag,
+                        role: role || undefined,
+                        name: name.slice(0, 100) || undefined,
+                        href: tag === "a" ? el.getAttribute("href") || undefined : undefined,
+                        type: tag === "input" ? el.getAttribute("type") || undefined : undefined,
+                        selector: selectorFor(el),
+                        x: Math.round(r.x + r.width / 2),
+                        y: Math.round(r.y + r.height / 2),
+                      });
+                    }
+                  }
+                  for (const child of el.children) walk(child, depth + 1);
+                };
+                walk(document.body, 0);
+                return { url: location.href, title: document.title, nodes };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+
+        const top = (frames.find((frame) => frame.frameId === 0)?.result ?? frames[0]?.result) as
+          | { url?: string; title?: string; nodes?: SnapshotNode[] }
+          | undefined;
+        const nodes: SnapshotNode[] = frames.flatMap((frame) => {
+          const frameResult = frame.result as { nodes?: SnapshotNode[] } | undefined;
+          return (frameResult?.nodes ?? []).map((node) => ({
+            ...node,
+            i: 0,
+            index: 0,
+            frameId: frame.frameId,
+          }));
+        });
+        nodes.forEach((node, index) => {
+          node.i = index;
+          node.index = index;
+        });
+        const result = {
+          url: top?.url || tab.url || "",
+          title: top?.title || tab.title || "",
+          nodes,
+        };
+        if (result.url) {
+          rememberSnapshot(tab.id, { url: result.url, nodes: result.nodes });
+        }
+        return {
+          ok: true,
+          tab: { id: tab.id, url: tab.url, title: tab.title },
+          snapshot: result,
+        };
+      });
+
+    const clickAt = (tabId: number | null, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, "click");
+        if (!tab?.id) return { ok: false, error: "No Executor-group tab", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+
+        let selector = typeof args.selector === "string" ? args.selector : undefined;
+        let x = typeof args.x === "number" ? args.x : undefined;
+        let y = typeof args.y === "number" ? args.y : undefined;
+        let frameId = typeof args.frameId === "number" ? args.frameId : undefined;
+        const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
+
+        if (!selector && x == null && y == null && nodeIndex != null) {
+          const cached = snapshotHandles.get(tab.id);
+          const handle = cached && cached.url === tab.url ? cached.nodes[nodeIndex] : undefined;
+          if (!handle) {
+            clearSnapshotHandle(tab.id);
+            return { ok: false, error: "Snapshot handle expired; take a new snapshot" };
+          }
+          selector = handle.selector;
+          x = handle.x;
+          y = handle.y;
+          frameId = handle.frameId;
+        }
+
+        const settle = watchNavigation(tab.id);
+        const execResults = yield* Effect.tryPromise({
+          try: () =>
+            chrome.scripting.executeScript({
+              target:
+                frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
+              args: [{ x, y, selector }],
+              func: (opts: {
+                x?: number | undefined;
+                y?: number | undefined;
+                selector?: string | undefined;
+              }) => {
+                let el: Element | null = null;
+                if (opts.selector) el = document.querySelector(opts.selector);
+                if (!el && opts.x != null && opts.y != null) {
+                  el = document.elementFromPoint(opts.x, opts.y);
+                }
+                if (!el) return { ok: false, error: "Element not found" };
+                const htmlEl = el as HTMLElement;
+                htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                htmlEl.focus?.();
+                htmlEl.click();
+                return {
+                  ok: true,
+                  tag: el.tagName.toLowerCase(),
+                  text: (htmlEl.innerText || "").trim().slice(0, 80),
+                };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+        const navigated = yield* settle;
+        if (navigated) clearSnapshotHandle(tab.id);
+        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        return {
+          ...scriptResult,
+          tabId: tab.id,
+          url: yield* settledUrl(tab.id, tab.url ?? ""),
+          ...(navigated ? { navigated: true } : {}),
+        };
+      });
+
+    const typeText = (tabId: number | null, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, "type");
+        if (!tab?.id) return { ok: false, error: "No Executor-group tab", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+        if (args.text == null) return { ok: false, error: "text required" };
+
+        const execResults = yield* Effect.tryPromise({
+          try: () =>
+            chrome.scripting.executeScript({
+              target: { tabId: tab.id! },
+              args: [
+                {
+                  text: String(args.text),
+                  selector: typeof args.selector === "string" ? args.selector : undefined,
+                  submit: Boolean(args.submit),
+                },
+              ],
+              func: (opts: { text: string; selector?: string | undefined; submit: boolean }) => {
+                let el: Element | null = opts.selector
+                  ? document.querySelector(opts.selector)
+                  : document.activeElement;
+                const isEditable = (node: Element | null): boolean =>
+                  Boolean(
+                    node && ("value" in node || (node as HTMLElement).isContentEditable === true),
+                  );
+                if (!el || (el !== document.body && !isEditable(el))) {
+                  el =
+                    document.querySelector(
+                      "input:focus, textarea:focus, [contenteditable=true]:focus",
+                    ) ??
+                    document.querySelector(
+                      "input:not([type=hidden]), textarea, [contenteditable=true]",
+                    );
+                }
+                if (!el) return { ok: false, error: "No input focused, click a field first" };
+                const htmlEl = el as HTMLElement & { value?: string };
+                htmlEl.focus();
+                if ("value" in htmlEl) {
+                  htmlEl.value = opts.text;
+                  htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
+                  htmlEl.dispatchEvent(new Event("change", { bubbles: true }));
+                } else if (htmlEl.isContentEditable) {
+                  htmlEl.textContent = opts.text;
+                  htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
+                }
+                if (opts.submit) {
+                  const form = htmlEl.closest("form");
+                  if (form) {
+                    if (typeof form.requestSubmit === "function") form.requestSubmit();
+                    else form.submit();
+                  } else {
+                    htmlEl.dispatchEvent(
+                      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+                    );
+                  }
+                }
+                return { ok: true, tag: htmlEl.tagName.toLowerCase() };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        return { ...scriptResult, tabId: tab.id };
+      });
+
+    const navigate = (tabId: number | null, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const url = typeof args.url === "string" ? args.url : "";
+        if (!url) return { ok: false, error: "url required" };
+        try {
+          const parsed = new URL(url);
+          if (!["http:", "https:"].includes(parsed.protocol)) {
+            return { ok: false, error: "Only http(s) URLs are allowed" };
+          }
+        } catch {
+          return { ok: false, error: "Only http(s) URLs are allowed" };
+        }
+        const access = yield* getAccessState;
+        if (
+          access.settings.accessMode === "limited" &&
+          !hostAllowed(url, access.settings.allowedHosts)
+        ) {
+          return {
+            ok: false,
+            error: `Host is outside the configured access scope: ${url}`,
+            code: TOOL_CODES.hostNotAllowed,
+          };
+        }
+
+        const active = args.active !== false;
+        if (args.newTab) {
+          const created = yield* Effect.tryPromise({
+            try: () => chrome.tabs.create({ url, active }),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          });
+          if (created.id != null) {
+            yield* ensureAgentTabGroup([created.id]);
+            clearSnapshotHandle(created.id);
+            yield* settleTab(created.id);
+          }
+          return {
+            ok: true,
+            tab: {
+              id: created.id,
+              url: created.id != null ? yield* settledUrl(created.id, url) : url,
+            },
+          };
+        }
+
+        const tab = yield* resolveTab(tabId, "navigate");
+        if (!tab?.id) {
+          const created = yield* Effect.tryPromise({
+            try: () => chrome.tabs.create({ url, active: true }),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          });
+          if (created.id != null) {
+            yield* ensureAgentTabGroup([created.id]);
+            clearSnapshotHandle(created.id);
+            yield* settleTab(created.id);
+          }
+          return {
+            ok: true,
+            tab: {
+              id: created.id,
+              url: created.id != null ? yield* settledUrl(created.id, url) : url,
+            },
+          };
+        }
+
+        clearSnapshotHandle(tab.id);
+        const settle = watchNavigation(tab.id);
+        yield* Effect.tryPromise({
+          try: () => chrome.tabs.update(tab.id!, { url }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+        const navigated = yield* settle;
+        return {
+          ok: true,
+          tab: {
+            id: tab.id,
+            url: navigated ? yield* settledUrl(tab.id, url) : url,
+          },
+        };
+      });
+
+    const screenshot = (tabId: number | null) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, "screenshot");
+        if (!tab?.windowId) return { ok: false, error: "No tab window", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+        if (tab.id != null) {
+          yield* Effect.tryPromise({
+            try: () => chrome.tabs.update(tab.id!, { active: true }),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          });
+        }
+        const now = yield* Clock.currentTimeMillis;
+        const wait = Math.max(0, TOOL_CAPTURE_GAP_MS - (now - lastToolCaptureAt));
+        yield* delay(wait > 0 ? wait : 100);
+        lastToolCaptureAt = yield* Clock.currentTimeMillis;
+
+        const capture = Effect.tryPromise({
+          try: () =>
+            chrome.tabs.captureVisibleTab(tab.windowId, {
+              format: "jpeg",
+              quality: 55,
+            }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+
+        const dataUrl = yield* capture.pipe(
+          Effect.catch((error) => {
+            if (/MAX_CAPTURE|quota|exceeds/i.test(error.message)) {
+              return Effect.gen(function* () {
+                yield* delay(TOOL_CAPTURE_GAP_MS);
+                lastToolCaptureAt = yield* Clock.currentTimeMillis;
+                return yield* capture;
+              });
+            }
+            return Effect.fail(error);
+          }),
+        );
+
+        return {
+          ok: true,
+          tab: { id: tab.id, url: tab.url, title: tab.title },
+          dataUrl,
+          bytes: dataUrl.length,
+          mime: "image/jpeg",
+        };
+      });
+
+    const listControllableTabs = Effect.gen(function* () {
+      const [state, groupId, tabs] = yield* Effect.all([
+        getAccessState,
+        getOwnedGroupId,
+        Effect.tryPromise({
+          try: () => chrome.tabs.query({}),
+          catch: () => [] as chrome.tabs.Tab[],
+        }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[]))),
+      ]);
+      return tabs
+        .filter((tab): tab is chrome.tabs.Tab & { id: number } => {
+          if (tab.id == null) return false;
+          if (!/^https?:/i.test(String(tab.url ?? ""))) return false;
+          if (
+            state.settings.accessMode === "limited" &&
+            !hostAllowed(tab.url, state.settings.allowedHosts)
+          ) {
+            return false;
+          }
+          return reachesAllTabs(state) ? true : tab.groupId === groupId;
+        })
+        .map((tab) => ({
+          id: tab.id,
+          title: tab.title ?? "",
+          url: tab.url ?? "",
+          active: Boolean(tab.active),
+          windowId: tab.windowId,
+          groupId: tab.groupId,
+          controlled: tab.groupId === groupId,
+        }));
+    });
+
+    const domAction = (tabId: number | null, action: string, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, action);
+        if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+
+        let target: Record<string, unknown> = args;
+        if (!args.selector && typeof args.nodeIndex === "number") {
+          const cached = snapshotHandles.get(tab.id);
+          const handle =
+            cached && cached.url === tab.url ? cached.nodes[args.nodeIndex] : undefined;
+          if (!handle) {
+            return { ok: false, error: "Snapshot handle expired; take a new snapshot" };
+          }
+          target = {
+            ...args,
+            selector: handle.selector,
+            x: handle.x,
+            y: handle.y,
+            ...(handle.frameId != null ? { frameId: handle.frameId } : {}),
+          };
+        }
+
+        const frameId = typeof target.frameId === "number" ? target.frameId : undefined;
+        const scriptTarget =
+          frameId == null ? { tabId: tab.id } : { tabId: tab.id, frameIds: [frameId] };
+        const settle = action === "press" || action === "dblclick" ? watchNavigation(tab.id) : null;
+
+        const execResults = yield* Effect.tryPromise({
+          try: () =>
+            chrome.scripting.executeScript({
+              target: scriptTarget,
+              args: [action, target],
+              func: (kind: string, opts: Record<string, unknown>) => {
+                let el: Element | null =
+                  typeof opts.selector === "string" ? document.querySelector(opts.selector) : null;
+                if (!el && typeof opts.x === "number" && typeof opts.y === "number") {
+                  el = document.elementFromPoint(opts.x, opts.y);
+                }
+                if (!el && !["press", "scroll"].includes(kind)) {
+                  return { ok: false, error: "Element not found" };
+                }
+                const htmlEl = el as HTMLElement | null;
+                if (kind === "focus") htmlEl?.focus();
+                if (kind === "hover" && htmlEl) {
+                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                  for (const type of ["pointerover", "mouseover", "pointerenter", "mouseenter"]) {
+                    htmlEl.dispatchEvent(
+                      new MouseEvent(type, {
+                        bubbles: true,
+                        clientX: Number(opts.x) || 0,
+                        clientY: Number(opts.y) || 0,
+                      }),
+                    );
+                  }
+                }
+                if (kind === "dblclick" && htmlEl) {
+                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                  htmlEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+                }
+                if (kind === "press") {
+                  const keyTarget =
+                    htmlEl ?? (document.activeElement as HTMLElement | null) ?? document.body;
+                  const modifiers = Array.isArray(opts.modifiers)
+                    ? (opts.modifiers as string[])
+                    : [];
+                  const key = String(opts.key ?? "");
+                  const init: KeyboardEventInit = {
+                    key,
+                    code: key,
+                    bubbles: true,
+                    altKey: modifiers.includes("Alt"),
+                    ctrlKey: modifiers.includes("Control"),
+                    metaKey: modifiers.includes("Meta"),
+                    shiftKey: modifiers.includes("Shift"),
+                  };
+                  keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
+                  keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
+                  if (key === "Enter") keyTarget.closest?.("form")?.requestSubmit?.();
+                }
+                if (kind === "select") {
+                  if (!(el instanceof HTMLSelectElement)) {
+                    return { ok: false, error: "Target is not a select" };
+                  }
+                  const values = new Set(
+                    Array.isArray(opts.values) ? (opts.values as string[]) : [],
+                  );
+                  for (const option of el.options) option.selected = values.has(option.value);
+                  el.dispatchEvent(new Event("input", { bubbles: true }));
+                  el.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+                if (kind === "check") {
+                  if (
+                    !(el instanceof HTMLInputElement) ||
+                    !["checkbox", "radio"].includes(el.type)
+                  ) {
+                    return { ok: false, error: "Target is not a checkbox or radio" };
+                  }
+                  if (el.checked !== Boolean(opts.checked)) el.click();
+                }
+                if (kind === "scroll") {
+                  const scroller = el ?? document.scrollingElement;
+                  if (scroller) {
+                    if (opts.x != null || opts.y != null) {
+                      scroller.scrollTo({
+                        left: Number(opts.x) || 0,
+                        top: Number(opts.y) || 0,
+                        behavior: "instant",
+                      });
+                    } else {
+                      scroller.scrollBy({
+                        left: Number(opts.deltaX) || 0,
+                        top: Number(opts.deltaY) || 0,
+                        behavior: "instant",
+                      });
+                    }
+                  }
+                }
+                if (kind === "upload") {
+                  if (!(el instanceof HTMLInputElement) || el.type !== "file") {
+                    return { ok: false, error: "Target is not a file input" };
+                  }
+                  const transfer = new DataTransfer();
+                  const files = Array.isArray(opts.files)
+                    ? (opts.files as Array<{ name: string; dataBase64: string; mimeType?: string }>)
+                    : [];
+                  for (const item of files) {
+                    const raw = atob(item.dataBase64);
+                    const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+                    transfer.items.add(
+                      new File([bytes], item.name, {
+                        type: item.mimeType || "application/octet-stream",
+                      }),
+                    );
+                  }
+                  el.files = transfer.files;
+                  el.dispatchEvent(new Event("input", { bubbles: true }));
+                  el.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+                return { ok: true, tag: el?.tagName?.toLowerCase() };
+              },
+            }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+
+        const navigated = settle ? yield* settle : false;
+        if (navigated) clearSnapshotHandle(tab.id);
+        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        const files = Array.isArray(args.files)
+          ? (args.files as Array<{ name?: string }>).map((file) => file.name)
+          : [];
+        return {
+          ...scriptResult,
+          tabId: tab.id,
+          ...(settle ? { url: yield* settledUrl(tab.id, tab.url ?? "") } : {}),
+          ...(navigated ? { navigated: true } : {}),
+          ...(action === "select" ? { values: args.values } : {}),
+          ...(action === "check" ? { checked: args.checked } : {}),
+          ...(action === "upload" ? { files } : {}),
+        };
+      });
+
+    const historyAction = (
+      tabId: number | null,
+      action: "back" | "forward" | "reload",
+      args: Record<string, unknown> = {},
+    ) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, action);
+        if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+        if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+        yield* Effect.tryPromise({
+          try: () =>
+            action === "back"
+              ? chrome.tabs.goBack(tab.id!)
+              : action === "forward"
+                ? chrome.tabs.goForward(tab.id!)
+                : chrome.tabs.reload(tab.id!, { bypassCache: Boolean(args.bypassCache) }),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        });
+        clearSnapshotHandle(tab.id);
+        return { ok: true, tab: { id: tab.id, url: tab.url, title: tab.title } };
+      });
+
+    const findElements = (tabId: number | null, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const result = yield* takeSnapshot(tabId);
+        if (!result.ok) return result;
+        const text = String(args.text ?? "").toLowerCase();
+        const role = String(args.role ?? "").toLowerCase();
+        const snapshot = result.snapshot as { nodes?: readonly SnapshotNode[] } | undefined;
+        const matches = (snapshot?.nodes ?? [])
+          .filter((node) => {
+            if (
+              typeof args.selector === "string" &&
+              args.selector &&
+              node.selector !== args.selector
+            ) {
+              return false;
+            }
+            if (role && String(node.role || node.tag || "").toLowerCase() !== role) return false;
+            return !text || `${node.name ?? ""} ${node.text ?? ""}`.toLowerCase().includes(text);
+          })
+          .slice(0, Math.min(100, Number(args.limit) || 20));
+        return { ok: true, tab: result.tab, matches };
+      });
+
+    const waitFor = (tabId: number | null, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const startedAt = yield* Clock.currentTimeMillis;
+        const timeoutMs = Math.min(120_000, Math.max(100, Number(args.timeoutMs) || 10_000));
+        while ((yield* Clock.currentTimeMillis) - startedAt < timeoutMs) {
+          const tab = yield* resolveTab(tabId, "wait");
+          if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+          const urlMatched = !args.url || String(tab.url ?? "").includes(String(args.url));
+          const found =
+            args.selector || args.text
+              ? yield* findElements(tab.id, args)
+              : { ok: true, matches: [{}] };
+          const matches = Array.isArray((found as { matches?: unknown }).matches)
+            ? (found as { matches: unknown[] }).matches
+            : [];
+          const present = Boolean(found.ok && matches.length > 0);
+          const expected = ["hidden", "gone"].includes(String(args.state ?? ""))
+            ? !present
+            : present;
+          if (urlMatched && expected) {
+            return {
+              ok: true,
+              matched: true,
+              elapsedMs: (yield* Clock.currentTimeMillis) - startedAt,
+            };
+          }
+          yield* delay(200);
+        }
+        return {
+          ok: false,
+          error: `Wait timed out after ${timeoutMs}ms`,
+          code: TOOL_CODES.timeout,
+        };
+      });
+
+    const runAdvanced = (tool: string, tabId: number | null, args: Record<string, unknown>) =>
+      Effect.gen(function* () {
+        const tab = yield* resolveTab(tabId, tool);
+        if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+        const groupId = yield* getOwnedGroupId;
+        yield* assertToolAccess({ tool, tab, groupId, advanced: true });
+        const result = yield* cdpTools.runCdpTool(tool, tab.id, args);
+        return tool === "screenshot" && result.ok
+          ? { ...result, tab: { id: tab.id, url: tab.url, title: tab.title } }
+          : result;
+      });
+
+    const dispatchBrowserTool = (tool: string, args: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const name = String(tool || "").replace(
+          /^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$]+\./,
+          "",
+        );
+        const rawTabId = args.tabId ?? args.tab_id ?? null;
+        const tabId = rawTabId != null ? Number(rawTabId) : null;
+
+        if (name === "session.status" || name === "session_status") {
+          return { ok: true, ...(yield* accessAdvertisement) };
+        }
+        if (name === "session.stop" || name === "session_stop") {
+          yield* endControlSession;
+          return { ok: true, stopped: true };
+        }
+
+        const access = yield* getAccessState;
+        if (access.settings.accessMode === "full" && !reachesAllTabs(access) && name !== "ping") {
+          return {
+            ok: false,
+            error: "Full access is paused. Start a control session in Executor Browser.",
+            code: ACCESS_CODES.sessionRequired,
+          };
+        }
+
+        switch (name) {
+          case "tabs.list":
+          case "list_tabs":
+          case "listTabs":
+            return { ok: true, tabs: yield* listControllableTabs };
+
+          case "tabs.open":
+          case "open_tab":
+          case "openTab":
+            return yield* navigate(null, {
+              url: args.url,
+              newTab: true,
+              active: args.active !== false,
+            });
+
+          case "navigate":
+          case "open":
+            return yield* navigate(tabId, args);
+
+          case "tabs.activate": {
+            const tab = yield* resolveTab(tabId, "tabs.activate");
+            if (!tab?.id)
+              return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+            const updated = yield* Effect.tryPromise({
+              try: () => chrome.tabs.update(tab.id!, { active: true }),
+              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            });
+            return {
+              ok: true,
+              tab: { id: updated?.id, url: updated?.url, title: updated?.title },
+            };
+          }
+
+          case "tabs.close": {
+            const tab = yield* resolveTab(tabId, "tabs.close");
+            if (!tab?.id)
+              return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+            yield* Effect.tryPromise({
+              try: () => chrome.tabs.remove(tab.id!),
+              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            });
+            clearSnapshotHandle(tab.id);
+            return { ok: true, tabId: tab.id };
+          }
+
+          case "back":
+          case "forward":
+          case "reload":
+            return yield* historyAction(tabId, name, args);
+
+          case "snapshot":
+          case "take_snapshot":
+          case "takeSnapshot":
+            return yield* takeSnapshot(tabId, args);
+
+          case "find":
+            return yield* findElements(tabId, args);
+
+          case "wait":
+            return yield* waitFor(tabId, args);
+
+          case "click":
+            return yield* clickAt(tabId, args);
+
+          case "dblclick":
+          case "hover":
+          case "focus":
+          case "press":
+          case "select":
+          case "check":
+          case "scroll":
+          case "upload":
+            return yield* domAction(tabId, name, args);
+
+          case "type":
+          case "fill":
+            return yield* typeText(tabId, args);
+
+          case "screenshot":
+          case "capture":
+            return args.fullPage
+              ? yield* runAdvanced("screenshot", tabId, args)
+              : yield* screenshot(tabId);
+
+          case "downloads.list": {
+            const items = yield* Effect.tryPromise({
+              try: () =>
+                chrome.downloads.search({
+                  limit: Math.min(100, Number(args.limit) || 20),
+                  ...(typeof args.state === "string" && args.state
+                    ? { state: args.state as chrome.downloads.State }
+                    : {}),
+                  orderBy: ["-startTime"],
+                }),
+              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            });
+            return {
+              ok: true,
+              downloads: items.map((item) => ({
+                id: String(item.id),
+                url: redactUrl(item.url || ""),
+                filename: item.filename,
+                state: item.state,
+                danger: item.danger,
+                startedAt: Date.parse(item.startTime) || 0,
+                ...(item.endTime ? { completedAt: Date.parse(item.endTime) || 0 } : {}),
+                bytes: item.bytesReceived,
+                totalBytes: item.totalBytes,
+              })),
+            };
+          }
+
+          case "dialog.handle":
+          case "console.list":
+          case "network.list":
+          case "evaluate":
+          case "pdf":
+          case "viewport.set":
+            return yield* runAdvanced(name, tabId, args);
+
+          case "ping":
+            return {
+              ok: true,
+              mode: "extension-reverse",
+              ts: yield* Clock.currentTimeMillis,
+              protocolVersion: 2,
+            };
+
+          default:
+            return {
+              ok: false,
+              error: `Unknown tool: ${name}`,
+              code: TOOL_CODES.unsupported,
+              supported: BROWSER_TOOL_NAMES,
+            };
+        }
+      });
+
+    const runBrowserTool = (
+      tool: string,
+      args: Record<string, unknown> = {},
+    ): Effect.Effect<Record<string, unknown>> =>
+      dispatchBrowserTool(tool, args).pipe(
+        Effect.provide(storageLayer),
+        Effect.map((raw): Record<string, unknown> => {
+          const result = raw as Record<string, unknown>;
+          return result.ok === false && !result.code
+            ? { ...result, code: TOOL_CODES.failed }
+            : result;
+        }),
+        Effect.catch((error): Effect.Effect<Record<string, unknown>> => {
+          if (error instanceof BrowserAccessError) {
+            return Effect.succeed({ ok: false, error: error.message, code: error.code });
+          }
+          const message =
+            error && typeof error === "object" && "message" in error
+              ? String((error as { message: unknown }).message)
+              : String(error);
+          return Effect.succeed({ ok: false, error: message, code: TOOL_CODES.failed });
+        }),
+      );
+
+    return {
+      listAgentTabs,
+      ensureAgentTabGroup,
+      runBrowserTool,
+    };
+  }),
+);

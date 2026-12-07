@@ -2,11 +2,14 @@
 Thumbs.db
 *.log
 node_modules/
+extension/
+dist/
 .idea/
 .vscode/
 *.pem
 .env
 .env.*
+*.tsbuildinfo
 
 # Local agent/session config — not part of the extension.
 .claude/
