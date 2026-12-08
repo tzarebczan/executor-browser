@@ -18,6 +18,7 @@ export class ChromeRuntime extends Context.Service<
   {
     readonly manifestVersion: () => string;
     readonly userAgent: () => string;
+    readonly platform: () => string;
     readonly isBrave: () => boolean;
     readonly randomUuid: () => string;
   }

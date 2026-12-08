@@ -12,23 +12,50 @@ export function detectBrowser(userAgent = "", brave = false): string {
   return "Chromium";
 }
 
-function slugConnectionName(raw: string, fallback = "desktop"): string {
-  const words = raw.toLowerCase().match(/[a-z0-9]+/g);
-  if (!words || words.length === 0) return fallback;
-  const slug = words
-    .map((word, index) => (index === 0 ? word : `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`))
-    .join("");
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(slug) ? slug : fallback;
+export function detectPlatform(userAgent = "", platformHint = ""): string {
+  const candidates = [platformHint, userAgent];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    if (/cros|chrome\s*os/i.test(raw)) return "cros";
+    if (/android/i.test(raw)) return "android";
+    if (/mac|darwin/i.test(raw)) return "mac";
+    if (/win/i.test(raw)) return "win";
+    if (/linux|x11/i.test(raw)) return "linux";
+  }
+  return "";
 }
 
-export function preferredConnectionName(browser: string, label: string, assigned?: string): string {
-  if (assigned && /^[A-Za-z_][A-Za-z0-9_]*$/.test(assigned)) return assigned;
+function slugConnectionName(raw: string, fallback = "desktop"): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "")
+    .slice(0, 32);
+  return /^[a-z][a-z0-9]*$/.test(cleaned) ? cleaned : fallback;
+}
+
+export function preferredConnectionName(
+  browser: string,
+  label: string,
+  assigned?: string,
+  platform = "",
+): string {
   const trimmed = label.trim();
+  const os = detectPlatform("", platform);
+  if (
+    assigned &&
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(assigned) &&
+    !(assigned === "desktop" && !trimmed && os)
+  ) {
+    return assigned;
+  }
   if (trimmed) return slugConnectionName(trimmed);
   const product = browser || "Chrome";
   const lower = product.toLowerCase();
+  const browserSlug =
+    lower === "chrome" || lower === "chromium" ? "chrome" : slugConnectionName(product);
+  if (os) return slugConnectionName(`${os}${browserSlug}`);
   if (lower === "chrome" || lower === "chromium") return "desktop";
-  return slugConnectionName(product);
+  return browserSlug;
 }
 
 export function localToolAddress(connectionName: string | null | undefined): string {
@@ -70,13 +97,16 @@ export const resolveClientIdentity = (
 ) =>
   Effect.gen(function* () {
     const runtime = yield* ChromeRuntime;
-    const browser = detectBrowser(runtime.userAgent(), runtime.isBrave());
+    const ua = runtime.userAgent();
+    const browser = detectBrowser(ua, runtime.isBrave());
+    const platform = detectPlatform(ua, runtime.platform());
     const instanceId = yield* getInstanceId;
     const label = settings.connectionLabel.trim();
     const connectionName = preferredConnectionName(
       browser,
       label,
       settings.connectionName || undefined,
+      platform,
     );
     return {
       browser,

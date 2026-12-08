@@ -38,12 +38,14 @@ export function makeMemoryStorageLayer(
 export function makeRuntimeLayer(options?: {
   readonly version?: string;
   readonly userAgent?: string;
+  readonly platform?: string;
   readonly isBrave?: boolean;
   readonly uuid?: string;
 }) {
   return Layer.succeed(ChromeRuntime, {
     manifestVersion: () => options?.version ?? "0.1.0",
     userAgent: () => options?.userAgent ?? "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36",
+    platform: () => options?.platform ?? "",
     isBrave: () => options?.isBrave ?? false,
     randomUuid: () => options?.uuid ?? "00000000-0000-4000-8000-000000000001",
   });

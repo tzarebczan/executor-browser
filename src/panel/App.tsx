@@ -13,6 +13,7 @@ import {
   Cancel01Icon,
   Copy01Icon,
   Delete02Icon,
+  Edit02Icon,
   Search01Icon,
   Settings02Icon,
   StopIcon,
@@ -165,12 +166,12 @@ export function PanelApp({
   const saveUrl = useAtomSet(atoms.saveUrlAtom, { mode: "promiseExit" });
   const [disconnectResult, runDisconnect] = useAtom(atoms.disconnectAtom, { mode: "promiseExit" });
   const saveSettings = useAtomSet(atoms.saveSettingsAtom);
+  const saveSettingsAsync = useAtomSet(atoms.saveSettingsAtom, { mode: "promiseExit" });
   const [startSessionResult, runStartSession] = useAtom(atoms.startSessionAtom);
   const [endSessionResult, runEndSession] = useAtom(atoms.endSessionAtom);
   const openAgentTab = useAtomSet(atoms.openAgentTabAtom);
   const removeActivity = useAtomSet(atoms.removeActivityAtom);
   const clearActivity = useAtomSet(atoms.clearActivityAtom);
-  const openOptions = useAtomSet(atoms.openOptionsAtom);
 
   const status: ExtensionStatus | undefined = Option.getOrUndefined(
     AsyncResult.value(statusResult),
@@ -194,6 +195,15 @@ export function PanelApp({
   const [connectHint, setConnectHint] = useState("");
   const [foundCandidates, setFoundCandidates] = useState<readonly string[]>([]);
   const [hostInput, setHostInput] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [settingsLabelDraft, setSettingsLabelDraft] = useState<string | null>(null);
+  const [settingsGroupDraft, setSettingsGroupDraft] = useState<string | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsSaved, setSettingsSaved] = useState("");
+  const [settingsError, setSettingsError] = useState("");
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [handoffCopyState, setHandoffCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [now, setNow] = useState(() => Date.now());
@@ -541,6 +551,54 @@ export function PanelApp({
     setTimeout(() => setHandoffCopyState("idle"), 1500);
   };
 
+  const handleStartRename = () => {
+    setRenameDraft(settings?.connectionLabel || connection);
+    setRenaming(true);
+  };
+
+  const handleSaveRename = async () => {
+    if (savingRename) return;
+    setSavingRename(true);
+    const exit = await saveSettingsAsync({ connectionLabel: renameDraft.trim() });
+    setSavingRename(false);
+    if (Exit.isSuccess(exit)) {
+      setRenaming(false);
+    }
+  };
+
+  const handleToggleSettings = () => {
+    setShowSettings((open) => {
+      if (open) {
+        setSettingsLabelDraft(null);
+        setSettingsGroupDraft(null);
+        setSettingsSaved("");
+        setSettingsError("");
+      }
+      return !open;
+    });
+  };
+
+  const handleSaveInlineSettings = async () => {
+    if (!status || savingSettings) return;
+    const labelValue = (settingsLabelDraft ?? (settings?.connectionLabel || "")).trim();
+    const groupValue = (settingsGroupDraft ?? (settings?.groupTitle || "Executor")).trim();
+    setSavingSettings(true);
+    setSettingsSaved("");
+    setSettingsError("");
+    const exit = await saveSettingsAsync({
+      connectionLabel: labelValue,
+      groupTitle: groupValue || "Executor",
+    });
+    setSavingSettings(false);
+    if (Exit.isSuccess(exit)) {
+      setSettingsLabelDraft(null);
+      setSettingsGroupDraft(null);
+      setSettingsSaved("Saved.");
+    } else {
+      setSettingsError("Could not save settings.");
+    }
+  };
+
   const addAllowedHosts = (raw: string) => {
     const additions = normalizeHosts(raw);
     if (additions.length === 0) return;
@@ -566,15 +624,106 @@ export function PanelApp({
         </div>
         <Button
           type="button"
-          variant="ghost"
+          variant={showSettings ? "secondary" : "ghost"}
           size="icon-xs"
-          aria-label="Options"
-          title="Options"
-          onClick={() => openOptions()}
+          aria-label={showSettings ? "Close settings" : "Options"}
+          aria-expanded={showSettings}
+          title={showSettings ? "Close settings" : "Settings"}
+          onClick={handleToggleSettings}
         >
-          <HugeiconsIcon icon={Settings02Icon} size={15} strokeWidth={1.8} aria-hidden />
+          <HugeiconsIcon
+            icon={showSettings ? Cancel01Icon : Settings02Icon}
+            size={15}
+            strokeWidth={1.8}
+            aria-hidden
+          />
         </Button>
       </header>
+
+      {showSettings && (
+        <form
+          aria-label="Settings"
+          className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleSaveInlineSettings();
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-medium text-foreground">Settings</h2>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={handleToggleSettings}
+            >
+              Done
+            </Button>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="inlineConnectionLabel"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Browser name
+            </label>
+            <Input
+              id="inlineConnectionLabel"
+              type="text"
+              placeholder="Auto (platform + browser)"
+              autoComplete="off"
+              disabled={!status}
+              value={settingsLabelDraft ?? (settings?.connectionLabel || "")}
+              onChange={(event) => {
+                setSettingsLabelDraft(event.target.value);
+                if (settingsSaved) setSettingsSaved("");
+                if (settingsError) setSettingsError("");
+              }}
+            />
+            <p className="text-[11px] text-muted-foreground">
+              Leave blank to use your platform and browser automatically. Reconnects if live.
+            </p>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="inlineGroupTitle" className="text-xs font-medium text-muted-foreground">
+              Tab group title
+            </label>
+            <Input
+              id="inlineGroupTitle"
+              type="text"
+              autoComplete="off"
+              disabled={!status}
+              value={settingsGroupDraft ?? (settings?.groupTitle || "Executor")}
+              onChange={(event) => {
+                setSettingsGroupDraft(event.target.value);
+                if (settingsSaved) setSettingsSaved("");
+                if (settingsError) setSettingsError("");
+              }}
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <Button type="submit" size="sm" disabled={!status} loading={savingSettings}>
+              Save
+            </Button>
+            {settingsSaved && (
+              <span
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-1 text-xs text-live"
+              >
+                <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.2} aria-hidden />
+                {settingsSaved}
+              </span>
+            )}
+            {settingsError && (
+              <span role="alert" className="text-xs text-destructive">
+                {settingsError}
+              </span>
+            )}
+          </div>
+        </form>
+      )}
 
       <section aria-label="Connection status" className="flex flex-col gap-2">
         {statusFailed ? (
@@ -589,13 +738,76 @@ export function PanelApp({
         ) : live && !forceEdit ? (
           <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card p-3.5">
             <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p
-                  id="callName"
-                  className="truncate text-[26px] leading-tight font-semibold tracking-[-0.04em]"
-                >
-                  {connection}
-                </p>
+              <div className="min-w-0 flex-1">
+                {renaming ? (
+                  <form
+                    className="flex items-center gap-1.5"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void handleSaveRename();
+                    }}
+                  >
+                    <Input
+                      aria-label="Browser name"
+                      type="text"
+                      placeholder="Auto (platform + browser)"
+                      autoComplete="off"
+                      autoFocus
+                      className="h-8 text-sm font-medium"
+                      value={renameDraft}
+                      onChange={(event) => setRenameDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          setRenaming(false);
+                        }
+                      }}
+                    />
+                    <Button
+                      type="submit"
+                      variant="outline"
+                      size="icon-xs"
+                      className="size-8 shrink-0"
+                      aria-label="Save browser name"
+                      loading={savingRename}
+                    >
+                      <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2} aria-hidden />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-8 shrink-0 text-muted-foreground"
+                      aria-label="Cancel rename"
+                      onClick={() => setRenaming(false)}
+                    >
+                      <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={2} aria-hidden />
+                    </Button>
+                  </form>
+                ) : (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      id="callName"
+                      title="Click to rename this browser"
+                      onClick={handleStartRename}
+                      className="min-w-0 truncate text-left text-[26px] leading-tight font-semibold tracking-[-0.04em] hover:opacity-80"
+                    >
+                      {connection}
+                    </button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="Rename browser"
+                      title="Rename browser"
+                      className="shrink-0 text-muted-foreground hover:text-foreground"
+                      onClick={handleStartRename}
+                    >
+                      <HugeiconsIcon icon={Edit02Icon} size={13} strokeWidth={1.8} aria-hidden />
+                    </Button>
+                  </div>
+                )}
                 <p
                   id="glance"
                   role="status"

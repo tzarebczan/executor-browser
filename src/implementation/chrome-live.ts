@@ -24,6 +24,12 @@ export const ChromeStorageLive = Layer.succeed(ChromeStorage, {
 export const ChromeRuntimeLive = Layer.succeed(ChromeRuntime, {
   manifestVersion: () => chrome.runtime.getManifest().version,
   userAgent: () => globalThis.navigator?.userAgent ?? "",
+  platform: () => {
+    const nav = globalThis.navigator as
+      | { userAgentData?: { platform?: string }; platform?: string }
+      | undefined;
+    return nav?.userAgentData?.platform || nav?.platform || "";
+  },
   isBrave: () => Boolean((globalThis.navigator as { brave?: unknown } | undefined)?.brave),
   randomUuid: () => crypto.randomUUID(),
 });

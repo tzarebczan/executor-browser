@@ -756,4 +756,38 @@ describe("panel UI", () => {
     expect(noUrlGlance.state).toBe("attention");
     expect(noUrlGlance.text).toMatch(/Enter your Executor URL/i);
   });
+
+  test("supports inline browser rename and inline sidebar settings without leaving the panel", async () => {
+    const { atoms, calls } = makeTestHarness(makeStatus());
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const renameBtn = await screen.findByRole("button", { name: "Rename browser" });
+    fireEvent.click(renameBtn);
+    const renameInput = screen.getByLabelText("Browser name");
+    fireEvent.change(renameInput, { target: { value: "t16" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save browser name" }));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (call) => call._tag === "SaveSettings" && call.settings.connectionLabel === "t16",
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    const groupInput = screen.getByLabelText("Tab group title");
+    fireEvent.change(groupInput, { target: { value: "Agent" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(
+        calls.some((call) => call._tag === "SaveSettings" && call.settings.groupTitle === "Agent"),
+      ).toBe(true);
+    });
+  });
 });
