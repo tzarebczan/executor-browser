@@ -276,4 +276,38 @@ describe("oauth device authorization and token lifecycle", () => {
     );
     expect(timeout408).toEqual({ kind: "slow_down" });
   });
+
+  test("discoverOAuth resolves Cloud API resource via /.well-known/executor when protected resource metadata is absent on app origin", async () => {
+    const http = makeFetchLayer((url) => {
+      if (url === "https://app.executor.sh/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          registration_endpoint: "https://app.executor.sh/api/auth/oauth2/register",
+          device_authorization_endpoint: "https://app.executor.sh/api/auth/device/code",
+          token_endpoint: "https://app.executor.sh/api/auth/oauth2/token",
+          revocation_endpoint: "https://app.executor.sh/api/auth/oauth2/revoke",
+        });
+      }
+      if (url === "https://app.executor.sh/.well-known/oauth-protected-resource/api") {
+        return new Response("Not found", { status: 404 });
+      }
+      if (url === "https://app.executor.sh/.well-known/executor") {
+        return jsonResponse({
+          serverId: "cloud-123",
+          kind: "cloud",
+          origins: {
+            dashboard: "https://app.executor.sh",
+            api: "https://api.executor.sh",
+            auth: "https://app.executor.sh",
+          },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const discovery = await Effect.runPromise(
+      discoverOAuth("https://app.executor.sh").pipe(Effect.provide(http)),
+    );
+    expect(discovery.supported).toBe(true);
+    expect(discovery.resource).toBe("https://api.executor.sh/api");
+  });
 });

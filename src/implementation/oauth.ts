@@ -179,6 +179,22 @@ export const discoverOAuth = (
       const protectedMeta = protectedRes.value.payload;
       const declared = safeOAuthUrl(protectedMeta?.resource, requireHttps);
       if (declared) resource = declared;
+    } else {
+      const identityRes = yield* fetchOmitCookiesJson(
+        `${origin}/.well-known/executor`,
+        { method: "GET", headers: { accept: "application/json" } },
+        DISCOVERY_TIMEOUT_MS,
+      );
+      if (Option.isSome(identityRes) && identityRes.value.response.ok) {
+        const origins = identityRes.value.payload?.origins;
+        const apiOrigin =
+          origins && typeof origins === "object" && !Array.isArray(origins)
+            ? safeOAuthUrl((origins as Record<string, unknown>).api, requireHttps)
+            : undefined;
+        if (apiOrigin) {
+          resource = `${new URL(apiOrigin).origin}/api`;
+        }
+      }
     }
 
     return {
