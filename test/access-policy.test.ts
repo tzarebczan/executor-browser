@@ -216,4 +216,29 @@ describe("access-policy", () => {
       }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
     },
   );
+
+  it.effect("blocks configured Executor origin even in full always-on mode", () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.internal:8445",
+        accessMode: "full",
+        fullAccess: "always",
+        cdpMode: "always",
+      },
+    };
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        assertToolAccess({
+          tool: "snapshot",
+          groupId: 1,
+          tab: { id: 9, groupId: 1, url: "https://executor.internal:8445/acme/settings" },
+        }),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const failure = Cause.squash(exit.cause) as BrowserAccessError;
+        expect(failure.code).toBe(ACCESS_CODES.hostNotAllowed);
+      }
+    }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+  });
 });

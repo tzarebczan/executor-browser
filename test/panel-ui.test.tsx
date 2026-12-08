@@ -605,4 +605,108 @@ describe("panel UI", () => {
       expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
     });
   });
+
+  test("stays in edit mode when OAuth sign-in is denied or cancelled while already live", async () => {
+    const base = makeStatus();
+    let current: ExtensionStatus = makeStatus({
+      settings: {
+        ...base.settings,
+        hasApiKey: true,
+        authMethod: "api-key",
+        hasCredential: true,
+        registeredAt: 1_000,
+      },
+      oauth: { supported: true },
+    });
+    const listenerBox: { current: (() => void) | null } = { current: null };
+    const layer = Layer.succeed(ExtensionClient, {
+      call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
+        Effect.sync(() => {
+          const result = Match.value(request as RuntimeRequest).pipe(
+            Match.tagsExhaustive({
+              GetStatus: () => current,
+              SaveSettings: () => ({ ok: true as const, settings: current.settings }),
+              SaveSecrets: () => ({ ok: true as const, hasApiKey: current.settings.hasApiKey }),
+              DisconnectExecutor: () => ({ ok: true as const, hasApiKey: false }),
+              DetectExecutor: () => ({ ok: false, verdict: "unreachable", tried: [] }),
+              ProbeExecutor: () => current.executor,
+              DiscoverOAuth: () => current.oauth,
+              StartDeviceSignIn: ({ executorUrl }) => {
+                const pending = {
+                  status: "pending" as const,
+                  executorUrl,
+                  userCode: "DENY-9999",
+                  verificationUri: `${executorUrl}/device`,
+                  expiresAt: Date.now() + 600_000,
+                };
+                current = { ...current, deviceSignIn: pending };
+                return { ok: true as const, state: pending };
+              },
+              CancelDeviceSignIn: () => {
+                current = { ...current, deviceSignIn: null };
+                return { ok: true as const };
+              },
+              VerifyExecutorAuth: () => ({ ok: true, invalid: false, status: 200 }),
+              StartControlSession: () => ({
+                ok: true as const,
+                session: {
+                  id: "s1",
+                  mode: "limited",
+                  actor: "User",
+                  startedAt: Date.now(),
+                  expiresAt: Date.now() + 60_000,
+                },
+              }),
+              EndControlSession: () => ({ ok: true as const }),
+              OpenAgentTab: () => ({ ok: true as const, tabId: 1 }),
+              RemoveActivity: () => ({ ok: true as const, activity: [] }),
+              ClearActivity: () => ({ ok: true as const }),
+            }),
+          );
+          return result as RuntimeResponses[K];
+        }),
+      openOptionsPage: () => Effect.void,
+      openSidePanel: () => Effect.void,
+      onStorageChange: (listener) => {
+        listenerBox.current = listener;
+        return () => {
+          listenerBox.current = null;
+        };
+      },
+    });
+    const atoms = createExtensionAtoms(layer);
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Executor sign-in" }));
+    await waitFor(() => {
+      expect(screen.getByText("DENY-9999")).toBeTruthy();
+    });
+
+    // Background reports denied sign-in without changing credentials.
+    current = {
+      ...current,
+      deviceSignIn: {
+        status: "error",
+        executorUrl: current.settings.executorUrl,
+        error: "Sign-in was denied in Executor.",
+      },
+    };
+    listenerBox.current?.();
+
+    // Panel stays in edit mode and displays the sign-in error.
+    await waitFor(() => {
+      expect(screen.getByText("Sign-in was denied in Executor.")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Switch to Executor sign-in" })).toBeTruthy();
+    });
+  });
 });

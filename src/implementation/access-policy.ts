@@ -107,6 +107,10 @@ export const getAccessState = Effect.gen(function* () {
       ? (stored[SETTINGS_KEY] as Record<string, unknown>)
       : {};
   const cdpMode = normalizeCdpMode(storedSettings);
+  const executorUrl =
+    typeof storedSettings.executorUrl === "string" && storedSettings.executorUrl.trim()
+      ? storedSettings.executorUrl.trim()
+      : undefined;
   const settings: AccessSettings = {
     accessMode: normalizeAccessMode(storedSettings.accessMode ?? ACCESS_DEFAULTS.accessMode),
     fullAccess: normalizeFullAccess(storedSettings.fullAccess ?? ACCESS_DEFAULTS.fullAccess),
@@ -117,6 +121,7 @@ export const getAccessState = Effect.gen(function* () {
       5,
       Math.min(240, Number(storedSettings.sessionMinutes) || ACCESS_DEFAULTS.sessionMinutes),
     ),
+    ...(executorUrl ? { executorUrl } : {}),
   };
 
   let session = asControlSession(stored[SESSION_KEY]);
@@ -152,6 +157,18 @@ export const endControlSession = Effect.gen(function* () {
   const storage = yield* ChromeStorage;
   yield* storage.remove(SESSION_KEY);
 });
+
+export function isExecutorOrigin(
+  urlValue: string | undefined,
+  executorUrl: string | undefined,
+): boolean {
+  if (!urlValue || !executorUrl) return false;
+  try {
+    return new URL(urlValue).origin === new URL(executorUrl).origin;
+  } catch {
+    return false;
+  }
+}
 
 export function isAllowedPageUrl(urlValue: string | undefined): boolean {
   if (!urlValue) return false;
@@ -230,10 +247,13 @@ export const assertToolAccess = (input: {
       );
       if (
         urlsToCheck.length === 0 ||
-        urlsToCheck.some((candidate) => !isAllowedPageUrl(candidate))
+        urlsToCheck.some(
+          (candidate) =>
+            !isAllowedPageUrl(candidate) || isExecutorOrigin(candidate, state.settings.executorUrl),
+        )
       ) {
         return yield* new BrowserAccessError({
-          message: `Cannot run browser tools on restricted URL: ${tab.pendingUrl || tab.url || "empty"}`,
+          message: `Cannot run browser tools on restricted URL: ${accessHostLabel(tab.pendingUrl || tab.url)}`,
           code: ACCESS_CODES.hostNotAllowed,
         });
       }

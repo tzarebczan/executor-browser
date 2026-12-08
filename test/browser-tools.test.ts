@@ -507,4 +507,64 @@ describe("browser-tools", () => {
     expect(result.ok).toBe(false);
     expect(String(result.error)).toMatch(/Restricted/i);
   });
+
+  test("navigate rejects configured Executor origin", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      executorUrl: "https://executor.internal:8445",
+      accessMode: "full",
+      fullAccess: "always",
+    };
+    const result = await runTool("navigate", {
+      tabId: 1,
+      url: "https://executor.internal:8445/acme/tokens",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("HOST_NOT_IN_ALLOWLIST");
+  });
+
+  test("downloads.list strips directory path and returns basename only", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "full",
+      fullAccess: "always",
+    };
+    state.downloads = [
+      {
+        id: 10,
+        url: "https://allowed.example/invoice.pdf",
+        finalUrl: "https://allowed.example/invoice.pdf",
+        filename: "/Users/alice/Downloads/invoice.pdf",
+        state: "complete",
+        danger: "safe",
+        startTime: "2026-01-01T00:00:00Z",
+        bytesReceived: 100,
+        totalBytes: 100,
+      },
+    ];
+    const result = await runTool("downloads.list", {});
+    expect(result.ok).toBe(true);
+    const downloads = result.downloads as Array<{ filename: string }>;
+    expect(downloads[0]?.filename).toBe("invoice.pdf");
+  });
+
+  test("click redacts out-of-scope redirect URL instead of leaking path and query", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["example.test"],
+    };
+    state.executeScript = () => {
+      setTimeout(
+        () => completeNavigation(1, "https://bank.test/oauth/callback?code=TOPSECRET"),
+        10,
+      );
+      return [{ result: { ok: true, tag: "a", text: "Sign in" } }];
+    };
+    const result = await runTool("click", { tabId: 1, selector: "a" });
+    expect(result.ok).toBe(true);
+    expect(result.navigated).toBe(true);
+    expect(result.url).toBe("restricted://bank.test");
+    expect(String(result.url)).not.toContain("TOPSECRET");
+  });
 });

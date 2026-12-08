@@ -66,6 +66,7 @@ export const CdpToolsLive = Layer.effect(
     const consoleByTab = new Map<number, ConsoleRecord[]>();
     const networkByTab = new Map<number, NetworkRecord[]>();
     const dialogByTab = new Map<number, DialogRecord>();
+    let detachEpoch = 0;
 
     const clearBuffers = (tabId: number): void => {
       consoleByTab.delete(tabId);
@@ -178,8 +179,13 @@ export const CdpToolsLive = Layer.effect(
         attachedTabs.set(tabId, scope);
         return;
       }
+      const epochBeforeAttach = detachEpoch;
       clearBuffers(tabId);
       await chrome.debugger.attach({ tabId }, "1.3");
+      if (detachEpoch !== epochBeforeAttach) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        throw new Error("Developer tools were turned off while attaching");
+      }
       attachedTabs.set(tabId, scope);
       await Promise.all([
         sendCdp(tabId, "Runtime.enable"),
@@ -230,6 +236,7 @@ export const CdpToolsLive = Layer.effect(
           awaitPromise: args.awaitPromise !== false,
           returnByValue: true,
           userGesture: true,
+          timeout: 40_000,
         })) as {
           exceptionDetails?: { text?: string };
           result?: { value?: unknown; type?: string };
@@ -291,6 +298,7 @@ export const CdpToolsLive = Layer.effect(
 
     const detachTab = (tabId: number) =>
       Effect.gen(function* () {
+        detachEpoch += 1;
         const wasAttached = attachedTabs.delete(tabId);
         clearBuffers(tabId);
         if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;
@@ -301,6 +309,7 @@ export const CdpToolsLive = Layer.effect(
       });
 
     const detachAll = Effect.gen(function* () {
+      detachEpoch += 1;
       const tabIds = Array.from(attachedTabs.keys());
       attachedTabs.clear();
       consoleByTab.clear();

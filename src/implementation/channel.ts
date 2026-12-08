@@ -29,7 +29,29 @@ const OPEN_SESSION_TIMEOUT_MS = 15_000;
 const POLL_FETCH_TIMEOUT_MS = 35_000;
 const POST_RESULT_TIMEOUT_MS = 20_000;
 const TOKEN_REFRESH_LEAD_MS = 60_000;
+const REFRESH_BACKOFF_INITIAL_MS = 2_000;
+const REFRESH_BACKOFF_MAX_MS = 60_000;
 const MAX_CONSECUTIVE_404_RECONNECTS = 3;
+
+function toolExecutionTimeoutMs(tool: string, args: Record<string, unknown>): number {
+  if (tool === "wait") {
+    const requested = typeof args.timeoutMs === "number" ? args.timeoutMs : 10_000;
+    const clamped = Math.min(Math.max(requested, 100), 40_000);
+    return clamped + 3_000;
+  }
+  if (tool === "cdp.evaluate") return 43_000;
+  if (tool === "navigate" || tool === "tabs.open") return 28_000;
+  if (
+    tool === "screenshot" ||
+    tool === "snapshot" ||
+    tool === "console" ||
+    tool === "network" ||
+    tool === "storage"
+  ) {
+    return 18_000;
+  }
+  return 15_000;
+}
 
 const CLEAR_REVOKED_OAUTH = {
   authMethod: "none" as const,
@@ -719,6 +741,7 @@ export const BrowserChannelLive = Layer.effect(
         let pollSessionId = initialSessionId;
         let refreshedFor401 = false;
         let consecutive404s = 0;
+        let refreshBackoffMs = REFRESH_BACKOFF_INITIAL_MS;
 
         while (true) {
           const current = yield* Ref.get(stateRef);
@@ -738,9 +761,12 @@ export const BrowserChannelLive = Layer.effect(
               yield* Ref.update(stateRef, (state) =>
                 state.generation === generation ? { ...state, lastError: fresh.error } : state,
               );
-              yield* Effect.sleep(Duration.millis(2000));
+              const sleepMs = refreshBackoffMs;
+              refreshBackoffMs = Math.min(refreshBackoffMs * 2, REFRESH_BACKOFF_MAX_MS);
+              yield* Effect.sleep(Duration.millis(sleepMs));
               return "continue" as const;
             }
+            refreshBackoffMs = REFRESH_BACKOFF_INITIAL_MS;
             const settings = fresh.settings;
             if (
               settings.credentialGeneration !== boundCredentialGen ||
@@ -828,6 +854,30 @@ export const BrowserChannelLive = Layer.effect(
               return "break" as const;
             }
 
+            if (response.status === 410) {
+              yield* markAuthRejected(boundCredentialGen);
+              const { error } = parseBridgeError(text);
+              const message = error || "Disconnected from Executor dashboard.";
+              yield* Ref.update(stateRef, (state): ChannelState =>
+                state.generation === generation
+                  ? {
+                      ...state,
+                      sessionId: null,
+                      mode: "idle",
+                      authRejected: true,
+                      lastError: message,
+                    }
+                  : state,
+              );
+              yield* settingsStore
+                .pushActivity({
+                  kind: "bridge",
+                  message,
+                })
+                .pipe(Effect.ignore);
+              return "break" as const;
+            }
+
             if (response.status === 404) {
               consecutive404s += 1;
               if (consecutive404s <= MAX_CONSECUTIVE_404_RECONNECTS) {
@@ -856,6 +906,10 @@ export const BrowserChannelLive = Layer.effect(
                     pollSessionId = reopened.sessionId;
                     refreshedFor401 = false;
                     return "continue" as const;
+                  }
+                  const afterReopen = yield* Ref.get(stateRef);
+                  if (afterReopen.generation === generation && afterReopen.authRejected) {
+                    return "break" as const;
                   }
                 }
               }
@@ -920,7 +974,26 @@ export const BrowserChannelLive = Layer.effect(
                     yield* onUseState({ active: true, activeUse }).pipe(Effect.ignore);
                   }
 
-                  let result = yield* browserTools.runBrowserTool(tool, args);
+                  const toolTimeoutMs = toolExecutionTimeoutMs(tool, args);
+                  const maybeResult = yield* browserTools
+                    .runBrowserTool(tool, args)
+                    .pipe(Effect.timeoutOption(Duration.millis(toolTimeoutMs)));
+                  let result: Record<string, unknown>;
+                  if (Option.isNone(maybeResult)) {
+                    const targetTabId = typeof args.tabId === "number" ? args.tabId : undefined;
+                    if (targetTabId !== undefined) {
+                      yield* browserTools.detachTab(targetTabId).pipe(Effect.ignore);
+                    } else {
+                      yield* browserTools.detachAll().pipe(Effect.ignore);
+                    }
+                    result = {
+                      ok: false,
+                      code: "TOOL_TIMEOUT",
+                      error: `${tool || "browser tool"} timed out after ${Math.round(toolTimeoutMs / 1000)}s.`,
+                    };
+                  } else {
+                    result = maybeResult.value;
+                  }
                   const delivery = yield* postResult(
                     boundOrigin,
                     boundCredentialGen,

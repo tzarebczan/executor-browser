@@ -67,6 +67,7 @@ const OAUTH_DISCOVERY_OK_CACHE_MS = 60_000;
 const OAUTH_DISCOVERY_FAIL_CACHE_MS = 3_000;
 const PROBE_CACHE_MS = 10_000;
 const PROBE_BEARER_TIMEOUT_MS = 10_000;
+const STALE_POLL_WATCHDOG_MS = 90_000;
 const DEVICE_SIGNIN_SESSION_KEY = "executorPendingDeviceSignIn";
 
 interface PersistedDeviceSignIn {
@@ -745,6 +746,7 @@ const handleRequest = (request: RuntimeRequest) =>
       SaveSecrets: ({ executorUrl, executorApiKey }) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
+          const channel = yield* BrowserChannel;
           const current = yield* settingsStore.getSettings();
           const hasNewKey = executorApiKey !== undefined && executorApiKey.length > 0;
           const nextUrl = executorUrl !== undefined ? executorUrl : current.executorUrl;
@@ -757,14 +759,19 @@ const handleRequest = (request: RuntimeRequest) =>
             yield* cancelDeviceSignIn;
           }
           let latest = current;
+          const clearingApiKey =
+            executorApiKey !== undefined && !hasNewKey && activeAuthMethod(current) === "api-key";
           if (originChanged) {
             latest = yield* clearCurrentCredentials;
-          } else if (hasNewKey && activeAuthMethod(current) === "oauth") {
-            yield* revokeOAuthToken(current).pipe(Effect.ignore);
+          } else {
+            if (hasNewKey || clearingApiKey) {
+              yield* channel.stop({ notifyServer: true });
+            }
+            if (hasNewKey && activeAuthMethod(current) === "oauth") {
+              yield* revokeOAuthToken(current).pipe(Effect.ignore);
+            }
           }
 
-          const clearingApiKey =
-            executorApiKey !== undefined && !hasNewKey && activeAuthMethod(latest) === "api-key";
           const patch = {
             ...(executorUrl !== undefined ? { executorUrl } : {}),
             ...(executorApiKey !== undefined
@@ -989,7 +996,10 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
         const channel = yield* BrowserChannel;
         const tools = yield* BrowserTools;
         const access = yield* getAccessState;
-        if (access.settings.cdpMode === "session" && !access.sessionActive) {
+        if (
+          access.settings.cdpMode === "off" ||
+          (access.settings.cdpMode === "session" && !access.sessionActive)
+        ) {
           yield* tools.detachAll();
         }
         const settings = yield* settingsStore.getSettings();
@@ -1001,6 +1011,18 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
           const status = yield* channel.getStatus();
           if (status.authRejected) {
             yield* setReadyIndicators;
+            return;
+          }
+          const now = yield* Clock.currentTimeMillis;
+          const stalePoll =
+            status.running &&
+            status.mode === "reverse" &&
+            !status.activeUse &&
+            status.lastOkAt > 0 &&
+            now - status.lastOkAt > STALE_POLL_WATCHDOG_MS;
+          if (stalePoll) {
+            yield* channel.stop({ notifyServer: false });
+            yield* startChannel;
             return;
           }
           if (
@@ -1019,7 +1041,10 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
     .catch(() => {});
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id) {
+    return false;
+  }
   const decoded = Schema.decodeUnknownOption(RuntimeRequest)(message);
   if (Option.isNone(decoded)) {
     sendResponse({ ok: false, error: "Invalid extension request" });

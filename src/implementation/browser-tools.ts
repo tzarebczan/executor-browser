@@ -5,11 +5,13 @@ import { ChromeStorage } from "../contracts/services.ts";
 import { GROUP_MIGRATION_KEY, GROUP_STORAGE_KEY } from "../contracts/settings.ts";
 import {
   accessAdvertisement,
+  accessHostLabel,
   assertToolAccess,
   endControlSession,
   getAccessState,
   hostAllowed,
   isAllowedPageUrl,
+  isExecutorOrigin,
   reachesAllTabs,
 } from "./access-policy.ts";
 import { CdpTools } from "./cdp-tools.ts";
@@ -207,13 +209,25 @@ export const BrowserToolsLive = Layer.effect(
       });
 
     const settledUrl = (tabId: number, fallback: string) =>
-      Effect.tryPromise({
-        try: () => chrome.tabs.get(tabId),
-        catch: () => null,
-      }).pipe(
-        Effect.map((tab) => tab?.url || fallback),
-        Effect.catch(() => Effect.succeed(fallback)),
-      );
+      Effect.gen(function* () {
+        const [access, tab] = yield* Effect.all([
+          getAccessState,
+          Effect.tryPromise({
+            try: () => chrome.tabs.get(tabId),
+            catch: () => null,
+          }).pipe(Effect.catch(() => Effect.succeed(null))),
+        ]);
+        const landed = tab?.url || fallback;
+        if (
+          landed &&
+          ((access.settings.accessMode === "limited" &&
+            !hostAllowed(landed, access.settings.allowedHosts)) ||
+            isExecutorOrigin(landed, access.settings.executorUrl))
+        ) {
+          return `restricted://${accessHostLabel(landed)}`;
+        }
+        return landed;
+      });
 
     const withNavigationWatch = <A, E, R>(
       tabId: number,
@@ -490,21 +504,27 @@ export const BrowserToolsLive = Layer.effect(
                 },
               ],
               func: (opts: { text: string; selector?: string | undefined; submit: boolean }) => {
-                let el: Element | null = opts.selector
-                  ? document.querySelector(opts.selector)
-                  : document.activeElement;
                 const isEditable = (node: Element | null): boolean =>
                   Boolean(
-                    node && ("value" in node || (node as HTMLElement).isContentEditable === true),
+                    node &&
+                    node !== document.body &&
+                    node !== document.documentElement &&
+                    ("value" in node || (node as HTMLElement).isContentEditable === true),
                   );
-                if (!el || (el !== document.body && !isEditable(el))) {
-                  el =
-                    document.querySelector(
-                      "input:focus, textarea:focus, [contenteditable=true]:focus",
-                    ) ??
-                    document.querySelector(
-                      "input:not([type=hidden]), textarea, [contenteditable=true]",
-                    );
+                let el: Element | null = null;
+                if (opts.selector) {
+                  el = document.querySelector(opts.selector);
+                  if (!el) return { ok: false, error: `Element not found: ${opts.selector}` };
+                } else {
+                  const active = document.activeElement;
+                  el = isEditable(active)
+                    ? active
+                    : (document.querySelector(
+                        "input:focus, textarea:focus, [contenteditable=true]:focus",
+                      ) ??
+                      document.querySelector(
+                        "input:not([type=hidden]), textarea, [contenteditable=true]",
+                      ));
                 }
                 if (!el) return { ok: false, error: "No input focused, click a field first" };
                 const htmlEl = el as HTMLElement & { value?: string };
@@ -552,6 +572,13 @@ export const BrowserToolsLive = Layer.effect(
           return { ok: false, error: "Only http(s) URLs are allowed" };
         }
         const access = yield* getAccessState;
+        if (isExecutorOrigin(url, access.settings.executorUrl)) {
+          return {
+            ok: false,
+            error: "Cannot navigate to the Executor server itself.",
+            code: TOOL_CODES.hostNotAllowed,
+          };
+        }
         if (
           access.settings.accessMode === "limited" &&
           !hostAllowed(url, access.settings.allowedHosts)
@@ -1164,7 +1191,7 @@ export const BrowserToolsLive = Layer.effect(
               downloads: filtered.map((item) => ({
                 id: String(item.id),
                 url: redactUrl(item.url || ""),
-                filename: item.filename,
+                filename: (item.filename || "").split(/[\\/]/).pop() || "",
                 state: item.state,
                 danger: item.danger,
                 startedAt: Date.parse(item.startTime) || 0,

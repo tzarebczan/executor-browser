@@ -199,7 +199,6 @@ export function PanelApp({
   const [now, setNow] = useState(() => Date.now());
   const bootedRef = useRef(false);
   const wasLiveRef = useRef(false);
-  const wasDeviceSignInActiveRef = useRef(false);
   const editAuthBaselineRef = useRef<string | null>(null);
   const statusFailed = AsyncResult.isFailure(statusResult) && status === undefined;
 
@@ -223,14 +222,12 @@ export function PanelApp({
 
   useEffect(() => {
     const wasLive = wasLiveRef.current;
-    const wasSigningIn = wasDeviceSignInActiveRef.current;
     wasLiveRef.current = live;
-    wasDeviceSignInActiveRef.current = deviceSignInActive;
     const authReplaced =
       editAuthBaselineRef.current !== null &&
       authSignature !== "" &&
       authSignature !== editAuthBaselineRef.current;
-    if (forceEdit && live && !deviceSignInActive && (!wasLive || wasSigningIn || authReplaced)) {
+    if (forceEdit && live && !deviceSignInActive && (!wasLive || authReplaced)) {
       editAuthBaselineRef.current = null;
       setForceEdit(false);
       setUrlDirty(false);
@@ -294,6 +291,7 @@ export function PanelApp({
     } else if (
       status.settings.hasCredential &&
       status.channel.mode !== "reverse" &&
+      !status.channel.authRejected &&
       status.executor.ok
     ) {
       void runConnect({ executorUrl: saved });
@@ -694,7 +692,7 @@ export function PanelApp({
                     aria-hidden
                   />
                 )}
-                <span className="flex flex-wrap items-baseline gap-x-1.5 whitespace-nowrap">
+                <span className="flex flex-wrap items-baseline gap-x-1.5">
                   <span>{glance.text}</span>
                   {live && settings?.authMethod && settings.authMethod !== "none" && (
                     <>
@@ -871,7 +869,9 @@ export function PanelApp({
                           : "Sign in with Executor"}
                       </Button>
                       <p className="text-[11px] text-muted-foreground">
-                        {settings?.hasCredential && settings.authMethod === "oauth"
+                        {settings?.hasCredential &&
+                        executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl) &&
+                        settings.authMethod === "oauth"
                           ? "Replaces the current sign-in, for example to pick a different account or grant."
                           : "Approves in a browser tab with automatic token refresh. Choose All apps."}
                       </p>

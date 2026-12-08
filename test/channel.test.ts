@@ -506,4 +506,109 @@ describe("channel", () => {
       }).pipe(Effect.provide(layer)),
     );
   });
+
+  test("410 from dashboard disconnect stops cleanly and marks credential rejected to prevent auto-reconnect", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "http://exec:4400",
+        executorApiKey: "exp_test",
+        credentialGeneration: 4,
+      },
+    };
+    let reopenCalls = 0;
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      if (method === "POST" && url.endsWith("/session")) {
+        reopenCalls += 1;
+        return new Response(JSON.stringify({ sessionId: "bbs_gone", connection: "desktop" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/jobs")) {
+        return new Response(
+          JSON.stringify({
+            code: "session_disconnected",
+            error: "Disconnected from Executor dashboard.",
+          }),
+          { status: 410, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        const deadline = Date.now() + 1000;
+        let status = yield* channel.getStatus();
+        while (status.running && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+          status = yield* channel.getStatus();
+        }
+        expect(status.running).toBe(false);
+        expect(status.mode).toBe("idle");
+        expect(status.sessionId).toBeNull();
+        expect(status.authRejected).toBe(true);
+        expect(status.lastError).toBe("Disconnected from Executor dashboard.");
+        expect(reopenCalls).toBe(1);
+        const persisted = yield* (yield* SettingsStore).getSettings();
+        expect(persisted.authRejectedGeneration).toBe(4);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("404 reopen preserves 403 error instead of overwriting with generic session-ended message", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        executorApiKey: "exp_test",
+        credentialOrigin: "https://executor.example",
+        credentialGeneration: 1,
+      },
+    };
+    let sessionOpens = 0;
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      if (method === "POST" && url.endsWith("/session")) {
+        sessionOpens += 1;
+        if (sessionOpens === 1) {
+          return new Response(JSON.stringify({ sessionId: "bbs_1", connection: "desktop" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ code: "limited_grant", error: "Selected apps only" }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/jobs")) {
+        return new Response(JSON.stringify({ error: "session not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        const deadline = Date.now() + 3000;
+        let status = yield* channel.getStatus();
+        while (status.running && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)));
+          status = yield* channel.getStatus();
+        }
+        expect(status.running).toBe(false);
+        expect(status.authRejected).toBe(true);
+        expect(status.lastError).toMatch(/All apps/);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
 });

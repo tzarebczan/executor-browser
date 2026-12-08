@@ -38,6 +38,7 @@ export const AccessSettings = Schema.Struct({
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
+  executorUrl: Schema.optionalKey(Schema.String),
 });
 export type AccessSettings = typeof AccessSettings.Type;
 
