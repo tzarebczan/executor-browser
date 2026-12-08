@@ -108,15 +108,13 @@ const pyResult = spawnSync(
     stdio: "inherit",
   },
 );
-if (pyResult.error || (pyResult.status ?? 1) !== 0) {
-  const zipResult = spawnSync("zip", ["-q", "-X", archivePath, ...builtFiles], {
-    cwd: extensionDir,
-    stdio: "inherit",
-  });
-  if (zipResult.error) throw zipResult.error;
-  if ((zipResult.status ?? 1) !== 0) {
-    throw new Error(`zip failed with exit code ${String(zipResult.status)}`);
-  }
+if (pyResult.error) {
+  throw new Error(
+    `python3 is required to build a reproducible release zip (${pyResult.error.message})`,
+  );
+}
+if ((pyResult.status ?? 1) !== 0) {
+  throw new Error(`python3 reproducible zip failed with exit code ${String(pyResult.status)}`);
 }
 
 const bytes = readFileSync(archivePath);

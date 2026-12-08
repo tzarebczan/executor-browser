@@ -34,7 +34,7 @@ import {
 import type { ActivityEntry } from "../contracts/activity.ts";
 import { BRIDGE_MCP_PATH } from "../contracts/protocol.ts";
 import type { ExtensionStatus } from "../contracts/rpc.ts";
-import { tabReachFrom } from "../implementation/access-policy.ts";
+import { normalizeHosts, tabReachFrom } from "../implementation/access-policy.ts";
 import {
   agentMcpUrl,
   executorOrigin,
@@ -544,10 +544,7 @@ export function PanelApp({
   };
 
   const addAllowedHosts = (raw: string) => {
-    const additions = raw
-      .split(/[\s,]+/)
-      .map((host) => host.trim().toLowerCase())
-      .filter(Boolean);
+    const additions = normalizeHosts(raw);
     if (additions.length === 0) return;
     const merged = [...new Set([...allowedHosts, ...additions])];
     setHostInput("");

@@ -22,7 +22,6 @@ function makeChannelLayer(
     ensureAgentTabGroup: () => Effect.succeed(null),
     detachAll: () => Effect.void,
     detachTab: () => Effect.void,
-    purgeTab: () => Effect.void,
     clearSnapshots: () => Effect.void,
     hasAttachedTab: () => false,
     checkTabScope: () => Effect.succeed(true),

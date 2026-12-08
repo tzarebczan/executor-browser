@@ -324,7 +324,7 @@ export const pollDeviceTokenOnce = (
       REQUEST_TIMEOUT_MS,
     );
     if (Option.isNone(res)) {
-      return { kind: "error" as const, message: "Could not reach Executor while waiting." };
+      return { kind: "pending" as const };
     }
     const { response, payload } = res.value;
     if (response.status === 429) {
@@ -333,6 +333,9 @@ export const pollDeviceTokenOnce = (
         kind: "slow_down" as const,
         ...(Number.isFinite(retry) && retry > 0 ? { retryAfterSec: retry } : {}),
       };
+    }
+    if (response.status === 408 || response.status >= 500) {
+      return { kind: "slow_down" as const };
     }
     if (response.ok) {
       const accessToken = typeof payload?.access_token === "string" ? payload.access_token : "";
@@ -424,6 +427,11 @@ export const refreshOAuthToken = (
       errorCode === "invalid_grant" ||
       errorCode === "unauthorized_client" ||
       errorCode === "invalid_client" ||
+      (response.status === 400 &&
+        (errorCode === "invalid_request" ||
+          errorCode === "unsupported_grant_type" ||
+          errorCode === "invalid_scope" ||
+          errorCode === "invalid_target")) ||
       (response.status === 401 && errorCode !== "temporarily_unavailable");
     return {
       ok: false as const,

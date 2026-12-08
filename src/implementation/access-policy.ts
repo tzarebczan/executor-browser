@@ -35,9 +35,38 @@ export function normalizeAccessMode(value: unknown): AccessMode {
   return value === "full" ? "full" : "limited";
 }
 
+export function normalizeHostEntry(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(trimmed) && !/^https?:\/\//.test(trimmed)) {
+    return null;
+  }
+  const withoutScheme = trimmed.replace(/^https?:\/\//, "");
+  if (withoutScheme.includes("://")) return null;
+  const withoutWildcard = withoutScheme.startsWith("*.") ? withoutScheme.slice(2) : withoutScheme;
+  const authority = withoutWildcard.split(/[/?#]/, 1)[0] ?? "";
+  if (!authority || authority.includes("@")) return null;
+  if (authority.includes(":") && !/^[^:]+:\d+$/.test(authority)) return null;
+  try {
+    const parsed = new URL(`https://${withoutWildcard}`);
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host || !/^[a-z0-9.-]+$/.test(host) || host.startsWith(".") || host.includes("..")) {
+      return null;
+    }
+    return host;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeHosts(value: unknown): string[] {
   const values = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
-  return [...new Set(values.map((host) => String(host).trim().toLowerCase()).filter(Boolean))];
+  const normalized: string[] = [];
+  for (const item of values) {
+    const host = normalizeHostEntry(String(item));
+    if (host) normalized.push(host);
+  }
+  return [...new Set(normalized)];
 }
 
 export function tabReachFrom(
@@ -184,6 +213,8 @@ function isLoopbackHost(hostname: string): boolean {
     host === "[::1]" ||
     host === "::ffff:127.0.0.1" ||
     host === "[::ffff:127.0.0.1]" ||
+    host === "::ffff:7f00:1" ||
+    host === "[::ffff:7f00:1]" ||
     /^127(?:\.\d{1,3}){3}$/.test(host)
   );
 }
@@ -353,7 +384,7 @@ export const assertToolAccess = (input: {
         });
       }
     }
-    if (state.settings.accessMode === "limited") {
+    if (state.settings.accessMode === "limited" && !isLifecycleTool) {
       if (!hostAllowed(tab.url, state.settings.allowedHosts)) {
         return yield* new BrowserAccessError({
           message: `Host is outside the Limited access scope: ${accessHostLabel(tab.url)}`,

@@ -59,7 +59,6 @@ export class BrowserTools extends Context.Service<
     readonly ensureAgentTabGroup: (tabIds: readonly number[]) => Effect.Effect<number | null>;
     readonly detachAll: () => Effect.Effect<void>;
     readonly detachTab: (tabId: number) => Effect.Effect<void>;
-    readonly purgeTab: (tabId: number) => Effect.Effect<void>;
     readonly clearSnapshots: () => Effect.Effect<void>;
     readonly hasAttachedTab: (tabId: number) => boolean;
     readonly checkTabScope: (tab: chrome.tabs.Tab) => Effect.Effect<boolean>;
@@ -322,13 +321,14 @@ export const BrowserToolsLive = Layer.effect(
         );
         const frameAllowedHosts =
           accessState.settings.accessMode === "limited" ? accessState.settings.allowedHosts : [];
+        const maxNodes = Math.min(1000, Math.max(1, Number(options.maxNodes) || 200));
         const frames = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
               target: { tabId: tab.id!, allFrames: !restrictFrames },
               args: [
                 {
-                  max: Math.min(1000, Math.max(1, Number(options.maxNodes) || 200)),
+                  max: maxNodes,
                   includeHidden: Boolean(options.includeHidden),
                   blocked,
                   allowedHosts: frameAllowedHosts,
@@ -359,6 +359,8 @@ export const BrowserToolsLive = Layer.effect(
                     host === "[::1]" ||
                     host === "::ffff:127.0.0.1" ||
                     host === "[::ffff:127.0.0.1]" ||
+                    host === "::ffff:7f00:1" ||
+                    host === "[::ffff:7f00:1]" ||
                     /^127(?:\.\d{1,3}){3}$/.test(host);
                   for (const item of opts.blocked) {
                     if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -397,7 +399,7 @@ export const BrowserToolsLive = Layer.effect(
                   return `body > ${path.join(" > ")}`;
                 };
                 const walk = (el: Element | null, depth: number): void => {
-                  if (!el || nodes.length >= max || depth > 8) return;
+                  if (!el || nodes.length >= max || depth > 64) return;
                   if (!(el instanceof Element)) return;
                   const tag = el.tagName.toLowerCase();
                   if (["script", "style", "noscript", "svg", "path"].includes(tag)) return;
@@ -444,15 +446,17 @@ export const BrowserToolsLive = Layer.effect(
         const top = (frames.find((frame) => frame.frameId === 0)?.result ?? frames[0]?.result) as
           | { url?: string; title?: string; nodes?: SnapshotNode[] }
           | undefined;
-        const nodes: SnapshotNode[] = frames.flatMap((frame) => {
-          const frameResult = frame.result as { nodes?: SnapshotNode[] } | undefined;
-          return (frameResult?.nodes ?? []).map((node) => ({
-            ...node,
-            i: 0,
-            index: 0,
-            frameId: frame.frameId,
-          }));
-        });
+        const nodes: SnapshotNode[] = frames
+          .flatMap((frame) => {
+            const frameResult = frame.result as { nodes?: SnapshotNode[] } | undefined;
+            return (frameResult?.nodes ?? []).map((node) => ({
+              ...node,
+              i: 0,
+              index: 0,
+              frameId: frame.frameId,
+            }));
+          })
+          .slice(0, maxNodes);
         nodes.forEach((node, index) => {
           node.i = index;
           node.index = index;
@@ -542,6 +546,15 @@ export const BrowserToolsLive = Layer.effect(
                       };
                     }
                     const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                    if (
+                      host === "chromewebstore.google.com" ||
+                      (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                    ) {
+                      return {
+                        ok: false,
+                        error: "Cannot run browser tools in a restricted frame.",
+                      };
+                    }
                     const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                     const loopback =
                       host === "localhost" ||
@@ -551,6 +564,8 @@ export const BrowserToolsLive = Layer.effect(
                       host === "[::1]" ||
                       host === "::ffff:127.0.0.1" ||
                       host === "[::ffff:127.0.0.1]" ||
+                      host === "::ffff:7f00:1" ||
+                      host === "[::ffff:7f00:1]" ||
                       /^127(?:\.\d{1,3}){3}$/.test(host);
                     for (const item of opts.blocked) {
                       if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -585,6 +600,32 @@ export const BrowserToolsLive = Layer.effect(
                     const htmlEl = el as HTMLElement;
                     htmlEl.scrollIntoView({ block: "center", inline: "center" });
                     htmlEl.focus?.();
+                    if (typeof htmlEl.dispatchEvent === "function") {
+                      const rect =
+                        typeof el.getBoundingClientRect === "function"
+                          ? el.getBoundingClientRect()
+                          : null;
+                      const cx = opts.x ?? (rect ? Math.round(rect.x + rect.width / 2) : 0);
+                      const cy = opts.y ?? (rect ? Math.round(rect.y + rect.height / 2) : 0);
+                      const eventInit = {
+                        bubbles: true,
+                        cancelable: true,
+                        clientX: cx,
+                        clientY: cy,
+                      };
+                      if (typeof PointerEvent === "function") {
+                        htmlEl.dispatchEvent(new PointerEvent("pointerdown", eventInit));
+                      }
+                      if (typeof MouseEvent === "function") {
+                        htmlEl.dispatchEvent(new MouseEvent("mousedown", eventInit));
+                      }
+                      if (typeof PointerEvent === "function") {
+                        htmlEl.dispatchEvent(new PointerEvent("pointerup", eventInit));
+                      }
+                      if (typeof MouseEvent === "function") {
+                        htmlEl.dispatchEvent(new MouseEvent("mouseup", eventInit));
+                      }
+                    }
                     htmlEl.click();
                     return {
                       ok: true,
@@ -647,7 +688,8 @@ export const BrowserToolsLive = Layer.effect(
         const typeAllowedHosts =
           typeAccess.settings.accessMode === "limited" ? typeAccess.settings.allowedHosts : [];
 
-        const execResults = yield* Effect.tryPromise({
+        const shouldWatchNav = Boolean(args.submit);
+        const runTypeScript = Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
               target:
@@ -674,6 +716,12 @@ export const BrowserToolsLive = Layer.effect(
                     return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                   }
                   const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  if (
+                    host === "chromewebstore.google.com" ||
+                    (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                  ) {
+                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                  }
                   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                   const loopback =
                     host === "localhost" ||
@@ -683,6 +731,8 @@ export const BrowserToolsLive = Layer.effect(
                     host === "[::1]" ||
                     host === "::ffff:127.0.0.1" ||
                     host === "[::ffff:127.0.0.1]" ||
+                    host === "::ffff:7f00:1" ||
+                    host === "[::ffff:7f00:1]" ||
                     /^127(?:\.\d{1,3}){3}$/.test(host);
                   for (const item of opts.blocked) {
                     if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -701,12 +751,40 @@ export const BrowserToolsLive = Layer.effect(
                   ) {
                     return { ok: false, error: "Frame host is outside the configured allowlist." };
                   }
+                  const nonTextInputTypes = new Set([
+                    "button",
+                    "checkbox",
+                    "color",
+                    "file",
+                    "hidden",
+                    "image",
+                    "radio",
+                    "range",
+                    "reset",
+                    "submit",
+                  ]);
+                  const isTextInput = (node: Element | null): boolean => {
+                    if (!node || node === document.body || node === document.documentElement) {
+                      return false;
+                    }
+                    const tag = String(node.tagName || "").toUpperCase();
+                    if (tag === "TEXTAREA") return true;
+                    if (tag === "INPUT") {
+                      const rawType =
+                        typeof (node as HTMLInputElement).type === "string"
+                          ? (node as HTMLInputElement).type
+                          : (node.getAttribute?.("type") ?? "");
+                      return !nonTextInputTypes.has(rawType.toLowerCase());
+                    }
+                    return false;
+                  };
                   const isEditable = (node: Element | null): boolean =>
+                    isTextInput(node) ||
                     Boolean(
                       node &&
                       node !== document.body &&
                       node !== document.documentElement &&
-                      ("value" in node || (node as HTMLElement).isContentEditable === true),
+                      (node as HTMLElement).isContentEditable === true,
                     );
                   let el: Element | null = null;
                   if (opts.selector) {
@@ -720,17 +798,18 @@ export const BrowserToolsLive = Layer.effect(
                           "input:focus, textarea:focus, [contenteditable=true]:focus",
                         ) ??
                         document.querySelector(
-                          "input:not([type=hidden]), textarea, [contenteditable=true]",
+                          "input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=image]):not([type=range]):not([type=color]), textarea, [contenteditable=true]",
                         ));
                   }
                   if (!el) return { ok: false, error: "No input focused, click a field first" };
+                  if (!isEditable(el)) return { ok: false, error: "Target is not editable" };
                   const htmlEl = el as HTMLElement & { value?: string };
-                  htmlEl.focus();
-                  if ("value" in htmlEl) {
+                  htmlEl.focus?.();
+                  if (isTextInput(el)) {
                     htmlEl.value = opts.text;
                     htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
                     htmlEl.dispatchEvent(new Event("change", { bubbles: true }));
-                  } else if (htmlEl.isContentEditable) {
+                  } else {
                     htmlEl.textContent = opts.text;
                     htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
                   }
@@ -756,8 +835,17 @@ export const BrowserToolsLive = Layer.effect(
             }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         });
+        const { value: execResults, navigated } = shouldWatchNav
+          ? yield* withNavigationWatch(tab.id, runTypeScript)
+          : { value: yield* runTypeScript, navigated: false };
+        if (navigated) clearSnapshotHandle(tab.id);
         const scriptResult = normalizeScriptResult(execResults[0]?.result);
-        return { ...scriptResult, tabId: tab.id };
+        return {
+          ...scriptResult,
+          tabId: tab.id,
+          ...(shouldWatchNav ? { url: yield* settledUrl(tab.id, tab.url ?? "") } : {}),
+          ...(navigated ? { navigated: true } : {}),
+        };
       });
 
     const navigate = (tabId: number | null, args: Record<string, unknown> = {}) =>
@@ -991,8 +1079,7 @@ export const BrowserToolsLive = Layer.effect(
           target = {
             ...args,
             selector: handle.selector,
-            x: handle.x,
-            y: handle.y,
+            ...(action === "scroll" ? {} : { x: handle.x, y: handle.y }),
             ...(handle.frameId != null ? { frameId: handle.frameId } : {}),
           };
         }
@@ -1032,6 +1119,12 @@ export const BrowserToolsLive = Layer.effect(
                     return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                   }
                   const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  if (
+                    host === "chromewebstore.google.com" ||
+                    (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                  ) {
+                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                  }
                   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                   const loopback =
                     host === "localhost" ||
@@ -1041,6 +1134,8 @@ export const BrowserToolsLive = Layer.effect(
                     host === "[::1]" ||
                     host === "::ffff:127.0.0.1" ||
                     host === "[::ffff:127.0.0.1]" ||
+                    host === "::ffff:7f00:1" ||
+                    host === "[::ffff:7f00:1]" ||
                     /^127(?:\.\d{1,3}){3}$/.test(host);
                   for (const item of blocked) {
                     if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -1067,7 +1162,12 @@ export const BrowserToolsLive = Layer.effect(
                     typeof opts.selector === "string"
                       ? document.querySelector(opts.selector)
                       : null;
-                  if (!el && typeof opts.x === "number" && typeof opts.y === "number") {
+                  if (
+                    !el &&
+                    kind !== "scroll" &&
+                    typeof opts.x === "number" &&
+                    typeof opts.y === "number"
+                  ) {
                     el = document.elementFromPoint(opts.x, opts.y);
                   }
                   if (!el && !["press", "scroll"].includes(kind)) {
@@ -1102,14 +1202,21 @@ export const BrowserToolsLive = Layer.effect(
                       key,
                       code: key,
                       bubbles: true,
+                      cancelable: true,
                       altKey: modifiers.includes("Alt"),
                       ctrlKey: modifiers.includes("Control"),
                       metaKey: modifiers.includes("Meta"),
                       shiftKey: modifiers.includes("Shift"),
                     };
-                    keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
+                    const allowed = keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
                     keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
-                    if (key === "Enter") keyTarget.closest?.("form")?.requestSubmit?.();
+                    if (
+                      key === "Enter" &&
+                      allowed !== false &&
+                      String(keyTarget.tagName || "").toUpperCase() !== "TEXTAREA"
+                    ) {
+                      keyTarget.closest?.("form")?.requestSubmit?.();
+                    }
                   }
                   if (kind === "select") {
                     if (!(el instanceof HTMLSelectElement)) {
@@ -1214,17 +1321,30 @@ export const BrowserToolsLive = Layer.effect(
         const tab = yield* resolveTab(tabId, action);
         if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
         if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
-        yield* Effect.tryPromise({
-          try: () =>
-            action === "back"
-              ? chrome.tabs.goBack(tab.id!)
-              : action === "forward"
-                ? chrome.tabs.goForward(tab.id!)
-                : chrome.tabs.reload(tab.id!, { bypassCache: Boolean(args.bypassCache) }),
-          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-        });
         clearSnapshotHandle(tab.id);
-        return { ok: true, tab: { id: tab.id, url: tab.url, title: tab.title } };
+        const { navigated } = yield* withNavigationWatch(
+          tab.id,
+          Effect.tryPromise({
+            try: () =>
+              action === "back"
+                ? chrome.tabs.goBack(tab.id!)
+                : action === "forward"
+                  ? chrome.tabs.goForward(tab.id!)
+                  : chrome.tabs.reload(tab.id!, { bypassCache: Boolean(args.bypassCache) }),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          }),
+        );
+        const updatedTab = yield* Effect.tryPromise({
+          try: () => chrome.tabs.get(tab.id!),
+          catch: () => null,
+        }).pipe(Effect.catch(() => Effect.succeed(null)));
+        const url = yield* settledUrl(tab.id, updatedTab?.url ?? tab.url ?? "");
+        const title = url.startsWith("restricted://") ? "" : (updatedTab?.title ?? tab.title ?? "");
+        return {
+          ok: true,
+          tab: { id: tab.id, url, title },
+          ...(navigated ? { navigated: true } : {}),
+        };
       });
 
     const findElements = (tabId: number | null, args: Record<string, unknown> = {}) =>
@@ -1233,7 +1353,8 @@ export const BrowserToolsLive = Layer.effect(
         const text = String(args.text ?? "").toLowerCase();
         const role = String(args.role ?? "").toLowerCase();
         const limit = Math.min(100, Number(args.limit) || 20);
-        if (selector && !role && !text) {
+        const includeHidden = args.includeHidden !== false;
+        if (selector) {
           const tab = yield* resolveTab(tabId, "find");
           if (!tab?.id) return { ok: false, error: "No tab", code: TOOL_CODES.noTab };
           if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
@@ -1251,10 +1372,13 @@ export const BrowserToolsLive = Layer.effect(
             try: () =>
               chrome.scripting.executeScript({
                 target: { tabId: tab.id!, allFrames: !restrictFrames },
-                args: [{ selector, limit, blocked, allowedHosts }],
+                args: [{ selector, text, role, limit, includeHidden, blocked, allowedHosts }],
                 func: (opts: {
                   selector: string;
+                  text: string;
+                  role: string;
                   limit: number;
+                  includeHidden: boolean;
                   blocked: readonly BlockedOriginDescriptor[];
                   allowedHosts: readonly string[];
                 }) => {
@@ -1262,6 +1386,12 @@ export const BrowserToolsLive = Layer.effect(
                     const parsed = new URL(location.href);
                     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
                     const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                    if (
+                      host === "chromewebstore.google.com" ||
+                      (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                    ) {
+                      return null;
+                    }
                     const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                     const loopback =
                       host === "localhost" ||
@@ -1271,6 +1401,8 @@ export const BrowserToolsLive = Layer.effect(
                       host === "[::1]" ||
                       host === "::ffff:127.0.0.1" ||
                       host === "[::ffff:127.0.0.1]" ||
+                      host === "::ffff:7f00:1" ||
+                      host === "[::ffff:7f00:1]" ||
                       /^127(?:\.\d{1,3}){3}$/.test(host);
                     for (const item of opts.blocked) {
                       if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -1284,22 +1416,32 @@ export const BrowserToolsLive = Layer.effect(
                     ) {
                       return null;
                     }
-                    const found = Array.from(document.querySelectorAll(opts.selector)).slice(
-                      0,
-                      opts.limit,
-                    );
-                    return found.map((el) => {
+                    const matched: Array<Record<string, unknown>> = [];
+                    for (const el of Array.from(document.querySelectorAll(opts.selector))) {
+                      if (matched.length >= opts.limit) break;
                       const htmlEl = el as HTMLElement;
+                      const tag = el.tagName.toLowerCase();
+                      const rawRole = el.getAttribute("role") || "";
+                      const elRole = rawRole.toLowerCase();
+                      if (opts.role && (elRole || tag) !== opts.role) continue;
+                      const label =
+                        el.getAttribute("aria-label") || el.getAttribute("placeholder") || "";
+                      const innerText = (htmlEl.innerText || "").trim();
+                      if (opts.text && !`${label} ${innerText}`.toLowerCase().includes(opts.text)) {
+                        continue;
+                      }
                       const rect = el.getBoundingClientRect();
-                      return {
-                        tag: el.tagName.toLowerCase(),
-                        role: el.getAttribute("role") || undefined,
-                        text: (htmlEl.innerText || "").trim().slice(0, 80),
+                      if (!opts.includeHidden && !(rect.width > 0 && rect.height > 0)) continue;
+                      matched.push({
+                        tag,
+                        role: rawRole || undefined,
+                        text: innerText.slice(0, 80),
                         selector: opts.selector,
                         x: Math.round(rect.x + rect.width / 2),
                         y: Math.round(rect.y + rect.height / 2),
-                      };
-                    });
+                      });
+                    }
+                    return matched;
                   } catch {
                     return null;
                   }
@@ -1322,14 +1464,14 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
-        const result = yield* takeSnapshot(tabId, { remember: false });
+        const result = yield* takeSnapshot(tabId, {
+          remember: false,
+          includeHidden: args.includeHidden === true,
+        });
         if (!result.ok) return result;
         const snapshot = result.snapshot as { nodes?: readonly SnapshotNode[] } | undefined;
         const matches = (snapshot?.nodes ?? [])
           .filter((node) => {
-            if (selector && node.selector !== selector) {
-              return false;
-            }
             if (role && String(node.role || node.tag || "").toLowerCase() !== role) return false;
             return !text || `${node.name ?? ""} ${node.text ?? ""}`.toLowerCase().includes(text);
           })
@@ -1341,21 +1483,23 @@ export const BrowserToolsLive = Layer.effect(
       Effect.gen(function* () {
         const startedAt = yield* Clock.currentTimeMillis;
         const timeoutMs = Math.min(120_000, Math.max(100, Number(args.timeoutMs) || 10_000));
+        const waitState = String(args.state ?? "");
         while ((yield* Clock.currentTimeMillis) - startedAt < timeoutMs) {
           const tab = yield* resolveTab(tabId, "wait");
           if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
           const urlMatched = !args.url || String(tab.url ?? "").includes(String(args.url));
           const found =
-            args.selector || args.text
-              ? yield* findElements(tab.id, args)
+            args.selector || args.text || args.role
+              ? yield* findElements(tab.id, {
+                  ...args,
+                  includeHidden: waitState === "gone",
+                })
               : { ok: true, matches: [{}] };
           const matches = Array.isArray((found as { matches?: unknown }).matches)
             ? (found as { matches: unknown[] }).matches
             : [];
           const present = Boolean(found.ok && matches.length > 0);
-          const expected = ["hidden", "gone"].includes(String(args.state ?? ""))
-            ? !present
-            : present;
+          const expected = ["hidden", "gone"].includes(waitState) ? !present : present;
           if (urlMatched && expected) {
             return {
               ok: true,
@@ -1625,7 +1769,6 @@ export const BrowserToolsLive = Layer.effect(
       ensureAgentTabGroup,
       detachAll: () => cdpTools.detachAll(),
       detachTab: (tabId) => cdpTools.detachTab(tabId),
-      purgeTab: (tabId) => cdpTools.purgeTab(tabId),
       clearSnapshots: () => Effect.sync(() => snapshotHandles.clear()),
       hasAttachedTab: (tabId) => cdpTools.hasAttachedTab(tabId),
       checkTabScope,

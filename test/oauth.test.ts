@@ -227,5 +227,53 @@ describe("oauth device authorization and token lifecycle", () => {
     );
     expect(revoked.ok).toBe(false);
     if (!revoked.ok) expect(revoked.invalid).toBe(true);
+
+    const badRequest = await Effect.runPromise(
+      refreshOAuthToken(baseSettings).pipe(
+        Effect.provide(makeFetchLayer(() => jsonResponse({ error: "invalid_request" }, 400))),
+      ),
+    );
+    expect(badRequest.ok).toBe(false);
+    if (!badRequest.ok) expect(badRequest.invalid).toBe(true);
+  });
+
+  test("pollDeviceTokenOnce treats network failures, 408, and 5xx as retryable instead of aborting", async () => {
+    const flow = {
+      deviceCode: "dev_code_1",
+      userCode: "BCDF-GHJK",
+      verificationUri: "https://executor.example/device",
+      verificationUriComplete: "https://executor.example/device?user_code=BCDF-GHJK",
+      clientId: "cli_browser_1",
+      tokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      revocationEndpoint: "",
+      resource: "https://executor.example/api",
+      intervalSec: 5,
+      expiresAt: Date.now() + 60_000,
+    };
+
+    const netDrop = await Effect.runPromise(
+      pollDeviceTokenOnce(flow).pipe(
+        Effect.provide(
+          makeFetchLayer(() => {
+            throw new Error("network down");
+          }),
+        ),
+      ),
+    );
+    expect(netDrop).toEqual({ kind: "pending" });
+
+    const server503 = await Effect.runPromise(
+      pollDeviceTokenOnce(flow).pipe(
+        Effect.provide(makeFetchLayer(() => new Response("Unavailable", { status: 503 }))),
+      ),
+    );
+    expect(server503).toEqual({ kind: "slow_down" });
+
+    const timeout408 = await Effect.runPromise(
+      pollDeviceTokenOnce(flow).pipe(
+        Effect.provide(makeFetchLayer(() => new Response("Timeout", { status: 408 }))),
+      ),
+    );
+    expect(timeout408).toEqual({ kind: "slow_down" });
   });
 });

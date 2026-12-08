@@ -143,7 +143,6 @@ function makeToolsLayer() {
     runCdpTool: () => Effect.succeed({ ok: true }),
     detachAll: () => Effect.void,
     detachTab: () => Effect.void,
-    purgeTab: () => Effect.void,
     hasAttachedTab: () => false,
   });
   return BrowserToolsLive.pipe(Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)));
@@ -701,5 +700,214 @@ describe("browser-tools", () => {
     const matches = found.matches as Array<{ tag: string; text: string }>;
     expect(matches).toHaveLength(1);
     expect(matches[0]?.text).toBe("Submit order");
+  });
+
+  test("type refuses non-editable targets like div, select, button, and checkbox", async () => {
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test/form",
+    };
+    (globalThis as unknown as { Event: unknown }).Event = class {};
+    for (const bad of [
+      { tagName: "DIV", isContentEditable: false },
+      { tagName: "SELECT", value: "a", isContentEditable: false },
+      { tagName: "BUTTON", value: "go", isContentEditable: false },
+      { tagName: "INPUT", type: "checkbox", value: "on", isContentEditable: false },
+    ]) {
+      (globalThis as unknown as { document: unknown }).document = {
+        activeElement: bad,
+        body: {},
+        documentElement: {},
+        querySelector: () => bad,
+      };
+      state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+      const result = await runTool("type", { tabId: 1, selector: "#target", text: "hello" });
+      expect(result.ok, bad.tagName).toBe(false);
+      expect(String(result.error)).toMatch(/not editable/i);
+    }
+  });
+
+  test("scroll treats x/y purely as offsets and never injects handle coordinates for nodeIndex", async () => {
+    let elementFromPointCalls = 0;
+    const scrollToCalls: Array<{ left: number; top: number }> = [];
+    const scrollByCalls: Array<{ left: number; top: number }> = [];
+    const container = {
+      tagName: "DIV",
+      scrollTo(opts: { left: number; top: number }) {
+        scrollToCalls.push(opts);
+      },
+      scrollBy(opts: { left: number; top: number }) {
+        scrollByCalls.push(opts);
+      },
+    };
+    const scroller = {
+      tagName: "HTML",
+      scrollTo(opts: { left: number; top: number }) {
+        scrollToCalls.push(opts);
+      },
+      scrollBy(opts: { left: number; top: number }) {
+        scrollByCalls.push(opts);
+      },
+    };
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test",
+    };
+    (globalThis as unknown as { document: unknown }).document = {
+      scrollingElement: scroller,
+      querySelector(sel: string) {
+        return sel === "#list" ? container : null;
+      },
+      elementFromPoint() {
+        elementFromPointCalls += 1;
+        return container;
+      },
+    };
+
+    const layer = makeToolsLayer();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+        const scrolledPage = yield* tools.runBrowserTool("scroll", { tabId: 1, x: 0, y: 300 });
+        expect(scrolledPage.ok).toBe(true);
+        expect(elementFromPointCalls).toBe(0);
+        expect(scrollToCalls).toEqual([{ left: 0, top: 300, behavior: "instant" }]);
+
+        // Snapshot + scroll by nodeIndex with deltaY should call scrollBy, not scrollTo(handle.x, handle.y).
+        state.executeScript = () => [
+          {
+            frameId: 0,
+            result: { url: "https://example.test", nodes: [{ selector: "#list", x: 50, y: 80 }] },
+          },
+        ];
+        yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+        state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+        const scrolledNode = yield* tools.runBrowserTool("scroll", {
+          tabId: 1,
+          nodeIndex: 0,
+          deltaY: 200,
+        });
+        expect(scrolledNode.ok).toBe(true);
+        expect(scrollByCalls).toEqual([{ left: 0, top: 200, behavior: "instant" }]);
+        expect(scrollToCalls).toHaveLength(1);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("find applies text and role filters to real CSS selector matches in-page", async () => {
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "https://example.test/app",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        querySelectorAll(sel: string) {
+          if (sel !== ".spinner") return [];
+          return [
+            {
+              tagName: "DIV",
+              innerText: "Loading data",
+              getAttribute: (name: string) => (name === "role" ? "status" : null),
+              getBoundingClientRect: () => ({ x: 0, y: 0, width: 40, height: 20 }),
+            },
+            {
+              tagName: "DIV",
+              innerText: "Done",
+              getAttribute: (name: string) => (name === "role" ? "status" : null),
+              getBoundingClientRect: () => ({ x: 0, y: 30, width: 40, height: 20 }),
+            },
+          ];
+        },
+      };
+      return [{ frameId: 0, result: func(...args) }];
+    };
+
+    const found = await runTool("find", {
+      tabId: 1,
+      selector: ".spinner",
+      text: "Loading",
+      role: "status",
+    });
+    expect(found.ok).toBe(true);
+    const matches = found.matches as Array<{ text: string; role?: string }>;
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.text).toBe("Loading data");
+  });
+
+  test("press Enter respects preventDefault and skips requestSubmit on textarea", async () => {
+    let submitCalls = 0;
+    const form = {
+      requestSubmit() {
+        submitCalls += 1;
+      },
+    };
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test/form",
+    };
+    (globalThis as unknown as { KeyboardEvent: unknown }).KeyboardEvent = class {
+      type: string;
+      constructor(type: string) {
+        this.type = type;
+      }
+    };
+    state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+
+    // Prevented keydown on input should not submit.
+    (globalThis as unknown as { document: unknown }).document = {
+      activeElement: {
+        tagName: "INPUT",
+        dispatchEvent: () => false,
+        closest: () => form,
+      },
+      body: {},
+      querySelector: () => null,
+    };
+    const prevented = await runTool("press", { tabId: 1, key: "Enter" });
+    expect(prevented.ok).toBe(true);
+    expect(submitCalls).toBe(0);
+
+    // Enter inside a textarea should not submit.
+    (globalThis as unknown as { document: unknown }).document = {
+      activeElement: {
+        tagName: "TEXTAREA",
+        dispatchEvent: () => true,
+        closest: () => form,
+      },
+      body: {},
+      querySelector: () => null,
+    };
+    const inTextarea = await runTool("press", { tabId: 1, key: "Enter" });
+    expect(inTextarea.ok).toBe(true);
+    expect(submitCalls).toBe(0);
+  });
+
+  test("snapshot caps total combined nodes across frames to maxNodes", async () => {
+    state.executeScript = () => [
+      {
+        frameId: 0,
+        result: {
+          url: "https://example.test",
+          title: "Top",
+          nodes: [
+            { tag: "a", selector: "#a", x: 1, y: 1 },
+            { tag: "a", selector: "#b", x: 2, y: 2 },
+          ],
+        },
+      },
+      {
+        frameId: 2,
+        result: {
+          url: "https://example.test/frame",
+          title: "Frame",
+          nodes: [
+            { tag: "button", selector: "#c", x: 3, y: 3 },
+            { tag: "button", selector: "#d", x: 4, y: 4 },
+          ],
+        },
+      },
+    ];
+    const result = await runTool("snapshot", { tabId: 1, maxNodes: 3 });
+    expect(result.ok).toBe(true);
+    const nodes = (result.snapshot as { nodes: Array<{ i: number; selector: string }> }).nodes;
+    expect(nodes).toHaveLength(3);
+    expect(nodes.map((node) => node.i)).toEqual([0, 1, 2]);
   });
 });

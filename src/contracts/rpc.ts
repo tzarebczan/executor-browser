@@ -34,7 +34,6 @@ export const ExtensionStatus = Schema.Struct({
 export type ExtensionStatus = typeof ExtensionStatus.Type;
 
 const SettingsPatchSchema = Schema.Struct({
-  executorUrl: Schema.optionalKey(Schema.String),
   groupTitle: Schema.optionalKey(Schema.String),
   groupColor: Schema.optionalKey(Schema.String),
   connectionLabel: Schema.optionalKey(Schema.String),

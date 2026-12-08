@@ -7,6 +7,7 @@ import {
   assertToolAccess,
   getAccessState,
   hostAllowed,
+  normalizeHosts,
   startControlSession,
 } from "../src/implementation/access-policy.ts";
 import { makeMemoryStorageLayer } from "./helpers.ts";
@@ -233,6 +234,7 @@ describe("access-policy", () => {
         "http://localhost:4788/settings",
         "http://localhost.:4788/settings",
         "http://[::1]:4788/settings",
+        "http://[::ffff:127.0.0.1]:4788/settings",
         "https://executor.internal:8445/acme/settings",
         "https://executor.internal.:8445/acme/settings",
       ]) {
@@ -251,4 +253,45 @@ describe("access-policy", () => {
       }
     }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
   });
+
+  it.effect(
+    "normalizeHosts strips schemes, paths, ports, wildcards, and rejects invalid entries",
+    () =>
+      Effect.sync(() => {
+        expect(
+          normalizeHosts(
+            "https://github.com/org, https://*.linear.app:443/team, example.com./, ftp://bad.example, javascript:alert(1), user@evil.com, bad_host!",
+          ),
+        ).toEqual(["github.com", "linear.app", "example.com"]);
+      }),
+  );
+
+  it.effect(
+    "allows lifecycle tools (navigate, tabs.close) on a blank or drifted owned tab even with an allowlist",
+    () => {
+      const store: Record<string, unknown> = {
+        settings: { accessMode: "limited", allowedHosts: ["github.com"], sessionMinutes: 30 },
+      };
+      return Effect.gen(function* () {
+        yield* assertToolAccess({
+          tool: "navigate",
+          groupId: 4,
+          tab: { id: 1, groupId: 4, url: "about:blank" },
+        });
+        yield* assertToolAccess({
+          tool: "tabs.close",
+          groupId: 4,
+          tab: { id: 1, groupId: 4, url: "https://drifted.example" },
+        });
+        const snapshotExit = yield* Effect.exit(
+          assertToolAccess({
+            tool: "snapshot",
+            groupId: 4,
+            tab: { id: 1, groupId: 4, url: "about:blank" },
+          }),
+        );
+        expect(Exit.isFailure(snapshotExit)).toBe(true);
+      }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+    },
+  );
 });

@@ -55,7 +55,6 @@ export class CdpTools extends Context.Service<
     ) => Effect.Effect<Record<string, unknown>, Error>;
     readonly detachAll: () => Effect.Effect<void>;
     readonly detachTab: (tabId: number) => Effect.Effect<void>;
-    readonly purgeTab: (tabId: number) => Effect.Effect<void>;
     readonly hasAttachedTab: (tabId: number) => boolean;
   }
 >()("executor-browser/CdpTools") {}
@@ -106,9 +105,19 @@ export const CdpToolsLive = Layer.effect(
         }
         const params = (rawParams ?? {}) as Record<string, unknown>;
         if (method === "Page.frameNavigated") {
-          const frame = (params.frame ?? {}) as { parentId?: unknown };
+          const frame = (params.frame ?? {}) as { parentId?: unknown; url?: unknown };
           if (!frame.parentId) {
             clearBuffers(tabId);
+            if (typeof frame.url === "string" && frame.url) {
+              try {
+                const nextOrigin = new URL(frame.url).origin;
+                if (nextOrigin && nextOrigin !== "null") {
+                  attachedTabs.set(tabId, { ...scope, origin: nextOrigin });
+                }
+              } catch {
+                /* keep existing scope origin */
+              }
+            }
           }
           return;
         }
@@ -241,6 +250,12 @@ export const CdpToolsLive = Layer.effect(
         }
       }
       if (tool === "evaluate") {
+        if (dialogByTab.has(tabId)) {
+          return {
+            ok: false,
+            error: "A JavaScript dialog is open; call dialog.handle first.",
+          };
+        }
         const result = (await sendCdp(tabId, "Runtime.evaluate", {
           expression: String(args.expression ?? ""),
           awaitPromise: args.awaitPromise !== false,
@@ -248,11 +263,17 @@ export const CdpToolsLive = Layer.effect(
           userGesture: true,
           timeout: 40_000,
         })) as {
-          exceptionDetails?: { text?: string };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
           result?: { value?: unknown; type?: string };
         };
         if (result?.exceptionDetails) {
-          return { ok: false, error: result.exceptionDetails.text || "Evaluation failed" };
+          return {
+            ok: false,
+            error:
+              result.exceptionDetails.exception?.description ||
+              result.exceptionDetails.text ||
+              "Evaluation failed",
+          };
         }
         return { ok: true, value: result?.result?.value, type: result?.result?.type };
       }
@@ -342,7 +363,6 @@ export const CdpToolsLive = Layer.effect(
         }),
       detachAll: () => detachAll,
       detachTab,
-      purgeTab: (tabId) => Effect.sync(() => clearBuffers(tabId)),
       hasAttachedTab: (tabId) => attachedTabs.has(tabId),
     };
   }),

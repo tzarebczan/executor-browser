@@ -10,11 +10,13 @@ const state: {
   detachedCalls: number[];
   eventListeners: Set<EventListener>;
   detachListeners: Set<DetachListener>;
+  sendCommand: (method: string, params?: Record<string, unknown>) => unknown;
 } = {
   attached: new Set(),
   detachedCalls: [],
   eventListeners: new Set(),
   detachListeners: new Set(),
+  sendCommand: () => ({}),
 };
 
 function installFakeDebugger() {
@@ -27,8 +29,8 @@ function installFakeDebugger() {
         state.attached.delete(tabId);
         state.detachedCalls.push(tabId);
       },
-      async sendCommand() {
-        return {};
+      async sendCommand(_target: unknown, method: string, params?: Record<string, unknown>) {
+        return state.sendCommand(method, params);
       },
       onEvent: {
         addListener(fn: EventListener) {
@@ -55,6 +57,7 @@ beforeEach(() => {
   state.detachedCalls = [];
   state.eventListeners = new Set();
   state.detachListeners = new Set();
+  state.sendCommand = () => ({});
   installFakeDebugger();
 });
 
@@ -213,6 +216,74 @@ describe("cdp-tools buffer isolation", () => {
           },
         );
         expect((afterSwitch.messages as unknown[]).length).toBe(0);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("preserves new-origin logs emitted after cross-origin Page.frameNavigated", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        yield* cdp.runCdpTool(
+          "console.list",
+          12,
+          {},
+          { origin: "https://a.example", sessionId: "s1", expiresAt: null },
+        );
+        emitEvent(12, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "log from A" }],
+          timestamp: 1,
+        });
+
+        // Cross-origin top-frame navigation purges A's logs and rebinds scope origin to B.
+        emitEvent(12, "Page.frameNavigated", {
+          frame: { id: "main", url: "https://b.example/dashboard" },
+        });
+        emitEvent(12, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "log from B during load" }],
+          timestamp: 2,
+        });
+
+        const afterNav = yield* cdp.runCdpTool(
+          "console.list",
+          12,
+          {},
+          { origin: "https://b.example", sessionId: "s1", expiresAt: null },
+        );
+        const messages = afterNav.messages as Array<{ text: string }>;
+        expect(messages).toHaveLength(1);
+        expect(messages[0]?.text).toBe("log from B during load");
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("evaluate fails fast behind an open JS dialog and returns full exception description", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.runCdpTool("console.list", 14, {}, scope);
+
+        emitEvent(14, "Page.javascriptDialogOpening", { type: "alert", message: "Are you sure?" });
+        const blocked = yield* cdp.runCdpTool("evaluate", 14, { expression: "1 + 1" }, scope);
+        expect(blocked.ok).toBe(false);
+        expect(String(blocked.error)).toMatch(/dialog is open/i);
+
+        emitEvent(14, "Page.javascriptDialogClosed", {});
+        state.sendCommand = (method) =>
+          method === "Runtime.evaluate"
+            ? {
+                exceptionDetails: {
+                  text: "Uncaught",
+                  exception: { description: "TypeError: foo is not a function" },
+                },
+              }
+            : {};
+        const errored = yield* cdp.runCdpTool("evaluate", 14, { expression: "foo()" }, scope);
+        expect(errored.ok).toBe(false);
+        expect(errored.error).toBe("TypeError: foo is not a function");
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
