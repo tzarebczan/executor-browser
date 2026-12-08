@@ -471,7 +471,7 @@ export function PanelApp({
     setKeyInput("");
     setShowApiKeyForm(false);
     setForceEdit(false);
-    setConnectHint("Disconnected");
+    setConnectHint("");
   };
 
   const handleOpenEdit = () => {
@@ -659,40 +659,48 @@ export function PanelApp({
             )}
           </div>
         ) : (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-start justify-between gap-2">
+          <form
+            id="connectForm"
+            className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleConnect();
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-border pb-2.5">
               <p
                 id="glance"
                 role="status"
                 data-state={glance.state}
                 className={cn(
-                  "flex items-start gap-2 text-[14px] leading-snug font-semibold tracking-[-0.02em]",
+                  "flex min-w-0 items-center gap-2 text-xs leading-snug font-medium",
                   glance.state === "connected" && "text-live",
-                  glance.state === "attention" && "text-warning",
+                  glance.state === "attention" && "text-foreground",
+                  glance.state === "checking" && "text-muted-foreground",
                   (glance.state === "offline" || glance.state === "failed") && "text-destructive",
                 )}
               >
                 {glance.state === "checking" ? (
-                  <Spinner className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  <Spinner className="size-3.5 shrink-0 text-muted-foreground" />
                 ) : (
                   <span
                     className={cn(
-                      "mt-[6px] size-2 shrink-0 rounded-full",
+                      "size-2 shrink-0 rounded-full",
                       glance.state === "connected" && "bg-live",
-                      glance.state === "attention" && "bg-warning",
+                      glance.state === "attention" && "bg-muted-foreground/60",
                       (glance.state === "offline" || glance.state === "failed") && "bg-destructive",
                     )}
                     aria-hidden
                   />
                 )}
-                <span className="flex flex-wrap items-baseline gap-x-1.5">
-                  <span>{glance.text}</span>
+                <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                  <span className="truncate">{glance.text}</span>
                   {live && settings?.authMethod && settings.authMethod !== "none" && (
                     <>
                       <span className="font-normal text-muted-foreground" aria-hidden>
                         ·
                       </span>
-                      <span className="text-xs font-normal text-muted-foreground">
+                      <span className="font-normal text-muted-foreground">
                         {settings.authMethod === "oauth" ? "Executor sign-in" : "API key"}
                       </span>
                     </>
@@ -729,266 +737,161 @@ export function PanelApp({
               )}
             </div>
 
-            <form
-              id="connectForm"
-              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleConnect();
-              }}
-            >
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="executorUrl" className="text-xs font-medium text-muted-foreground">
-                  Executor
-                </label>
-                <div className="flex gap-2">
-                  <Input
-                    id="executorUrl"
-                    type="text"
-                    inputMode="url"
-                    placeholder="workshop, or a full URL"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={effectiveUrl}
-                    onChange={(event) => {
-                      setUrlInput(event.target.value);
-                      setUrlDirty(true);
-                      if (connectHint) setConnectHint("");
-                    }}
-                    onBlur={(event) => void probeOAuthForUrl(event.target.value)}
-                  />
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="executorUrl" className="text-xs font-medium text-muted-foreground">
+                Executor
+              </label>
+              <div className="flex gap-1.5">
+                <Input
+                  id="executorUrl"
+                  type="text"
+                  inputMode="url"
+                  placeholder="workshop, or a full URL"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono text-xs"
+                  value={effectiveUrl}
+                  onChange={(event) => {
+                    setUrlInput(event.target.value);
+                    setUrlDirty(true);
+                    if (connectHint) setConnectHint("");
+                  }}
+                  onBlur={(event) => void probeOAuthForUrl(event.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  className="size-9 shrink-0"
+                  aria-label="Find Executor"
+                  title="Find local or tailnet Executor"
+                  loading={detecting}
+                  onClick={() => void handleFind()}
+                >
+                  <HugeiconsIcon icon={Search01Icon} size={15} strokeWidth={1.8} aria-hidden />
+                </Button>
+              </div>
+            </div>
+
+            {foundCandidates.length > 0 && (
+              <ul className="flex flex-col gap-1.5">
+                {foundCandidates.slice(0, 6).map((candidate) => (
+                  <li key={candidate}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="w-full justify-start font-mono text-xs"
+                      onClick={() => void handleSelectCandidate(candidate)}
+                    >
+                      {candidate}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {deviceSignInActive ? (
+              <div
+                id="deviceSignInBox"
+                role="status"
+                aria-live="polite"
+                className="flex flex-col gap-3 rounded-md border border-border bg-muted p-3 text-xs"
+              >
+                {deviceSignIn?.userCode && (
+                  <div className="flex flex-col items-center gap-1 rounded-md border border-border bg-background py-2.5">
+                    <span className="text-[11px] text-muted-foreground">
+                      Confirm this code in Executor
+                    </span>
+                    <span
+                      id="deviceUserCode"
+                      className="font-mono text-lg font-semibold tracking-[0.14em] text-foreground"
+                    >
+                      {deviceSignIn.userCode}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  <Spinner className="size-3.5 shrink-0" />
+                  <span>
+                    {deviceSignIn?.status === "verifying"
+                      ? "Finishing sign-in…"
+                      : "Approve the request in your browser tab…"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  {(deviceSignIn?.verificationUriComplete || deviceSignIn?.verificationUri) && (
+                    <a
+                      href={deviceSignIn.verificationUriComplete || deviceSignIn.verificationUri}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+                    >
+                      <span>Open approval page</span>
+                      <HugeiconsIcon
+                        icon={ArrowUpRight01Icon}
+                        size={12}
+                        strokeWidth={2}
+                        aria-hidden
+                      />
+                    </a>
+                  )}
                   <Button
                     type="button"
-                    variant="outline"
-                    loading={detecting}
-                    onClick={() => void handleFind()}
+                    variant="ghost"
+                    size="xs"
+                    loading={cancellingSignIn}
+                    onClick={() => void handleCancelSignIn()}
                   >
-                    <HugeiconsIcon icon={Search01Icon} size={14} strokeWidth={1.8} aria-hidden />
-                    Find
+                    Cancel
                   </Button>
                 </div>
               </div>
-
-              {foundCandidates.length > 0 && (
-                <ul className="flex flex-col gap-1.5">
-                  {foundCandidates.slice(0, 6).map((candidate) => (
-                    <li key={candidate}>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="w-full justify-start font-mono text-xs"
-                        onClick={() => void handleSelectCandidate(candidate)}
-                      >
-                        {candidate}
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-
-              {deviceSignInActive ? (
-                <div
-                  id="deviceSignInBox"
-                  role="status"
-                  aria-live="polite"
-                  className="flex flex-col gap-3 rounded-md border border-border bg-muted p-3 text-xs"
-                >
-                  {deviceSignIn?.userCode && (
-                    <div className="flex flex-col items-center gap-1 rounded-md border border-border bg-background py-2.5">
-                      <span className="text-[11px] text-muted-foreground">
-                        Confirm this code in Executor
-                      </span>
-                      <span
-                        id="deviceUserCode"
-                        className="font-mono text-lg font-semibold tracking-[0.14em] text-foreground"
-                      >
-                        {deviceSignIn.userCode}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2 text-muted-foreground">
-                    <Spinner className="size-3.5 shrink-0" />
-                    <span>
-                      {deviceSignIn?.status === "verifying"
-                        ? "Finishing sign-in…"
-                        : "Approve the request in your browser tab…"}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    {(deviceSignIn?.verificationUriComplete || deviceSignIn?.verificationUri) && (
-                      <a
-                        href={deviceSignIn.verificationUriComplete || deviceSignIn.verificationUri}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
-                      >
-                        <span>Open approval page</span>
-                        <HugeiconsIcon
-                          icon={ArrowUpRight01Icon}
-                          size={12}
-                          strokeWidth={2}
-                          aria-hidden
-                        />
-                      </a>
-                    )}
+            ) : (
+              <>
+                {oauthSupported && (
+                  <div className="flex flex-col gap-1.5">
                     <Button
                       type="button"
-                      variant="ghost"
-                      size="xs"
-                      loading={cancellingSignIn}
-                      onClick={() => void handleCancelSignIn()}
+                      id="btnSignIn"
+                      loading={startingSignIn}
+                      className="w-full"
+                      onClick={() => void handleSignIn()}
                     >
-                      Cancel
+                      {settings?.hasCredential &&
+                      executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl)
+                        ? settings.authMethod === "oauth"
+                          ? "Sign in again"
+                          : "Switch to Executor sign-in"
+                        : "Sign in with Executor"}
                     </Button>
+                    <p className="text-[11px] text-muted-foreground">
+                      {settings?.hasCredential &&
+                      executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl) &&
+                      settings.authMethod === "oauth"
+                        ? "Replaces the current sign-in to pick a different account or grant."
+                        : "Opens a browser tab. Grant All apps access."}
+                    </p>
                   </div>
-                </div>
-              ) : (
-                <>
-                  {oauthSupported && (
-                    <div className="flex flex-col gap-1.5">
-                      <Button
-                        type="button"
-                        id="btnSignIn"
-                        loading={startingSignIn}
-                        className="w-full"
-                        onClick={() => void handleSignIn()}
-                      >
-                        {settings?.hasCredential &&
-                        executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl)
-                          ? settings.authMethod === "oauth"
-                            ? "Sign in again"
-                            : "Switch to Executor sign-in"
-                          : "Sign in with Executor"}
-                      </Button>
-                      <p className="text-[11px] text-muted-foreground">
-                        {settings?.hasCredential &&
-                        executorOrigin(effectiveUrl) === executorOrigin(settings.executorUrl) &&
-                        settings.authMethod === "oauth"
-                          ? "Replaces the current sign-in, for example to pick a different account or grant."
-                          : "Approves in a browser tab with automatic token refresh. Choose All apps."}
-                      </p>
-                    </div>
-                  )}
+                )}
 
-                  {oauthSupported ? (
-                    <details
-                      open={showApiKeyForm || keyInput.length > 0}
-                      onToggle={(event) => setShowApiKeyForm(event.currentTarget.open)}
-                      className="group border-t border-border pt-2.5"
-                    >
-                      <summary className="flex cursor-pointer list-none items-center justify-between text-xs text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-                        <span>Or use an API key</span>
-                        <HugeiconsIcon
-                          icon={ArrowDown01Icon}
-                          size={13}
-                          strokeWidth={1.8}
-                          className="transition-transform group-open:rotate-180"
-                          aria-hidden
-                        />
-                      </summary>
-                      <div className="mt-2.5 flex flex-col gap-3">
-                        <div className="flex flex-col gap-1.5">
-                          <label
-                            htmlFor="executorApiKey"
-                            className="text-xs font-medium text-muted-foreground"
-                          >
-                            API key
-                          </label>
-                          <div className="relative flex items-center">
-                            <Input
-                              id="executorApiKey"
-                              type={showKey ? "text" : "password"}
-                              placeholder={
-                                settings?.hasApiKey
-                                  ? "Saved. Paste to replace."
-                                  : "Personal API key"
-                              }
-                              autoComplete="off"
-                              className="pr-9"
-                              value={keyInput}
-                              onChange={(event) => {
-                                setKeyInput(event.target.value);
-                                if (connectHint) setConnectHint("");
-                              }}
-                            />
-                            <button
-                              type="button"
-                              aria-label={showKey ? "Hide API key" : "Show API key"}
-                              onClick={() => setShowKey((prev) => !prev)}
-                              className="absolute right-2 flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-                            >
-                              <HugeiconsIcon
-                                icon={showKey ? ViewOffIcon : ViewIcon}
-                                size={14}
-                                strokeWidth={1.8}
-                                aria-hidden
-                              />
-                            </button>
-                          </div>
-                        </div>
-
-                        {origin && showForm && (
-                          <div
-                            id="keyHelp"
-                            className="flex flex-col gap-2 rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground"
-                          >
-                            <p>{keyHelp}</p>
-                            <div className="flex flex-wrap items-center gap-3">
-                              {tokensLink && (
-                                <a
-                                  id="keyLink"
-                                  href={tokensLink}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
-                                >
-                                  <span>Create a key</span>
-                                  <HugeiconsIcon
-                                    icon={ArrowUpRight01Icon}
-                                    size={12}
-                                    strokeWidth={2}
-                                    aria-hidden
-                                  />
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                id="btnCopyHandoff"
-                                onClick={() => void handleCopyHandoff()}
-                                className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
-                              >
-                                <HugeiconsIcon
-                                  icon={handoffCopyState === "copied" ? Tick02Icon : Copy01Icon}
-                                  size={12}
-                                  strokeWidth={1.8}
-                                  aria-hidden
-                                />
-                                <span>
-                                  {handoffCopyState === "copied"
-                                    ? "Copied"
-                                    : handoffCopyState === "failed"
-                                      ? "Could not copy"
-                                      : "Copy instructions"}
-                                </span>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        <Button
-                          type="submit"
-                          id="btnConnect"
-                          variant="outline"
-                          loading={connecting}
-                          className="w-full"
-                        >
-                          Connect with key
-                        </Button>
-                      </div>
-                    </details>
-                  ) : (
-                    <>
+                {oauthSupported ? (
+                  <details
+                    open={showApiKeyForm || keyInput.length > 0}
+                    onToggle={(event) => setShowApiKeyForm(event.currentTarget.open)}
+                    className="group border-t border-border pt-2.5"
+                  >
+                    <summary className="flex cursor-pointer list-none items-center justify-between text-xs text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+                      <span>Or use an API key</span>
+                      <HugeiconsIcon
+                        icon={ArrowDown01Icon}
+                        size={13}
+                        strokeWidth={1.8}
+                        className="transition-transform group-open:rotate-180"
+                        aria-hidden
+                      />
+                    </summary>
+                    <div className="mt-2.5 flex flex-col gap-3">
                       <div className="flex flex-col gap-1.5">
                         <label
                           htmlFor="executorApiKey"
@@ -1001,11 +904,7 @@ export function PanelApp({
                             id="executorApiKey"
                             type={showKey ? "text" : "password"}
                             placeholder={
-                              settings?.hasApiKey
-                                ? "Saved. Paste to replace."
-                                : tokensLink
-                                  ? "Personal API key"
-                                  : "Server API key"
+                              settings?.hasApiKey ? "Saved. Paste to replace." : "Personal API key"
                             }
                             autoComplete="off"
                             className="pr-9"
@@ -1079,26 +978,133 @@ export function PanelApp({
                         </div>
                       )}
 
-                      <Button type="submit" id="btnConnect" loading={connecting} className="w-full">
-                        Connect
+                      <Button
+                        type="submit"
+                        id="btnConnect"
+                        variant="outline"
+                        loading={connecting}
+                        className="w-full"
+                      >
+                        Connect with key
                       </Button>
-                    </>
-                  )}
-                </>
-              )}
+                    </div>
+                  </details>
+                ) : (
+                  <>
+                    <div className="flex flex-col gap-1.5">
+                      <label
+                        htmlFor="executorApiKey"
+                        className="text-xs font-medium text-muted-foreground"
+                      >
+                        API key
+                      </label>
+                      <div className="relative flex items-center">
+                        <Input
+                          id="executorApiKey"
+                          type={showKey ? "text" : "password"}
+                          placeholder={
+                            settings?.hasApiKey
+                              ? "Saved. Paste to replace."
+                              : tokensLink
+                                ? "Personal API key"
+                                : "Server API key"
+                          }
+                          autoComplete="off"
+                          className="pr-9"
+                          value={keyInput}
+                          onChange={(event) => {
+                            setKeyInput(event.target.value);
+                            if (connectHint) setConnectHint("");
+                          }}
+                        />
+                        <button
+                          type="button"
+                          aria-label={showKey ? "Hide API key" : "Show API key"}
+                          onClick={() => setShowKey((prev) => !prev)}
+                          className="absolute right-2 flex size-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
+                        >
+                          <HugeiconsIcon
+                            icon={showKey ? ViewOffIcon : ViewIcon}
+                            size={14}
+                            strokeWidth={1.8}
+                            aria-hidden
+                          />
+                        </button>
+                      </div>
+                    </div>
 
-              {(connectHint || (deviceSignIn?.status === "error" && deviceSignIn.error)) && (
-                <p
-                  id="connectHint"
-                  role="status"
-                  aria-live="polite"
-                  className="text-xs text-muted-foreground"
-                >
-                  {connectHint || deviceSignIn?.error}
-                </p>
-              )}
-            </form>
-          </div>
+                    {origin && showForm && (
+                      <div
+                        id="keyHelp"
+                        className="flex flex-col gap-2 rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground"
+                      >
+                        <p>{keyHelp}</p>
+                        <div className="flex flex-wrap items-center gap-3">
+                          {tokensLink && (
+                            <a
+                              id="keyLink"
+                              href={tokensLink}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-4"
+                            >
+                              <span>Create a key</span>
+                              <HugeiconsIcon
+                                icon={ArrowUpRight01Icon}
+                                size={12}
+                                strokeWidth={2}
+                                aria-hidden
+                              />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            id="btnCopyHandoff"
+                            onClick={() => void handleCopyHandoff()}
+                            className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+                          >
+                            <HugeiconsIcon
+                              icon={handoffCopyState === "copied" ? Tick02Icon : Copy01Icon}
+                              size={12}
+                              strokeWidth={1.8}
+                              aria-hidden
+                            />
+                            <span>
+                              {handoffCopyState === "copied"
+                                ? "Copied"
+                                : handoffCopyState === "failed"
+                                  ? "Could not copy"
+                                  : "Copy instructions"}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <Button type="submit" id="btnConnect" loading={connecting} className="w-full">
+                      Connect
+                    </Button>
+                  </>
+                )}
+              </>
+            )}
+
+            {(connectHint || (deviceSignIn?.status === "error" && deviceSignIn.error)) && (
+              <p
+                id="connectHint"
+                role="status"
+                aria-live="polite"
+                className={cn(
+                  "text-xs",
+                  deviceSignIn?.status === "error" && !connectHint
+                    ? "text-destructive"
+                    : "text-muted-foreground",
+                )}
+              >
+                {connectHint || deviceSignIn?.error}
+              </p>
+            )}
+          </form>
         )}
       </section>
 

@@ -218,18 +218,9 @@ export function deriveGlance(
     };
   }
   if (!settings.hasCredential) {
-    const target = settings.executorUrl || executor.url || "";
-    let host = target;
-    try {
-      host = new URL(target).host;
-    } catch {
-      /* keep raw */
-    }
     return {
       state: "attention",
-      text: oauth.supported
-        ? `Found ${host}. Sign in to connect.`
-        : `Found ${host}. Add the API key.`,
+      text: oauth.supported ? "Server found · Sign in to connect" : "Server found · Add API key",
     };
   }
   if (channel.mode === "reverse" && channel.running) {
