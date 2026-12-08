@@ -83,6 +83,7 @@ export const RuntimeRequest = Schema.Union([
   Schema.Struct({
     _tag: Schema.Literal("OpenAgentTab"),
     url: Schema.optionalKey(Schema.String),
+    mode: Schema.optionalKey(Schema.Literals(["new", "current"])),
   }),
   Schema.Struct({
     _tag: Schema.Literal("RemoveActivity"),

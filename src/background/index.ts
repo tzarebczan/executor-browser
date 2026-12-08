@@ -30,6 +30,8 @@ import {
   accessAdvertisement,
   endControlSession,
   getAccessState,
+  isAllowedPageUrl,
+  isExecutorOrigin,
   startControlSession,
 } from "../implementation/access-policy.ts";
 import { BrowserTools, BrowserToolsLive } from "../implementation/browser-tools.ts";
@@ -977,10 +979,35 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* channel.refreshAdvertisedAccess();
           return { ok: true as const };
         }),
-      OpenAgentTab: ({ url }) =>
+      OpenAgentTab: ({ url, mode }) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
           const tools = yield* BrowserTools;
+          if (mode === "current" && !url) {
+            const [active] = yield* Effect.tryPromise({
+              try: () => chrome.tabs.query({ active: true, currentWindow: true }),
+              catch: () => [] as chrome.tabs.Tab[],
+            }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
+            const settings = yield* settingsStore.getSettings();
+            const existingAgentTabs = yield* tools.listAgentTabs();
+            const alreadyGrouped =
+              active?.id != null && existingAgentTabs.some((item) => item.id === active.id);
+            if (
+              active?.id != null &&
+              !alreadyGrouped &&
+              isAllowedPageUrl(active.url) &&
+              !isExecutorOrigin(active.url, settings.executorUrl, settings.knownExecutorUrls)
+            ) {
+              yield* tools.ensureAgentTabGroup([active.id]);
+              yield* settingsStore
+                .pushActivity({
+                  kind: "tab",
+                  message: `Added ${active.title || active.url || "current tab"} to ${settings.groupTitle || "Executor"}`,
+                })
+                .pipe(Effect.ignore);
+              return { ok: true as const, tabId: active.id };
+            }
+          }
           const target = url || "about:blank";
           const tab = yield* Effect.tryPromise({
             try: () => chrome.tabs.create({ url: target, active: true }),

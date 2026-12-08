@@ -7,7 +7,7 @@ import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/contracts/rpc.ts";
 import { OptionsApp } from "../src/options/OptionsApp.tsx";
 import { PanelApp } from "../src/panel/App.tsx";
-import { createExtensionAtoms } from "../src/panel/atoms.ts";
+import { createExtensionAtoms, deriveGlance } from "../src/panel/atoms.ts";
 import { ExtensionClient, ExtensionClientLive } from "../src/panel/client.ts";
 
 afterEach(() => {
@@ -229,8 +229,11 @@ describe("panel UI", () => {
     expect(container.querySelector("#tabList")).toBeNull();
 
     expect(container.querySelector("#callName")?.textContent).toBe("desktop");
-    expect(container.querySelector("#serverLine")?.textContent).toBe("executor");
+    const serverLink = container.querySelector("#serverLine");
+    expect(serverLink?.textContent).toBe("executor");
+    expect(serverLink?.getAttribute("href")).toBe("https://executor.example:8445/browsers");
     expect(container.querySelector("#versionLabel")?.textContent).toBe("0.1.0");
+    expect(screen.getByRole("button", { name: "Add tab" })).toBeTruthy();
 
     expect(screen.getByRole("radiogroup", { name: "Developer tools" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Tabs" })).toBeTruthy();
@@ -742,5 +745,15 @@ describe("panel UI", () => {
     });
     expect(calls.some((call) => call._tag === "VerifyExecutorAuth")).toBe(false);
     expect(calls.some((call) => call._tag === "SaveSecrets")).toBe(false);
+
+    const noUrlGlance = deriveGlance(
+      makeStatus({
+        settings: { ...base.settings, executorUrl: "", hasCredential: false, hasApiKey: false },
+        executor: { ok: false, verdict: "unreachable", url: "" },
+        channel: { ...base.channel, running: false, mode: "idle" },
+      }),
+    );
+    expect(noUrlGlance.state).toBe("attention");
+    expect(noUrlGlance.text).toMatch(/Enter your Executor URL/i);
   });
 });

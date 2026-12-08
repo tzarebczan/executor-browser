@@ -117,15 +117,17 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
-  const openAgentTabAtom = runtime.fn((url: string | undefined, get) =>
-    Effect.gen(function* () {
-      const client = yield* ExtensionClient;
-      yield* client.call({
-        _tag: "OpenAgentTab",
-        ...(url !== undefined ? { url } : {}),
-      });
-      get.refresh(statusAtom);
-    }),
+  const openAgentTabAtom = runtime.fn(
+    (input: { readonly url?: string; readonly mode?: "new" | "current" } | undefined, get) =>
+      Effect.gen(function* () {
+        const client = yield* ExtensionClient;
+        yield* client.call({
+          _tag: "OpenAgentTab",
+          ...(input?.url !== undefined ? { url: input.url } : {}),
+          ...(input?.mode !== undefined ? { mode: input.mode } : {}),
+        });
+        get.refresh(statusAtom);
+      }),
   );
 
   const removeActivityAtom = runtime.fn((id: string, get) =>

@@ -628,24 +628,45 @@ export function PanelApp({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground">
-              <span id="serverLine" title={fullServerHost} className="truncate font-mono">
-                {shortServerHost}
-              </span>
+              {origin ? (
+                <a
+                  id="serverLine"
+                  href={`${origin}/browsers`}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`Open Executor (${fullServerHost})`}
+                  className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-muted-foreground hover:text-foreground"
+                >
+                  <span className="truncate">{shortServerHost}</span>
+                  <HugeiconsIcon
+                    icon={ArrowUpRight01Icon}
+                    size={11}
+                    strokeWidth={2}
+                    className="shrink-0 opacity-70"
+                    aria-hidden
+                  />
+                </a>
+              ) : (
+                <span id="serverLine" title={fullServerHost} className="truncate font-mono">
+                  {shortServerHost}
+                </span>
+              )}
               <div className="flex items-center gap-2">
                 <span>
                   {allTabsReachable
                     ? "All Chrome tabs"
                     : `${status?.tabs.length ?? 0} ${(status?.tabs.length ?? 0) === 1 ? "tab" : "tabs"} in ${settings?.groupTitle || "Executor"}`}
                 </span>
-                {tabReach === "group" && (status?.tabs.length ?? 0) === 0 && (
+                {tabReach === "group" && (
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
-                    onClick={() => openAgentTab(undefined)}
+                    title="Add the current tab to this group, or open a new grouped tab"
+                    onClick={() => openAgentTab({ mode: "current" })}
                   >
                     <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} aria-hidden />
-                    Open tab
+                    Add tab
                   </Button>
                 )}
               </div>

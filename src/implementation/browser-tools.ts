@@ -1334,7 +1334,9 @@ export const BrowserToolsLive = Layer.effect(
           ...(shouldWatchNav ? { url: yield* settledUrl(tab.id, tab.url ?? "") } : {}),
           ...(navigated ? { navigated: true } : {}),
           ...(action === "select" ? { values: args.values } : {}),
-          ...(action === "check" ? { checked: args.checked } : {}),
+          ...(action === "check"
+            ? { checked: args.checked === undefined ? true : Boolean(args.checked) }
+            : {}),
           ...(action === "upload" ? { files } : {}),
         };
       });
