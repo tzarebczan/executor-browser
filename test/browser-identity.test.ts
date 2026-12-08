@@ -37,14 +37,14 @@ describe("browser-identity", () => {
     const store: Record<string, unknown> = {};
     const env = Layer.mergeAll(
       makeMemoryStorageLayer(store),
-      makeRuntimeLayer({ version: "0.12.1", uuid: "stable-uuid-1" }),
+      makeRuntimeLayer({ version: "0.1.0", uuid: "stable-uuid-1" }),
     );
     return Effect.gen(function* () {
       const first = yield* resolveClientIdentity({ connectionLabel: "", connectionName: "" });
       const second = yield* resolveClientIdentity({ connectionLabel: "", connectionName: "" });
       expect(first.instanceId).toBe("stable-uuid-1");
       expect(second.instanceId).toBe("stable-uuid-1");
-      expect(first.client.version).toBe("0.12.1");
+      expect(first.client.version).toBe("0.1.0");
       expect(first.connectionName).toBe("desktop");
     }).pipe(Effect.provide(env));
   });

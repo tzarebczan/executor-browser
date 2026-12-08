@@ -101,7 +101,7 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
         message: "Claude: Inspected page structure",
       },
     ],
-    manifestVersion: "0.12.1",
+    manifestVersion: "0.1.0",
     ...overrides,
   };
 }
@@ -230,7 +230,7 @@ describe("panel UI", () => {
 
     expect(container.querySelector("#callName")?.textContent).toBe("desktop");
     expect(container.querySelector("#serverLine")?.textContent).toBe("executor");
-    expect(container.querySelector("#versionLabel")?.textContent).toBe("0.12.1");
+    expect(container.querySelector("#versionLabel")?.textContent).toBe("0.1.0");
 
     expect(screen.getByRole("radiogroup", { name: "Developer tools" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Tabs" })).toBeTruthy();

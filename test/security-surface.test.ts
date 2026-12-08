@@ -70,6 +70,14 @@ describe("security and shipped-asset invariants", () => {
     }
     const chromeLive = await readFile(join(ROOT, "src/implementation/chrome-live.ts"), "utf8");
     expect(chromeLive).toContain("chrome.runtime.getManifest().version");
+    const pkg = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
+      version?: string;
+    };
+    const manifest = JSON.parse(await readFile(join(ROOT, "public/manifest.json"), "utf8")) as {
+      version?: string;
+    };
+    expect(pkg.version).toBe(manifest.version);
+    expect(manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   test("activity entries and UI do not leak bridge or reverse-channel jargon", async () => {

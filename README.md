@@ -113,6 +113,7 @@ More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BRIDGE-MODES
 ```bash
 bun run dev        # interactive side-panel preview (http://localhost:5173/sidebar.html)
 bun run build      # build unpacked MV3 extension into extension/
+bun run package    # build & zip release archive into dist/executor-browser-v<version>.zip
 bun run check      # oxfmt --check, oxlint, tsc --noEmit, build, vitest
 npm test           # vitest run
 ```

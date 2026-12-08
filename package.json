@@ -1,11 +1,13 @@
 {
   "name": "executor-browser-extension",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "sideEffects": false,
   "scripts": {
     "dev": "vite",
     "build": "bun scripts/build.ts",
+    "package": "bun scripts/package.ts",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint -c .oxlintrc.jsonc . --deny-warnings --report-unused-disable-directives",
     "format": "oxfmt .",
