@@ -28,4 +28,4 @@ Extension → runBrowserTool → POST /result
 - **Native messaging host** (former path C / full CDP binary)
 - **Lab companion** on `:9230` (former Node CDP MCP)
 
-Those paths increased surface area and confused “connected” vs “drive ready.” Full CDP, if needed later, should be a separate product—not mixed into this extension’s default UX.
+Those paths increased surface area and confused "connected" vs "drive ready." Full CDP, if needed later, should be a separate product rather than mixed into this extension's default UX.

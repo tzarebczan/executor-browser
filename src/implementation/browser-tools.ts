@@ -1379,7 +1379,7 @@ export const BrowserToolsLive = Layer.effect(
         const text = String(args.text ?? "").toLowerCase();
         const role = String(args.role ?? "").toLowerCase();
         const limit = Math.min(100, Number(args.limit) || 20);
-        const includeHidden = args.includeHidden !== false;
+        const includeHidden = args.includeHidden === true;
         if (selector) {
           const tab = yield* resolveTab(tabId, "find");
           if (!tab?.id) return { ok: false, error: "No tab", code: TOOL_CODES.noTab };
@@ -1626,7 +1626,12 @@ export const BrowserToolsLive = Layer.effect(
               : null,
         };
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);
-        if ((tool === "screenshot" || tool === "evaluate" || tool === "pdf") && result.ok) {
+        const evalNavigated =
+          tool === "evaluate" && result.ok === false && result.navigated === true;
+        if (
+          evalNavigated ||
+          ((tool === "screenshot" || tool === "evaluate" || tool === "pdf") && result.ok)
+        ) {
           const after = yield* Effect.tryPromise({
             try: () => chrome.tabs.get(tab.id!),
             catch: () => null,
@@ -1643,17 +1648,34 @@ export const BrowserToolsLive = Layer.effect(
                 Effect.catch(() => Effect.succeed(false)),
               )
             : false;
-          if (!after || !stillAllowed || (tab.url && after.url && after.url !== tab.url)) {
-            const actionLabel =
-              tool === "screenshot"
-                ? "screenshot capture"
-                : tool === "pdf"
-                  ? "PDF capture"
-                  : "evaluation";
+          const actionLabel =
+            tool === "screenshot"
+              ? "screenshot capture"
+              : tool === "pdf"
+                ? "PDF capture"
+                : "evaluation";
+          if (!after || !stillAllowed) {
             return {
               ok: false,
               error: `Tab changed or left access scope during ${actionLabel}`,
               code: ACCESS_CODES.outsideGroup,
+            };
+          }
+          const urlChanged =
+            evalNavigated || Boolean(tab.url && after.url && after.url !== tab.url);
+          if (urlChanged) {
+            if (tool === "evaluate") {
+              return {
+                ok: true,
+                navigated: true,
+                url: after.url,
+                note: "Evaluation triggered a navigation; return value withheld.",
+              };
+            }
+            return {
+              ok: false,
+              error: `Tab navigated during ${actionLabel}`,
+              code: TOOL_CODES.failed,
             };
           }
           return tool === "screenshot"
