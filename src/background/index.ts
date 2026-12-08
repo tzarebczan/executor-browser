@@ -19,7 +19,7 @@ import {
   type ProbeResult,
 } from "../contracts/protocol.ts";
 import { RuntimeRequest, type ExtensionStatus } from "../contracts/rpc.ts";
-import { ChromeAction, ChromeRuntime, HttpFetch } from "../contracts/services.ts";
+import { ChromeAction, ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
 import {
   activeAuthMethod,
   activeBearerToken,
@@ -312,6 +312,35 @@ const detectionCandidates = (fromCaller: readonly string[]) =>
     return [...saved, ...settings.knownExecutorUrls, ...fromTabs, ...localCandidates()];
   });
 
+const FIRST_GROUP_KEY = "executorFirstGroupCreated";
+
+const ensureFirstRunGroup = Effect.gen(function* () {
+  const storage = yield* ChromeStorage;
+  const settingsStore = yield* SettingsStore;
+  const tools = yield* BrowserTools;
+  const stored = yield* storage
+    .get(FIRST_GROUP_KEY)
+    .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+  if (stored[FIRST_GROUP_KEY]) return;
+  const settings = yield* settingsStore.getSettings();
+  if (settings.accessMode !== "limited") return;
+  const existing = yield* tools.listAgentTabs();
+  if (existing.length > 0) {
+    yield* storage.set({ [FIRST_GROUP_KEY]: true }).pipe(Effect.ignore);
+    return;
+  }
+  const created = yield* Effect.tryPromise({
+    try: () => chrome.tabs.create({ url: "about:blank", active: false }),
+    catch: () => null,
+  }).pipe(Effect.catch(() => Effect.succeed(null)));
+  if (created?.id != null) {
+    const groupId = yield* tools.ensureAgentTabGroup([created.id]);
+    if (groupId != null) {
+      yield* storage.set({ [FIRST_GROUP_KEY]: true }).pipe(Effect.ignore);
+    }
+  }
+});
+
 const startChannel = (reason: "auto" | "manual" = "manual") =>
   Effect.gen(function* () {
     const channel = yield* BrowserChannel;
@@ -328,6 +357,9 @@ const startChannel = (reason: "auto" | "manual" = "manual") =>
       (event) => onUseState(event).pipe(Effect.provide(indicatorEnv)),
       { reason },
     );
+    if (status.mode === "reverse" && status.running) {
+      yield* ensureFirstRunGroup.pipe(Effect.ignore);
+    }
     yield* setReadyIndicators;
     return status;
   });
