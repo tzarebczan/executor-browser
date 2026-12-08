@@ -1098,4 +1098,35 @@ describe("browser-tools", () => {
     expect(String(scrollMissing.error)).toMatch(/Element not found/i);
     expect(scrollCalls).toBe(0);
   });
+
+  test("text-only find omits uncached nodeIndex fields and returns selector and frameId", async () => {
+    state.executeScript = () => [
+      {
+        frameId: 0,
+        result: {
+          url: "https://example.test",
+          title: "Example",
+          nodes: [
+            {
+              tag: "button",
+              role: "button",
+              text: "Save changes",
+              selector: "#save",
+              x: 10,
+              y: 20,
+            },
+          ],
+        },
+      },
+    ];
+
+    const found = await runTool("find", { tabId: 1, text: "Save" });
+    expect(found.ok).toBe(true);
+    const matches = found.matches as Array<Record<string, unknown>>;
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.selector).toBe("#save");
+    expect(matches[0]?.frameId).toBe(0);
+    expect(matches[0]?.i).toBeUndefined();
+    expect(matches[0]?.index).toBeUndefined();
+  });
 });

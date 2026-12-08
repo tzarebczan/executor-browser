@@ -210,6 +210,25 @@ export const CdpToolsLive = Layer.effect(
       ]);
     };
 
+    const beginCaptureGuard = (tabId: number, scope: CdpAccessScope) => {
+      const navBefore = tabNavEpoch.get(tabId) ?? 0;
+      const detachBefore = tabDetachEpoch.get(tabId) ?? 0;
+      const globalBefore = globalDetachEpoch;
+      return () => {
+        const currentScope = attachedTabs.get(tabId);
+        return Boolean(
+          currentScope &&
+          (tabNavEpoch.get(tabId) ?? 0) === navBefore &&
+          (tabDetachEpoch.get(tabId) ?? 0) === detachBefore &&
+          globalDetachEpoch === globalBefore &&
+          currentScope.origin === scope.origin &&
+          currentScope.sessionId === scope.sessionId &&
+          currentScope.credentialGeneration === scope.credentialGeneration &&
+          (currentScope.expiresAt == null || Date.now() <= currentScope.expiresAt),
+        );
+      };
+    };
+
     const execute = async (
       tool: string,
       tabId: number,
@@ -258,6 +277,7 @@ export const CdpToolsLive = Layer.effect(
             error: "A JavaScript dialog is open; call dialog.handle first.",
           };
         }
+        const stillValid = beginCaptureGuard(tabId, scope);
         const result = (await sendCdp(tabId, "Runtime.evaluate", {
           expression: String(args.expression ?? ""),
           awaitPromise: args.awaitPromise !== false,
@@ -268,6 +288,12 @@ export const CdpToolsLive = Layer.effect(
           exceptionDetails?: { text?: string; exception?: { description?: string } };
           result?: { value?: unknown; type?: string };
         };
+        if (!stillValid()) {
+          return {
+            ok: false,
+            error: "Tab navigated or access scope changed during evaluation",
+          };
+        }
         if (result?.exceptionDetails) {
           return {
             ok: false,
@@ -280,10 +306,17 @@ export const CdpToolsLive = Layer.effect(
         return { ok: true, value: result?.result?.value, type: result?.result?.type };
       }
       if (tool === "pdf") {
+        const stillValid = beginCaptureGuard(tabId, scope);
         const result = (await sendCdp(tabId, "Page.printToPDF", {
           landscape: Boolean(args.landscape),
           printBackground: args.printBackground !== false,
         })) as { data?: string };
+        if (!stillValid()) {
+          return {
+            ok: false,
+            error: "Tab navigated or access scope changed during PDF capture",
+          };
+        }
         const data = result?.data ?? "";
         return {
           ok: true,
@@ -305,9 +338,7 @@ export const CdpToolsLive = Layer.effect(
         return { ok: true, width, height, deviceScaleFactor };
       }
       if (tool === "screenshot" && args.fullPage) {
-        const navBefore = tabNavEpoch.get(tabId) ?? 0;
-        const detachBefore = tabDetachEpoch.get(tabId) ?? 0;
-        const globalBefore = globalDetachEpoch;
+        const stillValid = beginCaptureGuard(tabId, scope);
         const metrics = (await sendCdp(tabId, "Page.getLayoutMetrics")) as {
           cssContentSize?: { width: number; height: number };
           contentSize?: { width: number; height: number };
@@ -320,17 +351,7 @@ export const CdpToolsLive = Layer.effect(
           captureBeyondViewport: true,
           clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 },
         })) as { data?: string };
-        const currentScope = attachedTabs.get(tabId);
-        if (
-          !currentScope ||
-          (tabNavEpoch.get(tabId) ?? 0) !== navBefore ||
-          (tabDetachEpoch.get(tabId) ?? 0) !== detachBefore ||
-          globalDetachEpoch !== globalBefore ||
-          currentScope.origin !== scope.origin ||
-          currentScope.sessionId !== scope.sessionId ||
-          currentScope.credentialGeneration !== scope.credentialGeneration ||
-          (currentScope.expiresAt != null && Date.now() > currentScope.expiresAt)
-        ) {
+        if (!stillValid()) {
           return {
             ok: false,
             error: "Tab navigated or access scope changed during screenshot capture",

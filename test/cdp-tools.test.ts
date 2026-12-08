@@ -313,4 +313,43 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("evaluate and pdf discard returned data if top-frame navigation occurs mid-call", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        state.sendCommand = (method) => {
+          if (method === "Runtime.evaluate") {
+            emitEvent(22, "Page.frameNavigated", {
+              frame: { id: "main", url: "https://private.example/secret" },
+            });
+            return { result: { value: "secret-token", type: "string" } };
+          }
+          if (method === "Page.printToPDF") {
+            emitEvent(23, "Page.frameNavigated", {
+              frame: { id: "main", url: "https://private.example/secret" },
+            });
+            return { data: "c2VjcmV0LXBkZg==" };
+          }
+          return {};
+        };
+
+        const evalResult = yield* cdp.runCdpTool(
+          "evaluate",
+          22,
+          { expression: "document.cookie" },
+          scope,
+        );
+        expect(evalResult.ok).toBe(false);
+        expect(evalResult.value).toBeUndefined();
+        expect(String(evalResult.error)).toMatch(/navigated|scope changed/i);
+
+        const pdfResult = yield* cdp.runCdpTool("pdf", 23, {}, scope);
+        expect(pdfResult.ok).toBe(false);
+        expect(pdfResult.dataBase64).toBeUndefined();
+        expect(String(pdfResult.error)).toMatch(/navigated|scope changed/i);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

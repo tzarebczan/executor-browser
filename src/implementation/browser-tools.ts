@@ -1560,7 +1560,8 @@ export const BrowserToolsLive = Layer.effect(
             if (role && String(node.role || node.tag || "").toLowerCase() !== role) return false;
             return !text || `${node.name ?? ""} ${node.text ?? ""}`.toLowerCase().includes(text);
           })
-          .slice(0, limit);
+          .slice(0, limit)
+          .map(({ i: _i, index: _index, ...rest }) => rest);
         return { ok: true, tab: result.tab, matches };
       });
 
@@ -1625,7 +1626,7 @@ export const BrowserToolsLive = Layer.effect(
               : null,
         };
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);
-        if (tool === "screenshot" && result.ok) {
+        if ((tool === "screenshot" || tool === "evaluate" || tool === "pdf") && result.ok) {
           const after = yield* Effect.tryPromise({
             try: () => chrome.tabs.get(tab.id!),
             catch: () => null,
@@ -1633,7 +1634,7 @@ export const BrowserToolsLive = Layer.effect(
           const afterGroupId = yield* getOwnedGroupId;
           const stillAllowed = after
             ? yield* assertToolAccess({
-                tool: "screenshot",
+                tool,
                 tab: after,
                 groupId: afterGroupId,
                 advanced: true,
@@ -1643,13 +1644,21 @@ export const BrowserToolsLive = Layer.effect(
               )
             : false;
           if (!after || !stillAllowed || (tab.url && after.url && after.url !== tab.url)) {
+            const actionLabel =
+              tool === "screenshot"
+                ? "screenshot capture"
+                : tool === "pdf"
+                  ? "PDF capture"
+                  : "evaluation";
             return {
               ok: false,
-              error: "Tab changed or left access scope during screenshot capture",
+              error: `Tab changed or left access scope during ${actionLabel}`,
               code: ACCESS_CODES.outsideGroup,
             };
           }
-          return { ...result, tab: { id: after.id, url: after.url, title: after.title } };
+          return tool === "screenshot"
+            ? { ...result, tab: { id: after.id, url: after.url, title: after.title } }
+            : result;
         }
         return result;
       });
