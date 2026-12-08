@@ -233,7 +233,12 @@ export function deriveGlance(
     };
   }
   if (channel.mode === "reverse" && channel.running) {
-    if (channel.lastError && channel.lastOkAt > 0 && Date.now() - channel.lastOkAt > 75_000) {
+    if (
+      !channel.activeUse &&
+      channel.lastError &&
+      channel.lastOkAt > 0 &&
+      Date.now() - channel.lastOkAt > 75_000
+    ) {
       return { state: "checking", text: "Reconnecting…" };
     }
     return { state: "connected", text: "Connected" };

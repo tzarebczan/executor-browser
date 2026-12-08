@@ -94,6 +94,7 @@ files = sys.argv[3:]
 with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for rel in files:
         info = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+        info.create_system = 3
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o644 << 16
         with open(os.path.join(src, rel), "rb") as fh:

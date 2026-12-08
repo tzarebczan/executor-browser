@@ -5,6 +5,7 @@ import {
   detectExecutor,
   expandUserInput,
   interpretCredentialCheck,
+  isAllowedExecutorOrigin,
   isPrivateHost,
   localCandidates,
   probeExecutor,
@@ -182,18 +183,27 @@ describe("discovery", () => {
     expect(new Set(seen.map((url) => new URL(url).origin))).toEqual(new Set(["http://a:3000"]));
   });
 
-  test("a bare hostname is expanded, because a tailnet name resolves that way", () => {
+  test("a bare non-loopback hostname expands to HTTPS only; loopback also tries HTTP", () => {
     const expanded = expandUserInput("workshop");
     expect(expanded[0]).toBe("https://workshop");
-    expect(expanded).toContain("http://workshop");
+    expect(expanded.every((url) => url.startsWith("https://"))).toBe(true);
     expect(expanded.some((url) => url.startsWith("https://workshop:"))).toBe(true);
+
+    const local = expandUserInput("localhost");
+    expect(local).toContain("http://localhost");
   });
 
-  test("a host:port keeps its port and is tried both ways", () => {
-    expect(expandUserInput("workshop:8444")).toEqual([
-      "https://workshop:8444",
-      "http://workshop:8444",
+  test("a host:port keeps its port and only tries HTTP on loopback hosts", () => {
+    expect(expandUserInput("workshop:8444")).toEqual(["https://workshop:8444"]);
+    expect(expandUserInput("localhost:8444")).toEqual([
+      "https://localhost:8444",
+      "http://localhost:8444",
     ]);
+    expect(isAllowedExecutorOrigin("https://workshop:8444")).toBe(true);
+    expect(isAllowedExecutorOrigin("http://127.0.0.1:4312")).toBe(true);
+    expect(isAllowedExecutorOrigin("http://[::1]:4312")).toBe(true);
+    expect(isAllowedExecutorOrigin("http://workshop:8444")).toBe(false);
+    expect(isAllowedExecutorOrigin("http://192.168.1.5:3000")).toBe(false);
   });
 
   test("a complete URL is taken as given", () => {
@@ -235,17 +245,18 @@ describe("discovery", () => {
     }
   });
 
-  test("open tabs contribute their origins, deduped, public ones dropped", () => {
+  test("open tabs contribute their origins, deduped, public and non-loopback HTTP dropped", () => {
     const candidates = candidatesFromTabs([
       "https://box.ts.net:8444/default/plugins/browser-bridge",
       "https://box.ts.net:8444/default/integrations",
       "https://news.example.com/article",
       "chrome://extensions",
       "http://192.168.1.5:3000/",
+      "http://127.0.0.1:4312/browsers",
       undefined,
       "not a url",
     ]);
-    expect(candidates.sort()).toEqual(["http://192.168.1.5:3000", "https://box.ts.net:8444"]);
+    expect(candidates.sort()).toEqual(["http://127.0.0.1:4312", "https://box.ts.net:8444"]);
   });
 
   test("the caller's priority decides the winner, not whichever host is quickest", async () => {

@@ -50,6 +50,7 @@ import {
   detectExecutor,
   expandUserInput,
   interpretCredentialCheck,
+  isAllowedExecutorOrigin,
   localCandidates,
   probeExecutor,
 } from "../implementation/discovery.ts";
@@ -294,9 +295,10 @@ const rememberExecutorUrl = (url: string | undefined) =>
 
 const detectionCandidates = (fromCaller: readonly string[]) =>
   Effect.gen(function* () {
+    const typed = fromCaller.flatMap((value) => expandUserInput(value));
+    if (typed.length > 0) return typed;
     const settingsStore = yield* SettingsStore;
     const settings = yield* settingsStore.getSettings();
-    const typed = fromCaller.flatMap((value) => expandUserInput(value));
     const saved = settings.executorUrl ? [settings.executorUrl] : [];
     const fromTabs = yield* Effect.tryPromise({
       try: () => chrome.tabs.query({}),
@@ -305,7 +307,7 @@ const detectionCandidates = (fromCaller: readonly string[]) =>
       Effect.map((tabs) => candidatesFromTabs(tabs.map((tab) => tab.url))),
       Effect.catch(() => Effect.succeed([] as string[])),
     );
-    return [...typed, ...saved, ...settings.knownExecutorUrls, ...fromTabs, ...localCandidates()];
+    return [...saved, ...settings.knownExecutorUrls, ...fromTabs, ...localCandidates()];
   });
 
 const startChannel = (reason: "auto" | "manual" = "manual") =>
@@ -330,6 +332,14 @@ const startChannel = (reason: "auto" | "manual" = "manual") =>
 
 const probeBearer = (executorUrl: string, bearer: string) =>
   Effect.gen(function* () {
+    if (!isAllowedExecutorOrigin(executorUrl)) {
+      return {
+        ok: false,
+        invalid: false,
+        status: 0,
+        error: "Use https:// for remote Executor servers (http:// is only allowed on localhost).",
+      } satisfies CredentialCheckResult;
+    }
     const http = yield* HttpFetch;
     const url = `${executorUrl.trim().replace(/\/$/, "")}${BRIDGE_PROBE_PATH}`;
     const controller = new AbortController();
@@ -384,6 +394,7 @@ const clearCurrentCredentials = Effect.gen(function* () {
   const current = yield* settingsStore.getSettings();
   yield* channel.stop({ notifyServer: true });
   yield* tools.detachAll();
+  yield* endControlSession;
   if (activeAuthMethod(current) === "oauth") {
     yield* revokeOAuthToken(current).pipe(Effect.ignore);
   }
@@ -442,6 +453,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
       if (fresh.invalid) {
         yield* channel.stop();
         yield* tools.detachAll();
+        yield* endControlSession;
         yield* setReadyIndicators;
       }
       return {
@@ -481,11 +493,19 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
       } else if (!forced.ok && forced.invalid) {
         yield* channel.stop();
         yield* tools.detachAll();
+        yield* endControlSession;
         yield* setReadyIndicators;
         return {
           ok: false,
           invalid: true,
           status: 401,
+          error: forced.error,
+        } satisfies CredentialCheckResult;
+      } else if (!forced.ok) {
+        return {
+          ok: false,
+          invalid: false,
+          status: 0,
           error: forced.error,
         } satisfies CredentialCheckResult;
       }
@@ -510,6 +530,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         .pipe(Effect.ignore);
       yield* channel.stop();
       yield* tools.detachAll();
+      yield* endControlSession;
       yield* setReadyIndicators;
     } else if (verdict.ok) {
       const saved = yield* settingsStore
@@ -623,6 +644,7 @@ const runDevicePollFiber = (
           const tools = yield* BrowserTools;
           yield* channel.stop({ notifyServer: true });
           yield* tools.detachAll();
+          yield* endControlSession;
           if (activeAuthMethod(previous) === "oauth") {
             yield* revokeOAuthToken(previous).pipe(Effect.ignore);
           }
@@ -800,6 +822,7 @@ const handleRequest = (request: RuntimeRequest) =>
             if (hasNewKey || clearingApiKey) {
               yield* channel.stop({ notifyServer: true });
               yield* tools.detachAll();
+              yield* endControlSession;
             }
             if (hasNewKey && activeAuthMethod(current) === "oauth") {
               yield* revokeOAuthToken(current).pipe(Effect.ignore);

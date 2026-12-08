@@ -46,11 +46,16 @@ export function normalizeHostEntry(raw: string): string | null {
   const withoutWildcard = withoutScheme.startsWith("*.") ? withoutScheme.slice(2) : withoutScheme;
   const authority = withoutWildcard.split(/[/?#]/, 1)[0] ?? "";
   if (!authority || authority.includes("@")) return null;
-  if (authority.includes(":") && !/^[^:]+:\d+$/.test(authority)) return null;
+  const isBracketedIpv6 = /^\[[0-9a-f:.]+\](?::\d+)?$/.test(authority);
+  if (!isBracketedIpv6 && authority.includes(":") && !/^[^:]+:\d+$/.test(authority)) return null;
   try {
     const parsed = new URL(`https://${withoutWildcard}`);
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-    if (!host || !/^[a-z0-9.-]+$/.test(host) || host.startsWith(".") || host.includes("..")) {
+    if (!host) return null;
+    if (host.startsWith("[") && host.endsWith("]")) {
+      return /^\[[0-9a-f:.]+\]$/.test(host) ? host : null;
+    }
+    if (!/^[a-z0-9.-]+$/.test(host) || host.startsWith(".") || host.includes("..")) {
       return null;
     }
     return host;
@@ -59,11 +64,15 @@ export function normalizeHostEntry(raw: string): string | null {
   }
 }
 
-export function normalizeHosts(value: unknown): string[] {
+function rawHostEntries(value: unknown): string[] {
   const values = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
+  return values.map((item) => String(item).trim()).filter(Boolean);
+}
+
+export function normalizeHosts(value: unknown): string[] {
   const normalized: string[] = [];
-  for (const item of values) {
-    const host = normalizeHostEntry(String(item));
+  for (const item of rawHostEntries(value)) {
+    const host = normalizeHostEntry(item);
     if (host) normalized.push(host);
   }
   return [...new Set(normalized)];
@@ -95,14 +104,34 @@ export function accessHostLabel(urlValue: string | undefined): string {
 export function hostAllowed(
   urlValue: string | undefined,
   allowedHosts: readonly string[] | undefined,
+  configured = false,
 ): boolean {
-  if (!allowedHosts?.length) return true;
+  if (!allowedHosts?.length) return !configured;
   if (!urlValue) return false;
   try {
-    const host = new URL(urlValue).hostname.toLowerCase();
+    const host = new URL(urlValue).hostname.toLowerCase().replace(/\.+$/, "");
     return allowedHosts.some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
   } catch {
     return false;
+  }
+}
+
+export function effectiveAllowedHosts(settings: {
+  readonly accessMode?: AccessMode;
+  readonly allowedHosts: readonly string[];
+  readonly allowedHostsConfigured?: boolean | undefined;
+}): readonly string[] {
+  if (settings.accessMode !== "limited") return [];
+  if (settings.allowedHosts.length > 0) return settings.allowedHosts;
+  return settings.allowedHostsConfigured ? ["!invalid"] : [];
+}
+
+function originOfUrl(value: string | undefined): string {
+  if (!value) return "";
+  try {
+    return new URL(value).origin;
+  } catch {
+    return "";
   }
 }
 
@@ -116,12 +145,23 @@ function asControlSession(value: unknown): ControlSession | null {
     typeof record.startedAt === "number" &&
     typeof record.expiresAt === "number"
   ) {
+    const credentialGeneration =
+      typeof record.credentialGeneration === "number" &&
+      Number.isFinite(record.credentialGeneration)
+        ? record.credentialGeneration
+        : undefined;
+    const executorOrigin =
+      typeof record.executorOrigin === "string" && record.executorOrigin.length > 0
+        ? record.executorOrigin
+        : undefined;
     return {
       id: record.id,
       mode: record.mode,
       actor: record.actor,
       startedAt: record.startedAt,
       expiresAt: record.expiresAt,
+      ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
+      ...(executorOrigin !== undefined ? { executorOrigin } : {}),
     };
   }
   return null;
@@ -150,10 +190,14 @@ export const getAccessState = Effect.gen(function* () {
     Number.isFinite(storedSettings.credentialGeneration)
       ? storedSettings.credentialGeneration
       : undefined;
+  const rawAllowed = rawHostEntries(storedSettings.allowedHosts ?? ACCESS_DEFAULTS.allowedHosts);
+  const normalizedAllowed = normalizeHosts(rawAllowed);
+  const allowedHostsConfigured = rawAllowed.length > 0;
   const settings: AccessSettings = {
     accessMode: normalizeAccessMode(storedSettings.accessMode ?? ACCESS_DEFAULTS.accessMode),
     fullAccess: normalizeFullAccess(storedSettings.fullAccess ?? ACCESS_DEFAULTS.fullAccess),
-    allowedHosts: normalizeHosts(storedSettings.allowedHosts ?? ACCESS_DEFAULTS.allowedHosts),
+    allowedHosts: normalizedAllowed,
+    ...(allowedHostsConfigured ? { allowedHostsConfigured: true } : {}),
     cdpMode,
     advancedMode: cdpMode !== "off",
     sessionMinutes: Math.max(
@@ -166,7 +210,14 @@ export const getAccessState = Effect.gen(function* () {
   };
 
   let session = asControlSession(stored[SESSION_KEY]);
-  if (session && session.expiresAt <= now) {
+  const currentOrigin = originOfUrl(executorUrl);
+  const generationMismatch =
+    session !== null &&
+    credentialGeneration !== undefined &&
+    session.credentialGeneration !== credentialGeneration;
+  const originMismatch =
+    session !== null && currentOrigin.length > 0 && session.executorOrigin !== currentOrigin;
+  if (session && (session.expiresAt <= now || generationMismatch || originMismatch)) {
     yield* storage.remove(SESSION_KEY);
     session = null;
   }
@@ -183,12 +234,17 @@ export const startControlSession = (actor = "User") =>
     const storage = yield* ChromeStorage;
     const { settings } = yield* getAccessState;
     const startedAt = yield* Clock.currentTimeMillis;
+    const executorOrigin = originOfUrl(settings.executorUrl);
     const session: ControlSession = {
       id: `control-${startedAt}-${Math.random().toString(36).slice(2, 8)}`,
       mode: settings.accessMode,
       actor,
       startedAt,
       expiresAt: startedAt + settings.sessionMinutes * 60_000,
+      ...(settings.credentialGeneration !== undefined
+        ? { credentialGeneration: settings.credentialGeneration }
+        : {}),
+      ...(executorOrigin ? { executorOrigin } : {}),
     };
     yield* storage.set({ [SESSION_KEY]: session });
     return session;
@@ -203,7 +259,7 @@ function normalizeHostname(hostname: string): string {
   return hostname.toLowerCase().replace(/\.+$/, "");
 }
 
-function isLoopbackHost(hostname: string): boolean {
+export function isLoopbackHost(hostname: string): boolean {
   const host = normalizeHostname(hostname);
   return (
     host === "localhost" ||
@@ -385,13 +441,26 @@ export const assertToolAccess = (input: {
       }
     }
     if (state.settings.accessMode === "limited" && !isLifecycleTool) {
-      if (!hostAllowed(tab.url, state.settings.allowedHosts)) {
+      if (
+        !hostAllowed(
+          tab.url,
+          state.settings.allowedHosts,
+          state.settings.allowedHostsConfigured === true,
+        )
+      ) {
         return yield* new BrowserAccessError({
           message: `Host is outside the Limited access scope: ${accessHostLabel(tab.url)}`,
           code: ACCESS_CODES.hostNotAllowed,
         });
       }
-      if (tab.pendingUrl && !hostAllowed(tab.pendingUrl, state.settings.allowedHosts)) {
+      if (
+        tab.pendingUrl &&
+        !hostAllowed(
+          tab.pendingUrl,
+          state.settings.allowedHosts,
+          state.settings.allowedHostsConfigured === true,
+        )
+      ) {
         return yield* new BrowserAccessError({
           message: `Host is outside the Limited access scope: ${accessHostLabel(tab.pendingUrl)}`,
           code: ACCESS_CODES.hostNotAllowed,

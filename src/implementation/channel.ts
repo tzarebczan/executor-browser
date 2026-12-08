@@ -16,11 +16,11 @@ import {
   originOf,
   type ExtensionSettings,
 } from "../contracts/settings.ts";
-import { accessAdvertisement } from "./access-policy.ts";
+import { accessAdvertisement, endControlSession } from "./access-policy.ts";
 import { browserActivityEntry, buildActiveUse } from "./activity.ts";
 import { localToolAddress, resolveClientIdentity } from "./browser-identity.ts";
 import { BrowserTools } from "./browser-tools.ts";
-import { parseBridgeError } from "./discovery.ts";
+import { isAllowedExecutorOrigin, parseBridgeError } from "./discovery.ts";
 import { refreshOAuthToken } from "./oauth.ts";
 import { SettingsStore } from "./settings-store.ts";
 
@@ -253,12 +253,15 @@ export const BrowserChannelLive = Layer.effect(
     const httpEnv = Layer.succeed(HttpFetch, http);
 
     const markAuthRejected = (credentialGeneration: number, disconnectReason = "") =>
-      settingsStore
-        .setSettingsIfGeneration(credentialGeneration, {
-          authRejectedGeneration: credentialGeneration,
-          ...(disconnectReason ? { disconnectReason } : {}),
-        })
-        .pipe(Effect.ignore);
+      Effect.gen(function* () {
+        yield* settingsStore
+          .setSettingsIfGeneration(credentialGeneration, {
+            authRejectedGeneration: credentialGeneration,
+            ...(disconnectReason ? { disconnectReason } : {}),
+          })
+          .pipe(Effect.ignore);
+        yield* endControlSession.pipe(Effect.provide(storageEnv), Effect.ignore);
+      });
 
     const ensureFreshSettings = (force = false): Effect.Effect<FreshSettingsOutcome> =>
       refreshLock.withPermits(1)(
@@ -522,6 +525,20 @@ export const BrowserChannelLive = Layer.effect(
       Effect.gen(function* () {
         let settings = initialSettings;
         const base = baseUrl(settings);
+        if (!isAllowedExecutorOrigin(base)) {
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  mode: "error",
+                  lastError:
+                    "Use https:// for remote Executor servers (http:// is only allowed on localhost).",
+                }
+              : state,
+          );
+          return { ok: false as const, retryable: false };
+        }
         const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
         const identity = yield* resolveClientIdentity(settings).pipe(Effect.provide(storageEnv));
         yield* Ref.update(stateRef, (state) =>
@@ -1033,7 +1050,7 @@ export const BrowserChannelLive = Layer.effect(
             const now = yield* Clock.currentTimeMillis;
             yield* Ref.update(stateRef, (state) =>
               state.generation === generation
-                ? { ...state, lastOkAt: now, lastProgressAt: now }
+                ? { ...state, lastError: null, lastOkAt: now, lastProgressAt: now }
                 : state,
             );
 

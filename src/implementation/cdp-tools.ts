@@ -68,6 +68,7 @@ export const CdpToolsLive = Layer.effect(
     const dialogByTab = new Map<number, DialogRecord>();
     let globalDetachEpoch = 0;
     const tabDetachEpoch = new Map<number, number>();
+    const tabNavEpoch = new Map<number, number>();
 
     const clearBuffers = (tabId: number): void => {
       consoleByTab.delete(tabId);
@@ -107,6 +108,7 @@ export const CdpToolsLive = Layer.effect(
         if (method === "Page.frameNavigated") {
           const frame = (params.frame ?? {}) as { parentId?: unknown; url?: unknown };
           if (!frame.parentId) {
+            tabNavEpoch.set(tabId, (tabNavEpoch.get(tabId) ?? 0) + 1);
             clearBuffers(tabId);
             if (typeof frame.url === "string" && frame.url) {
               try {
@@ -303,6 +305,9 @@ export const CdpToolsLive = Layer.effect(
         return { ok: true, width, height, deviceScaleFactor };
       }
       if (tool === "screenshot" && args.fullPage) {
+        const navBefore = tabNavEpoch.get(tabId) ?? 0;
+        const detachBefore = tabDetachEpoch.get(tabId) ?? 0;
+        const globalBefore = globalDetachEpoch;
         const metrics = (await sendCdp(tabId, "Page.getLayoutMetrics")) as {
           cssContentSize?: { width: number; height: number };
           contentSize?: { width: number; height: number };
@@ -315,6 +320,22 @@ export const CdpToolsLive = Layer.effect(
           captureBeyondViewport: true,
           clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 },
         })) as { data?: string };
+        const currentScope = attachedTabs.get(tabId);
+        if (
+          !currentScope ||
+          (tabNavEpoch.get(tabId) ?? 0) !== navBefore ||
+          (tabDetachEpoch.get(tabId) ?? 0) !== detachBefore ||
+          globalDetachEpoch !== globalBefore ||
+          currentScope.origin !== scope.origin ||
+          currentScope.sessionId !== scope.sessionId ||
+          currentScope.credentialGeneration !== scope.credentialGeneration ||
+          (currentScope.expiresAt != null && Date.now() > currentScope.expiresAt)
+        ) {
+          return {
+            ok: false,
+            error: "Tab navigated or access scope changed during screenshot capture",
+          };
+        }
         const data = result?.data ?? "";
         const mime = format === "jpeg" ? "image/jpeg" : "image/png";
         return {
@@ -330,6 +351,7 @@ export const CdpToolsLive = Layer.effect(
     const detachTab = (tabId: number) =>
       Effect.gen(function* () {
         tabDetachEpoch.set(tabId, (tabDetachEpoch.get(tabId) ?? 0) + 1);
+        tabNavEpoch.set(tabId, (tabNavEpoch.get(tabId) ?? 0) + 1);
         const wasAttached = attachedTabs.delete(tabId);
         clearBuffers(tabId);
         if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;

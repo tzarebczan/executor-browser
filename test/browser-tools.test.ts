@@ -910,4 +910,192 @@ describe("browser-tools", () => {
     expect(nodes).toHaveLength(3);
     expect(nodes.map((node) => node.i)).toEqual([0, 1, 2]);
   });
+
+  test("tabs.activate redacts URL and title for out-of-scope tabs", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["allowed.example"],
+    };
+    state.tabs.set(1, {
+      id: 1,
+      groupId: 11,
+      windowId: 1,
+      url: "https://bank.example/secret?token=abc",
+      active: false,
+    });
+    const result = await runTool("tabs.activate", { tabId: 1 });
+    expect(result.ok).toBe(true);
+    const tab = result.tab as { id: number; url: string; title: string };
+    expect(tab.id).toBe(1);
+    expect(tab.url).toBe("restricted://bank.example");
+    expect(tab.url).not.toContain("abc");
+    expect(tab.title).toBe("");
+  });
+
+  test("type rejects readOnly, disabled, and fieldset-disabled inputs", async () => {
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test/form",
+    };
+    (globalThis as unknown as { Event: unknown }).Event = class {};
+    for (const bad of [
+      { tagName: "INPUT", value: "initial", readOnly: true, isContentEditable: false },
+      { tagName: "INPUT", value: "initial", disabled: true, isContentEditable: false },
+      {
+        tagName: "INPUT",
+        value: "initial",
+        isContentEditable: false,
+        matches: (sel: string) => sel === ":disabled",
+      },
+    ]) {
+      (globalThis as unknown as { document: unknown }).document = {
+        activeElement: bad,
+        body: {},
+        documentElement: {},
+        querySelector: () => bad,
+      };
+      state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+      const result = await runTool("type", { tabId: 1, selector: "#f", text: "changed" });
+      expect(result.ok).toBe(false);
+      expect(bad.value).toBe("initial");
+    }
+  });
+
+  test("find returns a unique selector for filtered matches", async () => {
+    const body = { tagName: "BODY", children: [] as unknown[] };
+    const first = {
+      tagName: "BUTTON",
+      id: "",
+      innerText: "First",
+      parentElement: body,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 40, height: 20 }),
+    };
+    const second = {
+      tagName: "BUTTON",
+      id: "",
+      innerText: "Second",
+      parentElement: body,
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ x: 0, y: 40, width: 40, height: 20 }),
+    };
+    body.children = [first, second];
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "https://example.test/app",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        body,
+        querySelectorAll: () => [first, second],
+      };
+      return [{ frameId: 0, result: func(...args) }];
+    };
+    const found = await runTool("find", { tabId: 1, selector: "button", text: "Second" });
+    expect(found.ok).toBe(true);
+    const matches = found.matches as Array<{ selector: string; text: string }>;
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.selector).toBe("body > button:nth-of-type(2)");
+  });
+
+  test("wait fails on invalid CSS selector instead of treating it as gone, and skips visibility:hidden", async () => {
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "https://example.test/app",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        querySelectorAll() {
+          throw new SyntaxError("Invalid selector");
+        },
+      };
+      return [{ frameId: 0, result: func(...args) }];
+    };
+    const invalid = await runTool("wait", {
+      tabId: 1,
+      selector: "[",
+      state: "gone",
+      timeoutMs: 250,
+    });
+    expect(invalid.ok).toBe(false);
+    expect(String(invalid.error)).toMatch(/Invalid selector/i);
+
+    const prevGetComputedStyle = (globalThis as unknown as { getComputedStyle?: unknown })
+      .getComputedStyle;
+    (globalThis as unknown as { getComputedStyle: unknown }).getComputedStyle = () => ({
+      display: "block",
+      visibility: "hidden",
+      opacity: "1",
+    });
+    try {
+      state.executeScript = ({ func, args }) => {
+        (globalThis as unknown as { location: unknown }).location = {
+          href: "https://example.test/app",
+        };
+        (globalThis as unknown as { document: unknown }).document = {
+          body: {},
+          querySelectorAll: () => [
+            {
+              tagName: "DIV",
+              id: "ghost",
+              innerText: "Hidden",
+              getAttribute: () => null,
+              getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 30 }),
+            },
+          ],
+        };
+        return [{ frameId: 0, result: func(...args) }];
+      };
+      const hiddenWait = await runTool("wait", {
+        tabId: 1,
+        selector: "#ghost",
+        state: "visible",
+        timeoutMs: 250,
+      });
+      expect(hiddenWait.ok).toBe(false);
+    } finally {
+      (globalThis as unknown as { getComputedStyle?: unknown }).getComputedStyle =
+        prevGetComputedStyle;
+    }
+  });
+
+  test("press and scroll return Element not found when an explicit selector is missing", async () => {
+    let submitCalls = 0;
+    let scrollCalls = 0;
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test/app",
+    };
+    (globalThis as unknown as { KeyboardEvent: unknown }).KeyboardEvent = class {};
+    (globalThis as unknown as { document: unknown }).document = {
+      activeElement: {
+        tagName: "INPUT",
+        dispatchEvent: () => true,
+        closest: () => ({
+          requestSubmit() {
+            submitCalls += 1;
+          },
+        }),
+      },
+      scrollingElement: {
+        scrollTo() {
+          scrollCalls += 1;
+        },
+        scrollBy() {
+          scrollCalls += 1;
+        },
+      },
+      body: {},
+      querySelector: () => null,
+      elementFromPoint: () => null,
+    };
+    state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+
+    const pressMissing = await runTool("press", { tabId: 1, selector: "#gone", key: "Enter" });
+    expect(pressMissing.ok).toBe(false);
+    expect(String(pressMissing.error)).toMatch(/Element not found/i);
+    expect(submitCalls).toBe(0);
+
+    const scrollMissing = await runTool("scroll", { tabId: 1, selector: "#gone", deltaY: 200 });
+    expect(scrollMissing.ok).toBe(false);
+    expect(String(scrollMissing.error)).toMatch(/Element not found/i);
+    expect(scrollCalls).toBe(0);
+  });
 });

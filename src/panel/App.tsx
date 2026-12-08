@@ -382,13 +382,11 @@ export function PanelApp({
       await saveUrl(res.url);
       await probeOAuthForUrl(res.url);
       const sameOrigin = Boolean(saved) && executorOrigin(res.url) === executorOrigin(saved);
-      if ((settings?.hasCredential && sameOrigin) || keyInput.trim()) {
+      if (settings?.hasCredential && sameOrigin && !keyInput.trim()) {
         const authExit = await runConnect({
           executorUrl: res.url,
-          executorApiKey: keyInput.trim() || undefined,
         });
         if (Exit.isSuccess(authExit) && authExit.value.ok) {
-          setKeyInput("");
           setForceEdit(false);
           setConnectHint("");
         }

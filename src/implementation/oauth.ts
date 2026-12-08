@@ -2,7 +2,7 @@ import { Clock, Duration, Effect, Option } from "effect";
 import type { OAuthDiscovery } from "../contracts/protocol.ts";
 import { HttpFetch } from "../contracts/services.ts";
 import type { ExtensionSettings } from "../contracts/settings.ts";
-import { isPrivateHost } from "./discovery.ts";
+import { isLoopbackHost } from "./access-policy.ts";
 
 export const DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export const OAUTH_SCOPE = "executor offline_access";
@@ -49,7 +49,7 @@ function safeOAuthUrl(value: unknown, requireHttps = false): string | undefined 
   try {
     const parsed = new URL(value);
     if (parsed.protocol === "https:") return parsed.href;
-    if (parsed.protocol === "http:" && !requireHttps && isPrivateHost(parsed.hostname)) {
+    if (parsed.protocol === "http:" && !requireHttps && isLoopbackHost(parsed.hostname)) {
       return parsed.href;
     }
     return undefined;
@@ -138,7 +138,7 @@ export const discoverOAuth = (
       const parsed = new URL(executorUrl.trim());
       if (parsed.protocol === "https:") {
         requireHttps = true;
-      } else if (parsed.protocol !== "http:" || !isPrivateHost(parsed.hostname)) {
+      } else if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) {
         return { supported: false };
       }
       origin = parsed.origin;

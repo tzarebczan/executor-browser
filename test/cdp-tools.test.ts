@@ -287,4 +287,30 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("full-page CDP screenshot discards pixels if top-frame navigation occurs mid-capture", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        state.sendCommand = (method) => {
+          if (method === "Page.getLayoutMetrics") {
+            return { cssContentSize: { width: 800, height: 1200 } };
+          }
+          if (method === "Page.captureScreenshot") {
+            emitEvent(21, "Page.frameNavigated", {
+              frame: { id: "main", url: "https://private.example/secret" },
+            });
+            return { data: "c2VjcmV0" };
+          }
+          return {};
+        };
+
+        const result = yield* cdp.runCdpTool("screenshot", 21, { fullPage: true }, scope);
+        expect(result.ok).toBe(false);
+        expect(result.dataUrl).toBeUndefined();
+        expect(String(result.error)).toMatch(/navigated|scope changed/i);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

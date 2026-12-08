@@ -6,6 +6,7 @@ import {
   type ProbeResult,
 } from "../contracts/protocol.ts";
 import { HttpFetch } from "../contracts/services.ts";
+import { isLoopbackHost } from "./access-policy.ts";
 
 export const LOCAL_PORTS = [4312, 3000, 3001, 4788, 5173, 8080, 8443, 8444] as const;
 const LOCAL_HOSTS = ["127.0.0.1", "localhost"] as const;
@@ -94,6 +95,17 @@ export function interpretCredentialCheck(status: number, body = ""): CredentialC
   };
 }
 
+export function isAllowedExecutorOrigin(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "http:") return isLoopbackHost(parsed.hostname);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function localCandidates(): string[] {
   return LOCAL_HOSTS.flatMap((host) => LOCAL_PORTS.map((port) => `http://${host}:${port}`));
 }
@@ -102,11 +114,21 @@ export function expandUserInput(raw: string): string[] {
   const value = raw.trim().replace(/\/+$/, "");
   if (!value) return [];
   if (/^https?:\/\//i.test(value)) return [value];
-  const hasPort = /:\d+$/.test(value);
-  if (hasPort) return [`https://${value}`, `http://${value}`];
+  const hostPart = value.split(/[/?#]/, 1)[0] ?? "";
+  let hostname = hostPart;
+  try {
+    hostname = new URL(`https://${hostPart}`).hostname;
+  } catch {
+    hostname = hostPart.replace(/:\d+$/, "");
+  }
+  const allowHttp = isLoopbackHost(hostname);
+  const hasPort = /:\d+$/.test(hostPart) && !/^\[[^\]]+\]$/.test(hostPart);
+  if (hasPort) {
+    return allowHttp ? [`https://${value}`, `http://${value}`] : [`https://${value}`];
+  }
   const secure = [`https://${value}`];
   const withPorts = LOCAL_PORTS.map((port) => `https://${value}:${port}`);
-  return [...secure, `http://${value}`, ...withPorts];
+  return allowHttp ? [...secure, `http://${value}`, ...withPorts] : [...secure, ...withPorts];
 }
 
 export function isPrivateHost(hostname: string): boolean {
@@ -134,6 +156,7 @@ export function candidatesFromTabs(urls: readonly (string | undefined)[]): strin
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) continue;
       if (!isPrivateHost(parsed.hostname)) continue;
       origins.add(parsed.origin);
     } catch {

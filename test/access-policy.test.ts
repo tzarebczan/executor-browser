@@ -294,4 +294,68 @@ describe("access-policy", () => {
       }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
     },
   );
+
+  it.effect(
+    "preserves IPv6 allowlists and fails closed if all configured entries are invalid",
+    () =>
+      Effect.gen(function* () {
+        expect(normalizeHosts("[2001:db8::1], https://[2001:db8::2]:8443/app")).toEqual([
+          "[2001:db8::1]",
+          "[2001:db8::2]",
+        ]);
+        expect(hostAllowed("https://[2001:db8::1]/page", ["[2001:db8::1]"])).toBe(true);
+
+        const brokenStore: Record<string, unknown> = {
+          settings: {
+            accessMode: "limited",
+            allowedHosts: ["ftp://invalid.only"],
+            sessionMinutes: 30,
+          },
+        };
+        const exit = yield* Effect.exit(
+          assertToolAccess({
+            tool: "snapshot",
+            groupId: 4,
+            tab: { id: 1, groupId: 4, url: "https://example.com" },
+          }).pipe(Effect.provide(makeMemoryStorageLayer(brokenStore))),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "invalidates a timed control session when credentialGeneration or executorUrl changes",
+    () => {
+      const store: Record<string, unknown> = {
+        settings: {
+          accessMode: "full",
+          fullAccess: "session",
+          sessionMinutes: 30,
+          executorUrl: "https://a.example",
+          credentialGeneration: 1,
+        },
+      };
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        yield* startControlSession("User");
+        expect((yield* getAccessState).sessionActive).toBe(true);
+
+        // Rotating credential invalidates the active timed grant.
+        store.settings = {
+          ...(store.settings as Record<string, unknown>),
+          credentialGeneration: 2,
+        };
+        expect((yield* getAccessState).sessionActive).toBe(false);
+
+        // Re-grant under gen 2, then switch Executor origin.
+        yield* startControlSession("User");
+        expect((yield* getAccessState).sessionActive).toBe(true);
+        store.settings = {
+          ...(store.settings as Record<string, unknown>),
+          executorUrl: "https://b.example",
+        };
+        expect((yield* getAccessState).sessionActive).toBe(false);
+      }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+    },
+  );
 });

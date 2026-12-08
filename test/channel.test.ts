@@ -34,7 +34,7 @@ describe("channel", () => {
   test("a result the host already finished does not drop the rest of the batch", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         cdpMode: "off",
         accessMode: "limited",
@@ -97,7 +97,7 @@ describe("channel", () => {
   test("a stalled capability refresh does not hold a job that already arrived", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         cdpMode: "off",
         accessMode: "limited",
@@ -164,7 +164,7 @@ describe("channel", () => {
   test("explicit disconnect notifies the host with DELETE /session/:id", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         cdpMode: "off",
         accessMode: "limited",
@@ -201,7 +201,7 @@ describe("channel", () => {
         expect(started.mode).toBe("reverse");
         expect(started.sessionId).toBe("bbs_42");
         yield* channel.stop({ notifyServer: true });
-        expect(deleted).toEqual(["http://exec:4400/api/browser-bridge/session/bbs_42"]);
+        expect(deleted).toEqual(["https://exec.example:4400/api/browser-bridge/session/bbs_42"]);
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -388,7 +388,7 @@ describe("channel", () => {
   test("malformed job entries do not crash the poll loop or drop valid jobs, and bridge fetches reject redirects", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         cdpMode: "off",
         accessMode: "limited",
@@ -514,7 +514,7 @@ describe("channel", () => {
   test("410 from dashboard disconnect stops cleanly and marks credential rejected to prevent auto-reconnect", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         credentialGeneration: 4,
       },
@@ -579,7 +579,7 @@ describe("channel", () => {
   test("410 on auto session open marks credential rejected and stops without retrying", async () => {
     const store: Record<string, unknown> = {
       settings: {
-        executorUrl: "http://exec:4400",
+        executorUrl: "https://exec.example:4400",
         executorApiKey: "exp_test",
         credentialGeneration: 2,
       },
@@ -707,6 +707,33 @@ describe("channel", () => {
         expect(status.running).toBe(false);
         expect(status.authRejected).toBe(true);
         expect(status.lastError).toMatch(/All apps/);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("refuses to send bearer credentials over non-loopback plaintext HTTP", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "http://remote.example:4400",
+        executorApiKey: "exp_secret",
+        cdpMode: "off",
+        accessMode: "limited",
+      },
+    };
+    let fetchCalls = 0;
+    const layer = makeChannelLayer(store, () => {
+      fetchCalls += 1;
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const status = yield* channel.start();
+        expect(status.running).toBe(false);
+        expect(status.mode).toBe("error");
+        expect(status.lastError).toMatch(/https:\/\//i);
+        expect(fetchCalls).toBe(0);
       }).pipe(Effect.provide(layer)),
     );
   });

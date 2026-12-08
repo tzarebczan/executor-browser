@@ -28,12 +28,15 @@ export const ControlSession = Schema.Struct({
   actor: Schema.String,
   startedAt: Schema.Number,
   expiresAt: Schema.Number,
+  credentialGeneration: Schema.optionalKey(Schema.Number),
+  executorOrigin: Schema.optionalKey(Schema.String),
 });
 export type ControlSession = typeof ControlSession.Type;
 
 export const AccessSettings = Schema.Struct({
   accessMode: AccessMode,
   allowedHosts: Schema.Array(Schema.String),
+  allowedHostsConfigured: Schema.optionalKey(Schema.Boolean),
   advancedMode: Schema.Boolean,
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,

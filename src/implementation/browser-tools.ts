@@ -8,6 +8,7 @@ import {
   accessHostLabel,
   assertToolAccess,
   blockedOriginDescriptors,
+  effectiveAllowedHosts,
   endControlSession,
   getAccessState,
   hostAllowed,
@@ -230,7 +231,11 @@ export const BrowserToolsLive = Layer.effect(
         if (
           landed &&
           ((access.settings.accessMode === "limited" &&
-            !hostAllowed(landed, access.settings.allowedHosts)) ||
+            !hostAllowed(
+              landed,
+              access.settings.allowedHosts,
+              access.settings.allowedHostsConfigured === true,
+            )) ||
             isExecutorOrigin(
               landed,
               access.settings.executorUrl,
@@ -312,15 +317,12 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
         const accessState = yield* getAccessState;
-        const restrictFrames =
-          accessState.settings.accessMode === "limited" &&
-          accessState.settings.allowedHosts.length > 0;
+        const frameAllowedHosts = effectiveAllowedHosts(accessState.settings);
+        const restrictFrames = frameAllowedHosts.length > 0;
         const blocked = blockedOriginDescriptors(
           accessState.settings.executorUrl,
           accessState.settings.knownExecutorUrls,
         );
-        const frameAllowedHosts =
-          accessState.settings.accessMode === "limited" ? accessState.settings.allowedHosts : [];
         const maxNodes = Math.min(1000, Math.max(1, Number(options.maxNodes) || 200));
         const frames = yield* Effect.tryPromise({
           try: () =>
@@ -502,9 +504,8 @@ export const BrowserToolsLive = Layer.effect(
         }
 
         const clickAccess = yield* getAccessState;
-        const clickRestrictFrames =
-          clickAccess.settings.accessMode === "limited" &&
-          clickAccess.settings.allowedHosts.length > 0;
+        const clickAllowedHosts = effectiveAllowedHosts(clickAccess.settings);
+        const clickRestrictFrames = clickAllowedHosts.length > 0;
         if (clickRestrictFrames && frameId != null && frameId !== 0) {
           return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
         }
@@ -512,8 +513,6 @@ export const BrowserToolsLive = Layer.effect(
           clickAccess.settings.executorUrl,
           clickAccess.settings.knownExecutorUrls,
         );
-        const clickAllowedHosts =
-          clickAccess.settings.accessMode === "limited" ? clickAccess.settings.allowedHosts : [];
         const { value: execResults, navigated } = yield* withNavigationWatch(
           tab.id,
           Effect.tryPromise({
@@ -675,9 +674,8 @@ export const BrowserToolsLive = Layer.effect(
         }
 
         const typeAccess = yield* getAccessState;
-        const typeRestrictFrames =
-          typeAccess.settings.accessMode === "limited" &&
-          typeAccess.settings.allowedHosts.length > 0;
+        const typeAllowedHosts = effectiveAllowedHosts(typeAccess.settings);
+        const typeRestrictFrames = typeAllowedHosts.length > 0;
         if (typeRestrictFrames && frameId != null && frameId !== 0) {
           return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
         }
@@ -685,8 +683,6 @@ export const BrowserToolsLive = Layer.effect(
           typeAccess.settings.executorUrl,
           typeAccess.settings.knownExecutorUrls,
         );
-        const typeAllowedHosts =
-          typeAccess.settings.accessMode === "limited" ? typeAccess.settings.allowedHosts : [];
 
         const shouldWatchNav = Boolean(args.submit);
         const runTypeScript = Effect.tryPromise({
@@ -763,10 +759,30 @@ export const BrowserToolsLive = Layer.effect(
                     "reset",
                     "submit",
                   ]);
+                  const isDisabledOrReadOnly = (node: Element): boolean => {
+                    const input = node as HTMLInputElement;
+                    if (input.disabled === true || input.readOnly === true) return true;
+                    if (
+                      typeof node.getAttribute === "function" &&
+                      (node.getAttribute("aria-disabled") === "true" ||
+                        node.getAttribute("aria-readonly") === "true")
+                    ) {
+                      return true;
+                    }
+                    try {
+                      if (typeof node.matches === "function" && node.matches(":disabled")) {
+                        return true;
+                      }
+                    } catch {
+                      /* ignore selector errors in non-DOM test mocks */
+                    }
+                    return false;
+                  };
                   const isTextInput = (node: Element | null): boolean => {
                     if (!node || node === document.body || node === document.documentElement) {
                       return false;
                     }
+                    if (isDisabledOrReadOnly(node)) return false;
                     const tag = String(node.tagName || "").toUpperCase();
                     if (tag === "TEXTAREA") return true;
                     if (tag === "INPUT") {
@@ -784,6 +800,7 @@ export const BrowserToolsLive = Layer.effect(
                       node &&
                       node !== document.body &&
                       node !== document.documentElement &&
+                      !isDisabledOrReadOnly(node) &&
                       (node as HTMLElement).isContentEditable === true,
                     );
                   let el: Element | null = null;
@@ -795,10 +812,10 @@ export const BrowserToolsLive = Layer.effect(
                     el = isEditable(active)
                       ? active
                       : (document.querySelector(
-                          "input:focus, textarea:focus, [contenteditable=true]:focus",
+                          "input:focus:not(:disabled):not([readonly]), textarea:focus:not(:disabled):not([readonly]), [contenteditable=true]:focus",
                         ) ??
                         document.querySelector(
-                          "input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=image]):not([type=range]):not([type=color]), textarea, [contenteditable=true]",
+                          "input:not(:disabled):not([readonly]):not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=image]):not([type=range]):not([type=color]), textarea:not(:disabled):not([readonly]), [contenteditable=true]",
                         ));
                   }
                   if (!el) return { ok: false, error: "No input focused, click a field first" };
@@ -872,7 +889,11 @@ export const BrowserToolsLive = Layer.effect(
         }
         if (
           access.settings.accessMode === "limited" &&
-          !hostAllowed(url, access.settings.allowedHosts)
+          !hostAllowed(
+            url,
+            access.settings.allowedHosts,
+            access.settings.allowedHostsConfigured === true,
+          )
         ) {
           return {
             ok: false,
@@ -1045,7 +1066,11 @@ export const BrowserToolsLive = Layer.effect(
           }
           if (
             state.settings.accessMode === "limited" &&
-            !hostAllowed(tab.url, state.settings.allowedHosts)
+            !hostAllowed(
+              tab.url,
+              state.settings.allowedHosts,
+              state.settings.allowedHostsConfigured === true,
+            )
           ) {
             return false;
           }
@@ -1085,9 +1110,8 @@ export const BrowserToolsLive = Layer.effect(
         }
 
         const actionAccess = yield* getAccessState;
-        const actionRestrictFrames =
-          actionAccess.settings.accessMode === "limited" &&
-          actionAccess.settings.allowedHosts.length > 0;
+        const actionAllowedHosts = effectiveAllowedHosts(actionAccess.settings);
+        const actionRestrictFrames = actionAllowedHosts.length > 0;
         const rawFrameId = typeof target.frameId === "number" ? target.frameId : undefined;
         if (actionRestrictFrames && rawFrameId != null && rawFrameId !== 0) {
           return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
@@ -1099,8 +1123,6 @@ export const BrowserToolsLive = Layer.effect(
           actionAccess.settings.executorUrl,
           actionAccess.settings.knownExecutorUrls,
         );
-        const actionAllowedHosts =
-          actionAccess.settings.accessMode === "limited" ? actionAccess.settings.allowedHosts : [];
         const shouldWatchNav = action === "press" || action === "dblclick";
         const runScript = Effect.tryPromise({
           try: () =>
@@ -1158,10 +1180,14 @@ export const BrowserToolsLive = Layer.effect(
                   return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                 }
                 try {
-                  let el: Element | null =
-                    typeof opts.selector === "string"
-                      ? document.querySelector(opts.selector)
-                      : null;
+                  const hasExplicitSelector =
+                    typeof opts.selector === "string" && opts.selector.trim().length > 0;
+                  let el: Element | null = hasExplicitSelector
+                    ? document.querySelector(opts.selector as string)
+                    : null;
+                  if (hasExplicitSelector && !el) {
+                    return { ok: false, error: "Element not found" };
+                  }
                   if (
                     !el &&
                     kind !== "scroll" &&
@@ -1359,15 +1385,12 @@ export const BrowserToolsLive = Layer.effect(
           if (!tab?.id) return { ok: false, error: "No tab", code: TOOL_CODES.noTab };
           if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
           const findAccess = yield* getAccessState;
-          const restrictFrames =
-            findAccess.settings.accessMode === "limited" &&
-            findAccess.settings.allowedHosts.length > 0;
+          const allowedHosts = effectiveAllowedHosts(findAccess.settings);
+          const restrictFrames = allowedHosts.length > 0;
           const blocked = blockedOriginDescriptors(
             findAccess.settings.executorUrl,
             findAccess.settings.knownExecutorUrls,
           );
-          const allowedHosts =
-            findAccess.settings.accessMode === "limited" ? findAccess.settings.allowedHosts : [];
           const frames = yield* Effect.tryPromise({
             try: () =>
               chrome.scripting.executeScript({
@@ -1416,8 +1439,64 @@ export const BrowserToolsLive = Layer.effect(
                     ) {
                       return null;
                     }
+                    let queried: NodeListOf<Element>;
+                    try {
+                      queried = document.querySelectorAll(opts.selector);
+                    } catch (error) {
+                      return {
+                        __selectorError:
+                          error instanceof Error
+                            ? error.message
+                            : `Invalid selector: ${opts.selector}`,
+                      };
+                    }
+                    const escapeId = (value: string): string =>
+                      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                        ? CSS.escape(value)
+                        : value.replace(/([^\w-])/g, "\\$1");
+                    const selectorFor = (el: Element): string => {
+                      if (el === document.body) return "body";
+                      if (el.id) return `#${escapeId(el.id)}`;
+                      if (!el.parentElement) return opts.selector;
+                      const path: string[] = [];
+                      let current: Element | null = el;
+                      while (current && current !== document.body) {
+                        const tagName = current.tagName.toLowerCase();
+                        const siblings = current.parentElement
+                          ? [...current.parentElement.children].filter(
+                              (candidate) => candidate.tagName === current!.tagName,
+                            )
+                          : [];
+                        const suffix =
+                          siblings.length > 1
+                            ? `:nth-of-type(${siblings.indexOf(current) + 1})`
+                            : "";
+                        path.unshift(`${tagName}${suffix}`);
+                        current = current.parentElement;
+                      }
+                      return path.length > 0 ? `body > ${path.join(" > ")}` : opts.selector;
+                    };
+                    const isVisible = (el: Element, rect: DOMRect): boolean => {
+                      if (!(rect.width > 0 && rect.height > 0)) return false;
+                      if (typeof getComputedStyle === "function") {
+                        try {
+                          const style = getComputedStyle(el);
+                          if (
+                            style.display === "none" ||
+                            style.visibility === "hidden" ||
+                            style.visibility === "collapse" ||
+                            style.opacity === "0"
+                          ) {
+                            return false;
+                          }
+                        } catch {
+                          /* ignore non-DOM mock style errors */
+                        }
+                      }
+                      return true;
+                    };
                     const matched: Array<Record<string, unknown>> = [];
-                    for (const el of Array.from(document.querySelectorAll(opts.selector))) {
+                    for (const el of Array.from(queried)) {
                       if (matched.length >= opts.limit) break;
                       const htmlEl = el as HTMLElement;
                       const tag = el.tagName.toLowerCase();
@@ -1431,12 +1510,12 @@ export const BrowserToolsLive = Layer.effect(
                         continue;
                       }
                       const rect = el.getBoundingClientRect();
-                      if (!opts.includeHidden && !(rect.width > 0 && rect.height > 0)) continue;
+                      if (!opts.includeHidden && !isVisible(el, rect)) continue;
                       matched.push({
                         tag,
                         role: rawRole || undefined,
                         text: innerText.slice(0, 80),
-                        selector: opts.selector,
+                        selector: selectorFor(el),
                         x: Math.round(rect.x + rect.width / 2),
                         y: Math.round(rect.y + rect.height / 2),
                       });
@@ -1449,6 +1528,12 @@ export const BrowserToolsLive = Layer.effect(
               }),
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           });
+          for (const frame of frames) {
+            const raw = frame.result as { __selectorError?: unknown } | null | undefined;
+            if (raw && typeof raw === "object" && typeof raw.__selectorError === "string") {
+              return { ok: false, error: raw.__selectorError };
+            }
+          }
           const matches = frames
             .flatMap((frame) => {
               const items = Array.isArray(frame.result)
@@ -1495,10 +1580,11 @@ export const BrowserToolsLive = Layer.effect(
                   includeHidden: waitState === "gone",
                 })
               : { ok: true, matches: [{}] };
+          if (!found.ok) return found;
           const matches = Array.isArray((found as { matches?: unknown }).matches)
             ? (found as { matches: unknown[] }).matches
             : [];
-          const present = Boolean(found.ok && matches.length > 0);
+          const present = matches.length > 0;
           const expected = ["hidden", "gone"].includes(waitState) ? !present : present;
           if (urlMatched && expected) {
             return {
@@ -1539,9 +1625,33 @@ export const BrowserToolsLive = Layer.effect(
               : null,
         };
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);
-        return tool === "screenshot" && result.ok
-          ? { ...result, tab: { id: tab.id, url: tab.url, title: tab.title } }
-          : result;
+        if (tool === "screenshot" && result.ok) {
+          const after = yield* Effect.tryPromise({
+            try: () => chrome.tabs.get(tab.id!),
+            catch: () => null,
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+          const afterGroupId = yield* getOwnedGroupId;
+          const stillAllowed = after
+            ? yield* assertToolAccess({
+                tool: "screenshot",
+                tab: after,
+                groupId: afterGroupId,
+                advanced: true,
+              }).pipe(
+                Effect.as(true),
+                Effect.catch(() => Effect.succeed(false)),
+              )
+            : false;
+          if (!after || !stillAllowed || (tab.url && after.url && after.url !== tab.url)) {
+            return {
+              ok: false,
+              error: "Tab changed or left access scope during screenshot capture",
+              code: ACCESS_CODES.outsideGroup,
+            };
+          }
+          return { ...result, tab: { id: after.id, url: after.url, title: after.title } };
+        }
+        return result;
       });
 
     const dispatchBrowserTool = (tool: string, args: Record<string, unknown> = {}) =>
@@ -1598,9 +1708,14 @@ export const BrowserToolsLive = Layer.effect(
               try: () => chrome.tabs.update(tab.id!, { active: true }),
               catch: (error) => (error instanceof Error ? error : new Error(String(error))),
             });
+            const rawUrl = updated?.url ?? tab.url ?? "";
+            const safeUrl = isRestrictedUrl(rawUrl)
+              ? `restricted://${accessHostLabel(rawUrl)}`
+              : yield* settledUrl(tab.id, rawUrl);
+            const safeTitle = safeUrl.startsWith("restricted://") ? "" : (updated?.title ?? "");
             return {
               ok: true,
-              tab: { id: updated?.id, url: updated?.url, title: updated?.title },
+              tab: { id: updated?.id ?? tab.id, url: safeUrl, title: safeTitle },
             };
           }
 
