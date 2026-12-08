@@ -811,14 +811,6 @@ export function PanelApp({
                     </span>
                   </div>
                 )}
-                <div className="flex items-center gap-2 text-muted-foreground">
-                  <Spinner className="size-3.5 shrink-0" />
-                  <span>
-                    {deviceSignIn?.status === "verifying"
-                      ? "Finishing sign-in…"
-                      : "Approve the request in your browser tab…"}
-                  </span>
-                </div>
                 <div className="flex items-center justify-between gap-2">
                   {(deviceSignIn?.verificationUriComplete || deviceSignIn?.verificationUri) && (
                     <a
@@ -1113,45 +1105,8 @@ export function PanelApp({
         className="flex flex-col gap-4 rounded-lg border border-border bg-card p-3.5"
       >
         <div className="flex flex-col gap-2">
-          <h2 className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-            <span>Developer tools</span>
-            <span className="rounded border border-border bg-muted px-1 py-px font-mono text-[10px] tracking-wider text-muted-foreground">
-              CDP
-            </span>
-          </h2>
-          <p className="text-xs text-muted-foreground">{cdpDescription(cdpMode)}</p>
-          <SegmentedControl
-            name="cdpMode"
-            ariaLabel="Developer tools"
-            value={cdpMode}
-            options={CDP_OPTIONS}
-            onChange={(next) =>
-              saveSettings({
-                cdpMode: next,
-                advancedMode: next !== "off",
-              })
-            }
-          />
-        </div>
-
-        <div className="flex flex-col gap-2 border-t border-border pt-3.5">
           <h2 className="text-xs font-medium text-foreground">Tabs</h2>
           <p className="text-xs text-muted-foreground">{tabsDescription(tabReach)}</p>
-          {wideOpen && (
-            <Alert id="wideOpen" variant="warning">
-              <HugeiconsIcon
-                icon={Alert02Icon}
-                size={15}
-                strokeWidth={2}
-                className="mt-0.5 shrink-0"
-                aria-hidden
-              />
-              <span>
-                Always on for every tab. Anyone with this server&apos;s key can run JavaScript in
-                every tab.
-              </span>
-            </Alert>
-          )}
           <SegmentedControl
             name="tabReach"
             ariaLabel="Tabs"
@@ -1224,6 +1179,43 @@ export function PanelApp({
               )}
             </div>
           )}
+        </div>
+
+        <div className="flex flex-col gap-2 border-t border-border pt-3.5">
+          <h2 className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+            <span>Developer tools</span>
+            <span className="rounded border border-border bg-muted px-1 py-px font-mono text-[10px] tracking-wider text-muted-foreground">
+              CDP
+            </span>
+          </h2>
+          <p className="text-xs text-muted-foreground">{cdpDescription(cdpMode)}</p>
+          {wideOpen && (
+            <Alert id="wideOpen" variant="warning">
+              <HugeiconsIcon
+                icon={Alert02Icon}
+                size={15}
+                strokeWidth={2}
+                className="mt-0.5 shrink-0"
+                aria-hidden
+              />
+              <span>
+                Always on for every tab. Anyone with this server&apos;s key can run JavaScript in
+                every tab.
+              </span>
+            </Alert>
+          )}
+          <SegmentedControl
+            name="cdpMode"
+            ariaLabel="Developer tools"
+            value={cdpMode}
+            options={CDP_OPTIONS}
+            onChange={(next) =>
+              saveSettings({
+                cdpMode: next,
+                advancedMode: next !== "off",
+              })
+            }
+          />
         </div>
 
         {showWindow && (
