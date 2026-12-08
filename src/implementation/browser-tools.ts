@@ -948,6 +948,28 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
+        const checkLandedUrl = (targetTabId: number | undefined, landedUrl: string) =>
+          Effect.gen(function* () {
+            if (
+              !isExecutorOrigin(
+                landedUrl,
+                access.settings.executorUrl,
+                access.settings.knownExecutorUrls,
+              )
+            ) {
+              return null;
+            }
+            if (targetTabId != null) {
+              yield* cdpTools.detachTab(targetTabId).pipe(Effect.ignore);
+              clearSnapshotHandle(targetTabId);
+            }
+            return {
+              ok: false as const,
+              error: "Navigation redirected to a restricted Executor page.",
+              code: TOOL_CODES.hostNotAllowed,
+            };
+          });
+
         const reuseBlankGroupTab = (targetUrl: string, makeActive: boolean) =>
           Effect.gen(function* () {
             const agent = yield* listAgentTabs();
@@ -966,11 +988,14 @@ export const BrowserToolsLive = Layer.effect(
                 catch: (error) => (error instanceof Error ? error : new Error(String(error))),
               }),
             );
+            const finalUrl = navigated ? yield* settledUrl(sole.id, targetUrl) : targetUrl;
+            const blocked = yield* checkLandedUrl(sole.id, finalUrl);
+            if (blocked) return blocked;
             return {
               ok: true as const,
               tab: {
                 id: sole.id,
-                url: navigated ? yield* settledUrl(sole.id, targetUrl) : targetUrl,
+                url: finalUrl,
               },
             };
           }).pipe(Effect.catch(() => Effect.succeed(null)));
@@ -988,11 +1013,14 @@ export const BrowserToolsLive = Layer.effect(
             clearSnapshotHandle(created.id);
             yield* settleTab(created.id);
           }
+          const finalUrl = created.id != null ? yield* settledUrl(created.id, url) : url;
+          const blocked = yield* checkLandedUrl(created.id, finalUrl);
+          if (blocked) return blocked;
           return {
             ok: true,
             tab: {
               id: created.id,
-              url: created.id != null ? yield* settledUrl(created.id, url) : url,
+              url: finalUrl,
             },
           };
         }
@@ -1010,11 +1038,14 @@ export const BrowserToolsLive = Layer.effect(
             clearSnapshotHandle(created.id);
             yield* settleTab(created.id);
           }
+          const finalUrl = created.id != null ? yield* settledUrl(created.id, url) : url;
+          const blocked = yield* checkLandedUrl(created.id, finalUrl);
+          if (blocked) return blocked;
           return {
             ok: true,
             tab: {
               id: created.id,
-              url: created.id != null ? yield* settledUrl(created.id, url) : url,
+              url: finalUrl,
             },
           };
         }
@@ -1027,11 +1058,14 @@ export const BrowserToolsLive = Layer.effect(
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           }),
         );
+        const finalUrl = navigated ? yield* settledUrl(tab.id, url) : url;
+        const blocked = yield* checkLandedUrl(tab.id, finalUrl);
+        if (blocked) return blocked;
         return {
           ok: true,
           tab: {
             id: tab.id,
-            url: navigated ? yield* settledUrl(tab.id, url) : url,
+            url: finalUrl,
           },
         };
       });

@@ -180,11 +180,18 @@ export const getAccessState = Effect.gen(function* () {
     typeof storedSettings.executorUrl === "string" && storedSettings.executorUrl.trim()
       ? storedSettings.executorUrl.trim()
       : undefined;
-  const knownExecutorUrls = Array.isArray(storedSettings.knownExecutorUrls)
+  const rawKnownUrls = Array.isArray(storedSettings.knownExecutorUrls)
     ? storedSettings.knownExecutorUrls.filter(
         (item): item is string => typeof item === "string" && item.trim().length > 0,
       )
-    : undefined;
+    : [];
+  const rawProtectedOrigins = Array.isArray(storedSettings.protectedExecutorOrigins)
+    ? storedSettings.protectedExecutorOrigins.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : [];
+  const mergedKnown = Array.from(new Set([...rawKnownUrls, ...rawProtectedOrigins]));
+  const knownExecutorUrls = mergedKnown.length > 0 ? mergedKnown : undefined;
   const credentialGeneration =
     typeof storedSettings.credentialGeneration === "number" &&
     Number.isFinite(storedSettings.credentialGeneration)

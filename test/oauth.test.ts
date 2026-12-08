@@ -48,6 +48,7 @@ describe("oauth device authorization and token lifecycle", () => {
       tokenEndpoint: "https://executor.example/api/auth/oauth2/token",
       revocationEndpoint: "https://executor.example/api/auth/oauth2/revoke",
       resource: "https://executor.example/api",
+      protectedOrigins: ["https://executor.example"],
     });
     expect(calls.every((call) => call.init?.credentials === "omit")).toBe(true);
     expect(calls.every((call) => call.init?.redirect === "error")).toBe(true);
@@ -309,5 +310,50 @@ describe("oauth device authorization and token lifecycle", () => {
     );
     expect(discovery.supported).toBe(true);
     expect(discovery.resource).toBe("https://api.executor.sh/api");
+    expect(discovery.protectedOrigins).toContain("https://app.executor.sh");
+    expect(discovery.protectedOrigins).toContain("https://api.executor.sh");
+  });
+
+  test("discoverOAuth on api.executor.sh collects Cloud dashboard and auth origins in protectedOrigins", async () => {
+    const http = makeFetchLayer((url) => {
+      if (url === "https://api.executor.sh/.well-known/oauth-authorization-server") {
+        return jsonResponse({
+          issuer: "https://executor.sh/api/auth",
+          registration_endpoint: "https://api.executor.sh/api/auth/oauth2/register",
+          device_authorization_endpoint: "https://api.executor.sh/api/auth/device/code",
+          token_endpoint: "https://api.executor.sh/api/auth/oauth2/token",
+          revocation_endpoint: "https://api.executor.sh/api/auth/oauth2/revoke",
+        });
+      }
+      if (url === "https://api.executor.sh/.well-known/oauth-protected-resource/api") {
+        return jsonResponse({ resource: "https://api.executor.sh/api" });
+      }
+      if (url === "https://api.executor.sh/.well-known/executor") {
+        return jsonResponse({
+          serverId: "cloud-123",
+          kind: "cloud",
+          origins: {
+            dashboard: "https://app.executor.sh",
+            api: "https://api.executor.sh",
+            auth: "https://signin.executor.sh",
+          },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const discovery = await Effect.runPromise(
+      discoverOAuth("https://api.executor.sh").pipe(Effect.provide(http)),
+    );
+    expect(discovery.supported).toBe(true);
+    expect(discovery.resource).toBe("https://api.executor.sh/api");
+    expect(discovery.protectedOrigins).toEqual(
+      expect.arrayContaining([
+        "https://api.executor.sh",
+        "https://app.executor.sh",
+        "https://executor.sh",
+        "https://signin.executor.sh",
+      ]),
+    );
   });
 });

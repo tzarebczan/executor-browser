@@ -31,6 +31,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       connectionLabel: "",
       connectionName: "desktop",
       knownExecutorUrls: ["https://executor.example:8445", "http://127.0.0.1:4312"],
+      protectedExecutorOrigins: ["https://executor.example:8445"],
       accessMode: "limited",
       allowedHosts: [],
       advancedMode: false,

@@ -128,6 +128,50 @@ const fetchOmitCookies = (url: string, init: RequestInit, timeoutMs: number) =>
     return settled;
   });
 
+function collectOrigin(target: Set<string>, value: unknown, requireHttps: boolean): void {
+  const safe = safeOAuthUrl(value, requireHttps);
+  if (!safe) return;
+  try {
+    target.add(new URL(safe).origin);
+  } catch {
+    // ignore malformed URL
+  }
+}
+
+export const discoverProtectedOrigins = (
+  executorUrl: string,
+): Effect.Effect<readonly string[], never, HttpFetch> =>
+  Effect.gen(function* () {
+    let origin: string;
+    let requireHttps = false;
+    try {
+      const parsed = new URL(executorUrl.trim());
+      if (parsed.protocol === "https:") {
+        requireHttps = true;
+      } else if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) {
+        return [] as readonly string[];
+      }
+      origin = parsed.origin;
+    } catch {
+      return [] as readonly string[];
+    }
+    const collected = new Set<string>([origin]);
+    const identityRes = yield* fetchOmitCookiesJson(
+      `${origin}/.well-known/executor`,
+      { method: "GET", headers: { accept: "application/json" } },
+      DISCOVERY_TIMEOUT_MS,
+    );
+    if (Option.isSome(identityRes) && identityRes.value.response.ok) {
+      const origins = identityRes.value.payload?.origins;
+      if (origins && typeof origins === "object" && !Array.isArray(origins)) {
+        for (const value of Object.values(origins as Record<string, unknown>)) {
+          collectOrigin(collected, value, requireHttps);
+        }
+      }
+    }
+    return Array.from(collected);
+  });
+
 export const discoverOAuth = (
   executorUrl: string,
 ): Effect.Effect<OAuthDiscovery, never, HttpFetch> =>
@@ -169,33 +213,51 @@ export const discoverOAuth = (
       return { supported: false };
     }
 
+    const protectedSet = new Set<string>([origin]);
+    collectOrigin(protectedSet, meta.issuer, requireHttps);
+    collectOrigin(protectedSet, registrationEndpoint, requireHttps);
+    collectOrigin(protectedSet, deviceAuthorizationEndpoint, requireHttps);
+    collectOrigin(protectedSet, tokenEndpoint, requireHttps);
+    collectOrigin(protectedSet, revocationEndpoint, requireHttps);
+
     let resource = `${origin}/api`;
-    const protectedRes = yield* fetchOmitCookiesJson(
-      `${origin}/.well-known/oauth-protected-resource/api`,
-      { method: "GET", headers: { accept: "application/json" } },
-      DISCOVERY_TIMEOUT_MS,
-    );
+    const [protectedRes, identityRes] = yield* Effect.all([
+      fetchOmitCookiesJson(
+        `${origin}/.well-known/oauth-protected-resource/api`,
+        { method: "GET", headers: { accept: "application/json" } },
+        DISCOVERY_TIMEOUT_MS,
+      ),
+      fetchOmitCookiesJson(
+        `${origin}/.well-known/executor`,
+        { method: "GET", headers: { accept: "application/json" } },
+        DISCOVERY_TIMEOUT_MS,
+      ),
+    ]);
+
+    if (Option.isSome(identityRes) && identityRes.value.response.ok) {
+      const origins = identityRes.value.payload?.origins;
+      if (origins && typeof origins === "object" && !Array.isArray(origins)) {
+        for (const value of Object.values(origins as Record<string, unknown>)) {
+          collectOrigin(protectedSet, value, requireHttps);
+        }
+      }
+    }
+
     if (Option.isSome(protectedRes) && protectedRes.value.response.ok) {
       const protectedMeta = protectedRes.value.payload;
       const declared = safeOAuthUrl(protectedMeta?.resource, requireHttps);
       if (declared) resource = declared;
-    } else {
-      const identityRes = yield* fetchOmitCookiesJson(
-        `${origin}/.well-known/executor`,
-        { method: "GET", headers: { accept: "application/json" } },
-        DISCOVERY_TIMEOUT_MS,
-      );
-      if (Option.isSome(identityRes) && identityRes.value.response.ok) {
-        const origins = identityRes.value.payload?.origins;
-        const apiOrigin =
-          origins && typeof origins === "object" && !Array.isArray(origins)
-            ? safeOAuthUrl((origins as Record<string, unknown>).api, requireHttps)
-            : undefined;
-        if (apiOrigin) {
-          resource = `${new URL(apiOrigin).origin}/api`;
-        }
+    } else if (Option.isSome(identityRes) && identityRes.value.response.ok) {
+      const origins = identityRes.value.payload?.origins;
+      const apiOrigin =
+        origins && typeof origins === "object" && !Array.isArray(origins)
+          ? safeOAuthUrl((origins as Record<string, unknown>).api, requireHttps)
+          : undefined;
+      if (apiOrigin) {
+        resource = `${new URL(apiOrigin).origin}/api`;
       }
     }
+    collectOrigin(protectedSet, resource, requireHttps);
 
     return {
       supported: true,
@@ -204,6 +266,7 @@ export const discoverOAuth = (
       tokenEndpoint,
       ...(revocationEndpoint ? { revocationEndpoint } : {}),
       resource,
+      protectedOrigins: Array.from(protectedSet),
     } satisfies OAuthDiscovery;
   });
 

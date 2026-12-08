@@ -98,6 +98,7 @@ export const OAuthDiscovery = Schema.Struct({
   tokenEndpoint: Schema.optionalKey(Schema.String),
   revocationEndpoint: Schema.optionalKey(Schema.String),
   resource: Schema.optionalKey(Schema.String),
+  protectedOrigins: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type OAuthDiscovery = typeof OAuthDiscovery.Type;
 

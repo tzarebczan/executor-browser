@@ -751,9 +751,39 @@ export const BrowserChannelLive = Layer.effect(
           typeof payload.connection === "string" && payload.connection
             ? payload.connection
             : identity.connectionName;
-        if (assignedConnection && assignedConnection !== settings.connectionName) {
+        const declaredProtected = Array.isArray(payload.protectedOrigins)
+          ? Array.from(
+              new Set(
+                payload.protectedOrigins
+                  .filter((item): item is string => typeof item === "string")
+                  .map((item) => originOf(item))
+                  .filter((item) => item.length > 0),
+              ),
+            ).slice(0, 16)
+          : [];
+        const mergedProtected =
+          declaredProtected.length > 0
+            ? Array.from(
+                new Set([
+                  ...settings.protectedExecutorOrigins,
+                  ...declaredProtected,
+                  ...(boundOrigin ? [boundOrigin] : []),
+                ]),
+              ).slice(0, 16)
+            : settings.protectedExecutorOrigins;
+        const protectedChanged =
+          mergedProtected.length !== settings.protectedExecutorOrigins.length ||
+          mergedProtected.some(
+            (value, index) => value !== settings.protectedExecutorOrigins[index],
+          );
+        const connectionChanged =
+          Boolean(assignedConnection) && assignedConnection !== settings.connectionName;
+        if (connectionChanged || protectedChanged) {
           yield* settingsStore
-            .setSettingsIfGeneration(boundCredentialGen, { connectionName: assignedConnection })
+            .setSettingsIfGeneration(boundCredentialGen, {
+              ...(connectionChanged ? { connectionName: assignedConnection } : {}),
+              ...(protectedChanged ? { protectedExecutorOrigins: mergedProtected } : {}),
+            })
             .pipe(Effect.ignore);
         }
 

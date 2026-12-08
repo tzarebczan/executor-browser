@@ -34,6 +34,7 @@ export const ExtensionSettings = Schema.Struct({
   connectionLabel: Schema.String,
   connectionName: Schema.String,
   knownExecutorUrls: Schema.Array(Schema.String),
+  protectedExecutorOrigins: Schema.Array(Schema.String),
   accessMode: AccessMode,
   allowedHosts: Schema.Array(Schema.String),
   advancedMode: Schema.Boolean,
@@ -57,6 +58,7 @@ export const RedactedSettings = Schema.Struct({
   connectionLabel: Schema.String,
   connectionName: Schema.String,
   knownExecutorUrls: Schema.Array(Schema.String),
+  protectedExecutorOrigins: Schema.Array(Schema.String),
   accessMode: AccessMode,
   allowedHosts: Schema.Array(Schema.String),
   advancedMode: Schema.Boolean,
@@ -90,6 +92,7 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   connectionLabel: "",
   connectionName: "",
   knownExecutorUrls: [],
+  protectedExecutorOrigins: [],
   ...ACCESS_DEFAULTS,
 });
 
@@ -171,6 +174,7 @@ export const redactSettings = (settings: ExtensionSettings): RedactedSettings =>
     connectionLabel: settings.connectionLabel,
     connectionName: settings.connectionName,
     knownExecutorUrls: settings.knownExecutorUrls,
+    protectedExecutorOrigins: settings.protectedExecutorOrigins,
     accessMode: settings.accessMode,
     allowedHosts: settings.allowedHosts,
     advancedMode: settings.advancedMode,

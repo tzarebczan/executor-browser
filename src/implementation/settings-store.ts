@@ -44,6 +44,16 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
   const known = Array.isArray(raw.knownExecutorUrls)
     ? raw.knownExecutorUrls.filter((item): item is string => typeof item === "string")
     : SETTINGS_DEFAULTS.knownExecutorUrls;
+  const protectedOrigins = Array.isArray(raw.protectedExecutorOrigins)
+    ? Array.from(
+        new Set(
+          raw.protectedExecutorOrigins
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => originOf(item))
+            .filter((item) => item.length > 0),
+        ),
+      ).slice(0, 16)
+    : SETTINGS_DEFAULTS.protectedExecutorOrigins;
   const executorApiKey =
     typeof raw.executorApiKey === "string" ? raw.executorApiKey : SETTINGS_DEFAULTS.executorApiKey;
   const oauthAccessToken =
@@ -124,6 +134,7 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
         ? raw.connectionName
         : SETTINGS_DEFAULTS.connectionName,
     knownExecutorUrls: known,
+    protectedExecutorOrigins: protectedOrigins,
     accessMode: normalizeAccessMode(raw.accessMode ?? SETTINGS_DEFAULTS.accessMode),
     fullAccess: normalizeFullAccess(raw.fullAccess ?? SETTINGS_DEFAULTS.fullAccess),
     allowedHosts: normalizeHosts(raw.allowedHosts ?? SETTINGS_DEFAULTS.allowedHosts),

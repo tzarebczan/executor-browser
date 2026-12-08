@@ -59,6 +59,7 @@ import {
 } from "../implementation/discovery.ts";
 import {
   discoverOAuth,
+  discoverProtectedOrigins,
   pollDeviceTokenOnce,
   revokeOAuthToken,
   startDeviceAuthorization,
@@ -277,6 +278,25 @@ const onUseState = (event: UseStateEvent) =>
     );
     yield* Ref.set(indicatorFiberRef, fiber);
   });
+
+const rememberProtectedOrigins = (origins: readonly string[] | undefined, replace = false) =>
+  Effect.gen(function* () {
+    if (!origins || origins.length === 0) return;
+    const settingsStore = yield* SettingsStore;
+    const settings = yield* settingsStore.getSettings();
+    const cleaned = origins.map((item) => originOf(item)).filter((item) => item.length > 0);
+    if (cleaned.length === 0) return;
+    const next = Array.from(
+      new Set(replace ? cleaned : [...settings.protectedExecutorOrigins, ...cleaned]),
+    ).slice(0, 16);
+    if (
+      next.length === settings.protectedExecutorOrigins.length &&
+      next.every((value, index) => value === settings.protectedExecutorOrigins[index])
+    ) {
+      return;
+    }
+    yield* settingsStore.setSettings({ protectedExecutorOrigins: next });
+  }).pipe(Effect.ignore);
 
 const rememberExecutorUrl = (url: string | undefined) =>
   Effect.gen(function* () {
@@ -873,6 +893,7 @@ const handleRequest = (request: RuntimeRequest) =>
 
           const patch = {
             ...(executorUrl !== undefined ? { executorUrl } : {}),
+            ...(originChanged ? { protectedExecutorOrigins: [] as string[] } : {}),
             ...(executorApiKey !== undefined
               ? {
                   executorApiKey,
@@ -899,6 +920,12 @@ const handleRequest = (request: RuntimeRequest) =>
               : {}),
           };
           const next = yield* settingsStore.setSettings(patch);
+          if (nextUrl) {
+            const discovered = yield* discoverProtectedOrigins(nextUrl).pipe(
+              Effect.catch(() => Effect.succeed([] as readonly string[])),
+            );
+            yield* rememberProtectedOrigins(discovered, originChanged);
+          }
           yield* setReadyIndicators;
           return { ok: true as const, hasApiKey: next.executorApiKey.length > 0 };
         }),
@@ -949,6 +976,7 @@ const handleRequest = (request: RuntimeRequest) =>
           }
           const { started } = start;
           yield* rememberExecutorUrl(targetUrl);
+          yield* rememberProtectedOrigins(discovery.protectedOrigins, true);
           if ((yield* Ref.get(deviceSignInGenRef)) !== generation) {
             return { ok: false as const, error: "Sign-in was cancelled." };
           }
@@ -1036,7 +1064,10 @@ const handleRequest = (request: RuntimeRequest) =>
               active?.id != null &&
               !alreadyGrouped &&
               isAllowedPageUrl(active.url) &&
-              !isExecutorOrigin(active.url, settings.executorUrl, settings.knownExecutorUrls)
+              !isExecutorOrigin(active.url, settings.executorUrl, [
+                ...settings.knownExecutorUrls,
+                ...settings.protectedExecutorOrigins,
+              ])
             ) {
               const solePlaceholderId =
                 existingAgentTabs.length === 1 &&

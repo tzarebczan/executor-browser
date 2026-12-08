@@ -358,4 +358,54 @@ describe("access-policy", () => {
       }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
     },
   );
+
+  it.effect(
+    "blocks already-open Cloud dashboard tabs in All-tabs mode when connected via api.executor.sh",
+    () => {
+      const store: Record<string, unknown> = {
+        settings: {
+          accessMode: "full",
+          fullAccess: "always",
+          executorUrl: "https://api.executor.sh",
+          protectedExecutorOrigins: [
+            "https://api.executor.sh",
+            "https://app.executor.sh",
+            "https://executor.sh",
+            "https://signin.executor.sh",
+          ],
+          sessionMinutes: 30,
+        },
+      };
+      return Effect.gen(function* () {
+        const dashboardExit = yield* Effect.exit(
+          assertToolAccess({
+            tool: "snapshot",
+            groupId: 4,
+            tab: { id: 10, groupId: -1, url: "https://app.executor.sh/org/acme/browsers" },
+          }),
+        );
+        expect(Exit.isFailure(dashboardExit)).toBe(true);
+        if (Exit.isFailure(dashboardExit)) {
+          expect((Cause.squash(dashboardExit.cause) as BrowserAccessError).code).toBe(
+            ACCESS_CODES.hostNotAllowed,
+          );
+        }
+
+        const edgeExit = yield* Effect.exit(
+          assertToolAccess({
+            tool: "snapshot",
+            groupId: 4,
+            tab: { id: 11, groupId: -1, url: "https://executor.sh/org/acme/settings" },
+          }),
+        );
+        expect(Exit.isFailure(edgeExit)).toBe(true);
+
+        yield* assertToolAccess({
+          tool: "snapshot",
+          groupId: 4,
+          tab: { id: 12, groupId: -1, url: "https://docs.example.com" },
+        });
+      }).pipe(Effect.provide(makeMemoryStorageLayer(store)));
+    },
+  );
 });

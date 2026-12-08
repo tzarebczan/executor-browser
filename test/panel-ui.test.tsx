@@ -31,6 +31,7 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
       connectionLabel: "",
       connectionName: "desktop",
       knownExecutorUrls: ["https://executor.example:8445"],
+      protectedExecutorOrigins: ["https://executor.example:8445"],
       accessMode: "limited",
       allowedHosts: [],
       advancedMode: false,
