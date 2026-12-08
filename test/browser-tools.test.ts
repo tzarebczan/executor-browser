@@ -387,6 +387,9 @@ describe("browser-tools", () => {
               },
             ];
           }
+          (globalThis as unknown as { location: unknown }).location = {
+            href: "https://example.test",
+          };
           (globalThis as unknown as { document: unknown }).document = {
             querySelector(selector: string) {
               clickedSelector = selector;
@@ -566,5 +569,68 @@ describe("browser-tools", () => {
     expect(result.navigated).toBe(true);
     expect(result.url).toBe("restricted://bank.test");
     expect(String(result.url)).not.toContain("TOPSECRET");
+  });
+
+  test("tabs.list filters out Executor dashboard tabs", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      executorUrl: "https://executor.internal:8445",
+      accessMode: "full",
+      fullAccess: "always",
+    };
+    state.tabs = new Map([
+      [1, { id: 1, groupId: 11, windowId: 1, url: "https://example.test/page", active: true }],
+      [
+        2,
+        {
+          id: 2,
+          groupId: 11,
+          windowId: 1,
+          url: "https://executor.internal:8445/org/acme/browsers",
+          title: "Browsers — Executor",
+          active: false,
+        },
+      ],
+    ]);
+    const result = await runTool("tabs.list", {});
+    expect(result.ok).toBe(true);
+    const tabs = result.tabs as Array<{ id: number; url: string }>;
+    expect(tabs.map((tab) => tab.id)).toEqual([1]);
+  });
+
+  test("click refuses to act inside an iframe pointing at the Executor origin", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      executorUrl: "http://127.0.0.1:4788",
+      accessMode: "limited",
+      allowedHosts: [],
+    };
+    let clicked = false;
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "http://localhost:4788/org/acme/approvals",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        querySelector() {
+          clicked = true;
+          return {
+            tagName: "BUTTON",
+            innerText: "Approve",
+            scrollIntoView() {},
+            focus() {},
+            click() {},
+          };
+        },
+        elementFromPoint() {
+          return null;
+        },
+      };
+      return [{ result: func(...args) }];
+    };
+
+    const result = await runTool("click", { tabId: 1, frameId: 2, selector: "button" });
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/restricted frame/i);
+    expect(clicked).toBe(false);
   });
 });

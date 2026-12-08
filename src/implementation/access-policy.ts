@@ -116,6 +116,11 @@ export const getAccessState = Effect.gen(function* () {
         (item): item is string => typeof item === "string" && item.trim().length > 0,
       )
     : undefined;
+  const credentialGeneration =
+    typeof storedSettings.credentialGeneration === "number" &&
+    Number.isFinite(storedSettings.credentialGeneration)
+      ? storedSettings.credentialGeneration
+      : undefined;
   const settings: AccessSettings = {
     accessMode: normalizeAccessMode(storedSettings.accessMode ?? ACCESS_DEFAULTS.accessMode),
     fullAccess: normalizeFullAccess(storedSettings.fullAccess ?? ACCESS_DEFAULTS.fullAccess),
@@ -128,6 +133,7 @@ export const getAccessState = Effect.gen(function* () {
     ),
     ...(executorUrl ? { executorUrl } : {}),
     ...(knownExecutorUrls && knownExecutorUrls.length > 0 ? { knownExecutorUrls } : {}),
+    ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
   };
 
   let session = asControlSession(stored[SESSION_KEY]);
@@ -189,6 +195,37 @@ function sameOriginOrLoopbackAlias(candidate: URL, blocked: URL): boolean {
   const blockedHost = normalizeHostname(blocked.hostname);
   if (candHost === blockedHost) return true;
   return isLoopbackHost(candHost) && isLoopbackHost(blockedHost);
+}
+
+export interface BlockedOriginDescriptor {
+  readonly protocol: string;
+  readonly host: string;
+  readonly port: string;
+  readonly loopback: boolean;
+}
+
+export function blockedOriginDescriptors(
+  executorUrl: string | undefined,
+  knownExecutorUrls?: readonly string[],
+): readonly BlockedOriginDescriptor[] {
+  const result: BlockedOriginDescriptor[] = [];
+  const targets = [...(executorUrl ? [executorUrl] : []), ...(knownExecutorUrls ?? [])];
+  for (const target of targets) {
+    if (!target) continue;
+    try {
+      const parsed = new URL(target);
+      const host = normalizeHostname(parsed.hostname);
+      result.push({
+        protocol: parsed.protocol,
+        host,
+        port: effectivePort(parsed),
+        loopback: isLoopbackHost(host),
+      });
+    } catch {
+      continue;
+    }
+  }
+  return result;
 }
 
 export function isExecutorOrigin(

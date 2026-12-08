@@ -7,12 +7,14 @@ import {
   accessAdvertisement,
   accessHostLabel,
   assertToolAccess,
+  blockedOriginDescriptors,
   endControlSession,
   getAccessState,
   hostAllowed,
   isAllowedPageUrl,
   isExecutorOrigin,
   reachesAllTabs,
+  type BlockedOriginDescriptor,
 } from "./access-policy.ts";
 import { CdpTools } from "./cdp-tools.ts";
 import { redactUrl } from "./redact.ts";
@@ -306,6 +308,12 @@ export const BrowserToolsLive = Layer.effect(
         const restrictFrames =
           accessState.settings.accessMode === "limited" &&
           accessState.settings.allowedHosts.length > 0;
+        const blocked = blockedOriginDescriptors(
+          accessState.settings.executorUrl,
+          accessState.settings.knownExecutorUrls,
+        );
+        const frameAllowedHosts =
+          accessState.settings.accessMode === "limited" ? accessState.settings.allowedHosts : [];
         const frames = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
@@ -314,9 +322,47 @@ export const BrowserToolsLive = Layer.effect(
                 {
                   max: Math.min(1000, Math.max(1, Number(options.maxNodes) || 200)),
                   includeHidden: Boolean(options.includeHidden),
+                  blocked,
+                  allowedHosts: frameAllowedHosts,
                 },
               ],
-              func: (opts: { max: number; includeHidden: boolean }) => {
+              func: (opts: {
+                max: number;
+                includeHidden: boolean;
+                blocked: readonly BlockedOriginDescriptor[];
+                allowedHosts: readonly string[];
+              }) => {
+                try {
+                  const parsed = new URL(location.href);
+                  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+                  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  if (
+                    host === "chromewebstore.google.com" ||
+                    (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                  ) {
+                    return null;
+                  }
+                  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                  const loopback =
+                    host === "localhost" ||
+                    host === "::1" ||
+                    host === "[::1]" ||
+                    /^127(?:\.\d{1,3}){3}$/.test(host);
+                  for (const item of opts.blocked) {
+                    if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                    if (host === item.host || (loopback && item.loopback)) return null;
+                  }
+                  if (
+                    opts.allowedHosts.length > 0 &&
+                    !opts.allowedHosts.some(
+                      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                    )
+                  ) {
+                    return null;
+                  }
+                } catch {
+                  return null;
+                }
                 const max = opts.max;
                 const nodes: SnapshotNode[] = [];
                 const selectorFor = (el: Element): string => {
@@ -446,6 +492,12 @@ export const BrowserToolsLive = Layer.effect(
         if (clickRestrictFrames && frameId != null && frameId !== 0) {
           frameId = undefined;
         }
+        const clickBlocked = blockedOriginDescriptors(
+          clickAccess.settings.executorUrl,
+          clickAccess.settings.knownExecutorUrls,
+        );
+        const clickAllowedHosts =
+          clickAccess.settings.accessMode === "limited" ? clickAccess.settings.allowedHosts : [];
         const { value: execResults, navigated } = yield* withNavigationWatch(
           tab.id,
           Effect.tryPromise({
@@ -453,12 +505,60 @@ export const BrowserToolsLive = Layer.effect(
               chrome.scripting.executeScript({
                 target:
                   frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
-                args: [{ x, y, selector }],
+                args: [
+                  {
+                    x,
+                    y,
+                    selector,
+                    blocked: clickBlocked,
+                    allowedHosts: clickAllowedHosts,
+                  },
+                ],
                 func: (opts: {
                   x?: number | undefined;
                   y?: number | undefined;
                   selector?: string | undefined;
+                  blocked: readonly BlockedOriginDescriptor[];
+                  allowedHosts: readonly string[];
                 }) => {
+                  try {
+                    const parsed = new URL(location.href);
+                    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                      return {
+                        ok: false,
+                        error: "Cannot run browser tools in a restricted frame.",
+                      };
+                    }
+                    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                    const loopback =
+                      host === "localhost" ||
+                      host === "::1" ||
+                      host === "[::1]" ||
+                      /^127(?:\.\d{1,3}){3}$/.test(host);
+                    for (const item of opts.blocked) {
+                      if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                      if (host === item.host || (loopback && item.loopback)) {
+                        return {
+                          ok: false,
+                          error: "Cannot run browser tools in a restricted frame.",
+                        };
+                      }
+                    }
+                    if (
+                      opts.allowedHosts.length > 0 &&
+                      !opts.allowedHosts.some(
+                        (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                      )
+                    ) {
+                      return {
+                        ok: false,
+                        error: "Frame host is outside the configured allowlist.",
+                      };
+                    }
+                  } catch {
+                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                  }
                   let el: Element | null = null;
                   if (opts.selector) el = document.querySelector(opts.selector);
                   if (!el && opts.x != null && opts.y != null) {
@@ -752,6 +852,11 @@ export const BrowserToolsLive = Layer.effect(
           if (tab.id == null) return false;
           if (!/^https?:/i.test(String(tab.url ?? ""))) return false;
           if (
+            isExecutorOrigin(tab.url, state.settings.executorUrl, state.settings.knownExecutorUrls)
+          ) {
+            return false;
+          }
+          if (
             state.settings.accessMode === "limited" &&
             !hostAllowed(tab.url, state.settings.allowedHosts)
           ) {
@@ -801,13 +906,56 @@ export const BrowserToolsLive = Layer.effect(
         const frameId = actionRestrictFrames && rawFrameId !== 0 ? undefined : rawFrameId;
         const scriptTarget =
           frameId == null ? { tabId: tab.id } : { tabId: tab.id, frameIds: [frameId] };
+        const actionBlocked = blockedOriginDescriptors(
+          actionAccess.settings.executorUrl,
+          actionAccess.settings.knownExecutorUrls,
+        );
+        const actionAllowedHosts =
+          actionAccess.settings.accessMode === "limited" ? actionAccess.settings.allowedHosts : [];
         const shouldWatchNav = action === "press" || action === "dblclick";
         const runScript = Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
               target: scriptTarget,
-              args: [action, target],
-              func: (kind: string, opts: Record<string, unknown>) => {
+              args: [action, target, actionBlocked, actionAllowedHosts],
+              func: (
+                kind: string,
+                opts: Record<string, unknown>,
+                blocked: readonly BlockedOriginDescriptor[],
+                allowedHosts: readonly string[],
+              ) => {
+                try {
+                  const parsed = new URL(location.href);
+                  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                  }
+                  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                  const loopback =
+                    host === "localhost" ||
+                    host === "::1" ||
+                    host === "[::1]" ||
+                    /^127(?:\.\d{1,3}){3}$/.test(host);
+                  for (const item of blocked) {
+                    if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                    if (host === item.host || (loopback && item.loopback)) {
+                      return {
+                        ok: false,
+                        error: "Cannot run browser tools in a restricted frame.",
+                      };
+                    }
+                  }
+                  if (
+                    allowedHosts.length > 0 &&
+                    !allowedHosts.some(
+                      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                    )
+                  ) {
+                    return { ok: false, error: "Frame host is outside the configured allowlist." };
+                  }
+                } catch {
+                  return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                }
                 let el: Element | null =
                   typeof opts.selector === "string" ? document.querySelector(opts.selector) : null;
                 if (!el && typeof opts.x === "number" && typeof opts.y === "number") {
@@ -1033,6 +1181,7 @@ export const BrowserToolsLive = Layer.effect(
         const scope = {
           origin: tabOrigin,
           sessionId: access.session?.id ?? null,
+          credentialGeneration: access.settings.credentialGeneration,
           expiresAt:
             access.settings.cdpMode === "session" ||
             (access.settings.accessMode === "full" && access.settings.fullAccess === "session")

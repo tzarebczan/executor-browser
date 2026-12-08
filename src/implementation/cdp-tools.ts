@@ -41,6 +41,7 @@ export interface CdpAccessScope {
   readonly origin?: string | undefined;
   readonly sessionId?: string | null | undefined;
   readonly expiresAt?: number | null | undefined;
+  readonly credentialGeneration?: number | undefined;
 }
 
 export class CdpTools extends Context.Service<
@@ -173,6 +174,7 @@ export const CdpToolsLive = Layer.effect(
         if (
           existing.origin !== scope.origin ||
           existing.sessionId !== scope.sessionId ||
+          existing.credentialGeneration !== scope.credentialGeneration ||
           (existing.expiresAt != null && Date.now() > existing.expiresAt)
         ) {
           clearBuffers(tabId);

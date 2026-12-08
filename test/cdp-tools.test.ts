@@ -179,4 +179,41 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("purges prior buffers when credentialGeneration changes on an attached tab", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        yield* cdp.runCdpTool(
+          "console.list",
+          6,
+          {},
+          {
+            origin: "https://one.example",
+            sessionId: "s1",
+            credentialGeneration: 1,
+            expiresAt: null,
+          },
+        );
+        emitEvent(6, "Runtime.consoleAPICalled", {
+          type: "log",
+          args: [{ value: "account one secret" }],
+          timestamp: 1,
+        });
+
+        const afterSwitch = yield* cdp.runCdpTool(
+          "console.list",
+          6,
+          {},
+          {
+            origin: "https://one.example",
+            sessionId: "s1",
+            credentialGeneration: 2,
+            expiresAt: null,
+          },
+        );
+        expect((afterSwitch.messages as unknown[]).length).toBe(0);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

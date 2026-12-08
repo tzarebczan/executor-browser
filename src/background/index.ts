@@ -308,23 +308,25 @@ const detectionCandidates = (fromCaller: readonly string[]) =>
     return [...typed, ...saved, ...settings.knownExecutorUrls, ...fromTabs, ...localCandidates()];
   });
 
-const startChannel = Effect.gen(function* () {
-  const channel = yield* BrowserChannel;
-  const action = yield* ChromeAction;
-  const settingsStore = yield* SettingsStore;
-  const tools = yield* BrowserTools;
-  const indicatorEnv = Layer.mergeAll(
-    Layer.succeed(ChromeAction, action),
-    Layer.succeed(SettingsStore, settingsStore),
-    Layer.succeed(BrowserTools, tools),
-    Layer.succeed(BrowserChannel, channel),
-  );
-  const status = yield* channel.start((event) =>
-    onUseState(event).pipe(Effect.provide(indicatorEnv)),
-  );
-  yield* setReadyIndicators;
-  return status;
-});
+const startChannel = (reason: "auto" | "manual" = "manual") =>
+  Effect.gen(function* () {
+    const channel = yield* BrowserChannel;
+    const action = yield* ChromeAction;
+    const settingsStore = yield* SettingsStore;
+    const tools = yield* BrowserTools;
+    const indicatorEnv = Layer.mergeAll(
+      Layer.succeed(ChromeAction, action),
+      Layer.succeed(SettingsStore, settingsStore),
+      Layer.succeed(BrowserTools, tools),
+      Layer.succeed(BrowserChannel, channel),
+    );
+    const status = yield* channel.start(
+      (event) => onUseState(event).pipe(Effect.provide(indicatorEnv)),
+      { reason },
+    );
+    yield* setReadyIndicators;
+    return status;
+  });
 
 const probeBearer = (executorUrl: string, bearer: string) =>
   Effect.gen(function* () {
@@ -510,7 +512,7 @@ const verifyExecutorAuth = Effect.gen(function* () {
             method === "oauth" ? "Signed in with Executor" : "API key verified with Executor",
         })
         .pipe(Effect.ignore);
-      yield* startChannel;
+      yield* startChannel("manual");
     }
   }
   return verdict;
@@ -603,7 +605,9 @@ const runDevicePollFiber = (
           }
 
           const previous = yield* settingsStore.getSettings();
+          const tools = yield* BrowserTools;
           yield* channel.stop({ notifyServer: true });
+          yield* tools.detachAll();
           if (activeAuthMethod(previous) === "oauth") {
             yield* revokeOAuthToken(previous).pipe(Effect.ignore);
           }
@@ -637,7 +641,7 @@ const runDevicePollFiber = (
             .pipe(Effect.ignore);
           yield* Ref.set(deviceSignInRef, null);
           yield* writeSessionDeviceSignIn(null);
-          yield* startChannel;
+          yield* startChannel("manual");
         }),
       ).pipe(
         Effect.ensuring(
@@ -735,7 +739,7 @@ const handleRequest = (request: RuntimeRequest) =>
             const currentStatus = yield* channel.getStatus();
             if (currentStatus.mode === "reverse" || currentStatus.running) {
               yield* channel.stop({ notifyServer: true });
-              yield* startChannel;
+              yield* startChannel("manual");
             }
           } else if (accessChanged) {
             yield* channel.refreshAdvertisedAccess();
@@ -749,6 +753,7 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
           const channel = yield* BrowserChannel;
+          const tools = yield* BrowserTools;
           const beforeCancel = yield* settingsStore.getSettings();
           const hasNewKey = executorApiKey !== undefined && executorApiKey.length > 0;
           const tentativeUrl = executorUrl !== undefined ? executorUrl : beforeCancel.executorUrl;
@@ -778,6 +783,7 @@ const handleRequest = (request: RuntimeRequest) =>
           } else {
             if (hasNewKey || clearingApiKey) {
               yield* channel.stop({ notifyServer: true });
+              yield* tools.detachAll();
             }
             if (hasNewKey && activeAuthMethod(current) === "oauth") {
               yield* revokeOAuthToken(current).pipe(Effect.ignore);
@@ -862,6 +868,9 @@ const handleRequest = (request: RuntimeRequest) =>
           }
           const { started } = start;
           yield* rememberExecutorUrl(targetUrl);
+          if ((yield* Ref.get(deviceSignInGenRef)) !== generation) {
+            return { ok: false as const, error: "Sign-in was cancelled." };
+          }
 
           const pendingState: DeviceSignInState = {
             status: "pending",
@@ -875,6 +884,10 @@ const handleRequest = (request: RuntimeRequest) =>
           };
           yield* Ref.set(deviceSignInRef, pendingState);
           yield* writeSessionDeviceSignIn({ targetUrl, started, state: pendingState });
+          if ((yield* Ref.get(deviceSignInGenRef)) !== generation) {
+            yield* writeSessionDeviceSignIn(null);
+            return { ok: false as const, error: "Sign-in was cancelled." };
+          }
 
           const approvalUrl = started.verificationUriComplete ?? started.verificationUri;
           yield* Effect.tryPromise({
@@ -1037,7 +1050,7 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
             now - progressAt > STALE_POLL_WATCHDOG_MS;
           if (stalePoll) {
             yield* channel.stop({ notifyServer: false });
-            yield* startChannel;
+            yield* startChannel("auto");
             return;
           }
           if (
@@ -1046,7 +1059,7 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
             status.mode === "error" ||
             status.mode === "unsupported"
           ) {
-            yield* startChannel;
+            yield* startChannel("auto");
             return;
           }
         }
@@ -1103,7 +1116,7 @@ appRuntime
         activeAuthMethod(settings) !== "none" &&
         settings.authRejectedGeneration !== settings.credentialGeneration
       ) {
-        yield* startChannel;
+        yield* startChannel("auto");
       } else {
         yield* setReadyIndicators;
       }

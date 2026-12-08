@@ -576,6 +576,89 @@ describe("channel", () => {
     expect(toolExecutionTimeoutMs("tools.browser.user.desktop.open", {})).toBe(115_000);
   });
 
+  test("410 on auto session open marks credential rejected and stops without retrying", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "http://exec:4400",
+        executorApiKey: "exp_test",
+        credentialGeneration: 2,
+      },
+    };
+    const seenReasons: Array<unknown> = [];
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      if (method === "POST" && url.endsWith("/session")) {
+        const body = JSON.parse(String(init.body)) as { reason?: unknown };
+        seenReasons.push(body.reason);
+        return new Response(
+          JSON.stringify({
+            code: "session_disconnected",
+            error: "Disconnected from Executor dashboard.",
+          }),
+          { status: 410, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const status = yield* channel.start(undefined, { reason: "auto" });
+        expect(seenReasons).toEqual(["auto"]);
+        expect(status.running).toBe(false);
+        expect(status.mode).toBe("idle");
+        expect(status.authRejected).toBe(true);
+        expect(status.lastError).toBe("Disconnected from Executor dashboard.");
+        const persisted = yield* (yield* SettingsStore).getSettings();
+        expect(persisted.authRejectedGeneration).toBe(2);
+        expect(persisted.disconnectReason).toBe("Disconnected from Executor dashboard.");
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("temporary 503 during forced refresh on 401 does not permanently reject credentials", async () => {
+    const store: Record<string, unknown> = {
+      settings: {
+        executorUrl: "https://executor.example",
+        credentialOrigin: "https://executor.example",
+        credentialGeneration: 5,
+        authMethod: "oauth",
+        oauthAccessToken: "at_live",
+        oauthRefreshToken: "rt_live",
+        oauthExpiresAt: Date.now() + 300_000,
+        oauthClientId: "cli_1",
+        oauthTokenEndpoint: "https://executor.example/api/auth/oauth2/token",
+      },
+    };
+    let tokenCalls = 0;
+
+    const layer = makeChannelLayer(store, (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url.endsWith("/token")) {
+        tokenCalls += 1;
+        return new Response("upstream unavailable", { status: 503 });
+      }
+      if (method === "POST" && url.endsWith("/session")) {
+        return new Response("unauthorized", { status: 401 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        const status = yield* channel.start();
+        expect(tokenCalls).toBe(1);
+        expect(status.running).toBe(false);
+        expect(status.authRejected).toBeUndefined();
+        const persisted = yield* (yield* SettingsStore).getSettings();
+        expect(persisted.authRejectedGeneration).toBe(-1);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   test("404 reopen preserves 403 error instead of overwriting with generic session-ended message", async () => {
     const store: Record<string, unknown> = {
       settings: {

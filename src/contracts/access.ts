@@ -40,6 +40,7 @@ export const AccessSettings = Schema.Struct({
   sessionMinutes: Schema.Number,
   executorUrl: Schema.optionalKey(Schema.String),
   knownExecutorUrls: Schema.optionalKey(Schema.Array(Schema.String)),
+  credentialGeneration: Schema.optionalKey(Schema.Number),
 });
 export type AccessSettings = typeof AccessSettings.Type;
 

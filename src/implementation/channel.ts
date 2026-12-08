@@ -225,7 +225,10 @@ export class BrowserChannel extends Context.Service<
   BrowserChannel,
   {
     readonly getStatus: () => Effect.Effect<ChannelStatus>;
-    readonly start: (onUseState?: UseStateListener) => Effect.Effect<ChannelStatus>;
+    readonly start: (
+      onUseState?: UseStateListener,
+      options?: { readonly reason?: "auto" | "manual" },
+    ) => Effect.Effect<ChannelStatus>;
     readonly stop: (options?: { readonly notifyServer?: boolean }) => Effect.Effect<void>;
     readonly refreshAdvertisedAccess: () => Effect.Effect<boolean>;
     readonly ensureFreshSettings: (force?: boolean) => Effect.Effect<FreshSettingsOutcome>;
@@ -511,6 +514,7 @@ export const BrowserChannelLive = Layer.effect(
       initialSettings: ExtensionSettings,
       boundOrigin: string,
       boundCredentialGen: number,
+      reason: "auto" | "manual" = "manual",
     ): Effect.Effect<
       | { readonly ok: true; readonly sessionId: string }
       | { readonly ok: false; readonly retryable: boolean }
@@ -533,6 +537,7 @@ export const BrowserChannelLive = Layer.effect(
               body: JSON.stringify({
                 kind: "chrome-extension",
                 transport: BRIDGE_TRANSPORT,
+                reason,
                 client: identity.client,
                 capabilities: { ...BROWSER_TOOLS_META, access },
                 connection: identity.connection,
@@ -588,9 +593,37 @@ export const BrowserChannelLive = Layer.effect(
                 : state,
             );
             return { ok: false as const, retryable: false };
+          } else if (!retried.ok) {
+            yield* Ref.update(stateRef, (state): ChannelState =>
+              state.generation === generation
+                ? { ...state, running: false, mode: "error", lastError: retried.error }
+                : state,
+            );
+            return { ok: false as const, retryable: true };
           }
         }
         const advertised = JSON.stringify(access);
+
+        if (response.status === 410) {
+          const { error } = parseBridgeError(text);
+          const message = error || "Disconnected from Executor dashboard.";
+          yield* markAuthRejected(boundCredentialGen, message);
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  sessionId: null,
+                  mode: "idle",
+                  authRejected: true,
+                  advertisedAccess: advertised,
+                  lastError: message,
+                }
+              : state,
+          );
+          yield* settingsStore.pushActivity({ kind: "bridge", message }).pipe(Effect.ignore);
+          return { ok: false as const, retryable: false };
+        }
 
         if (response.status === 404 || response.status === 501) {
           yield* Ref.update(stateRef, (state): ChannelState =>
@@ -867,6 +900,16 @@ export const BrowserChannelLive = Layer.effect(
                   );
                   return "break" as const;
                 }
+                refreshedFor401 = false;
+                yield* Ref.update(stateRef, (state) =>
+                  state.generation === generation
+                    ? { ...state, lastError: retryRefresh.error }
+                    : state,
+                );
+                const sleepMs = refreshBackoffMs;
+                refreshBackoffMs = Math.min(refreshBackoffMs * 2, REFRESH_BACKOFF_MAX_MS);
+                yield* Effect.sleep(Duration.millis(sleepMs));
+                return "continue" as const;
               }
               yield* markAuthRejected(boundCredentialGen);
               yield* Ref.update(stateRef, (state): ChannelState =>
@@ -932,6 +975,7 @@ export const BrowserChannelLive = Layer.effect(
                     latest.settings,
                     boundOrigin,
                     boundCredentialGen,
+                    "auto",
                   );
                   if (reopened.ok) {
                     pollSessionId = reopened.sessionId;
@@ -1139,7 +1183,10 @@ export const BrowserChannelLive = Layer.effect(
         }
       });
 
-    const start = (onUseState?: UseStateListener) =>
+    const start = (
+      onUseState?: UseStateListener,
+      options?: { readonly reason?: "auto" | "manual" },
+    ) =>
       Effect.gen(function* () {
         const existing = yield* Ref.get(stateRef);
         if (existing.running) return toPublicStatus(existing);
@@ -1192,6 +1239,7 @@ export const BrowserChannelLive = Layer.effect(
           initialSettings,
           boundOrigin,
           boundCredentialGen,
+          options?.reason ?? "manual",
         );
         if (opened.ok) {
           const fiber = yield* Effect.forkDetach(

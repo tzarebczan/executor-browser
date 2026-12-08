@@ -519,10 +519,10 @@ export function PanelApp({
   };
 
   const handleCopyAgentInfo = async () => {
-    if (!displayAddress || !mcpEndpoint || !connection) return;
+    if (!mcpEndpoint || !connection) return;
     try {
       await navigator.clipboard.writeText(
-        `Call this browser at ${mcpEndpoint} with connection "${connection}". Its name is ${displayAddress}.`,
+        `Use the Executor Browser MCP at ${mcpEndpoint} with connection "${connection}" (for example: tabs.list with {"connection": "${connection}"}).`,
       );
       setCopyState("copied");
     } catch {
