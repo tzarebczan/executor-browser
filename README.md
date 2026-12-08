@@ -39,11 +39,11 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **One status screen, always live.** Shows the connection name, live status, active agent call, and group tab count (or `All Chrome tabs`), updating automatically on storage, tab, and focus changes.
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`), or leave either setting always on (with a warning if both are always on).
 - **Transparent agent details & activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
-- **Multi-browser support.** The first unlabeled Chrome stays `desktop`. Additional browsers (Brave, Edge, or another Chrome profile) get distinct connection names, or you can set a custom **Browser label** in Options (reconnects live when changed) and customize the Chrome **Tab group title**.
+- **Multi-browser support.** Each browser gets a platform-and-browser connection name by default (for example `linux-chrome`, `mac-chrome`, or `win-edge`). You can rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
 ## Calling this browser from agents
 
-Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `click`, `type`, `screenshot`, `evaluate`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"desktop"` or `"work"`), not the dotted display address:
+Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `click`, `type`, `screenshot`, `evaluate`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"linux-chrome"` or `"work"`), not the dotted display address:
 
 ```json
 {
@@ -53,7 +53,7 @@ Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp`
   "params": {
     "name": "navigate",
     "arguments": {
-      "connection": "desktop",
+      "connection": "linux-chrome",
       "url": "https://example.com"
     }
   }
@@ -87,7 +87,7 @@ bun run build
 1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `extension/`.
 2. Click the extension icon to open the side panel.
 3. On self-hosted Executor, click **Sign in with Executor** and approve **All apps** in the browser tab that opens (or expand **Or use an API key**). On local Executor, paste the local server API key and click **Connect**.
-4. Open a tab in the **Executor** group (or click **Open tab** in the panel), then drive it from agents.
+4. On first connect, the extension creates the **Executor** tab group automatically. Agents can open new tabs in it directly, or click **Add current tab to Executor** in the side panel.
 
 ## Architecture
 

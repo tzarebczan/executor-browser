@@ -1,6 +1,6 @@
 import { Clock, Context, Duration, Effect, Layer } from "effect";
 import { ACCESS_CODES, BrowserAccessError, TOOL_CODES } from "../contracts/errors.ts";
-import { BROWSER_TOOL_NAMES, type ControlledTab } from "../contracts/protocol.ts";
+import { BROWSER_TOOL_NAMES, TOOL_PREFIX_RE, type ControlledTab } from "../contracts/protocol.ts";
 import { ChromeStorage } from "../contracts/services.ts";
 import { GROUP_MIGRATION_KEY, GROUP_STORAGE_KEY } from "../contracts/settings.ts";
 import {
@@ -206,7 +206,8 @@ export const BrowserToolsLive = Layer.effect(
           if (!candidate) return null;
         } else {
           const agent = yield* listAgentTabs();
-          const preferred = agent.find((tab) => tab.active) ?? agent[0];
+          const usable = agent.filter((tab) => isAllowedPageUrl(tab.url));
+          const preferred = usable.find((tab) => tab.active) ?? usable[0];
           if (!preferred) return null;
           candidate = yield* Effect.tryPromise({
             try: () => chrome.tabs.get(preferred.id),
@@ -902,8 +903,37 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
+        const reuseBlankGroupTab = (targetUrl: string, makeActive: boolean) =>
+          Effect.gen(function* () {
+            const agent = yield* listAgentTabs();
+            if (agent.length !== 1) return null;
+            const sole = agent[0];
+            if (!sole || (sole.url !== "" && sole.url !== "about:blank")) return null;
+            clearSnapshotHandle(sole.id);
+            const { navigated } = yield* withNavigationWatch(
+              sole.id,
+              Effect.tryPromise({
+                try: () =>
+                  chrome.tabs.update(
+                    sole.id,
+                    makeActive ? { url: targetUrl, active: true } : { url: targetUrl },
+                  ),
+                catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+              }),
+            );
+            return {
+              ok: true as const,
+              tab: {
+                id: sole.id,
+                url: navigated ? yield* settledUrl(sole.id, targetUrl) : targetUrl,
+              },
+            };
+          }).pipe(Effect.catch(() => Effect.succeed(null)));
+
         const active = args.active !== false;
         if (args.newTab) {
+          const reused = yield* reuseBlankGroupTab(url, active);
+          if (reused) return reused;
           const created = yield* Effect.tryPromise({
             try: () => chrome.tabs.create({ url, active }),
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -924,6 +954,8 @@ export const BrowserToolsLive = Layer.effect(
 
         const tab = yield* resolveTab(tabId, "navigate");
         if (!tab?.id) {
+          const reused = yield* reuseBlankGroupTab(url, true);
+          if (reused) return reused;
           const created = yield* Effect.tryPromise({
             try: () => chrome.tabs.create({ url, active: true }),
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -1742,10 +1774,7 @@ export const BrowserToolsLive = Layer.effect(
 
     const dispatchBrowserTool = (tool: string, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {
-        const name = String(tool || "").replace(
-          /^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$-]+\./,
-          "",
-        );
+        const name = String(tool || "").replace(TOOL_PREFIX_RE, "");
         const rawTabId = args.tabId ?? args.tab_id ?? null;
         const tabId = rawTabId != null ? Number(rawTabId) : null;
 

@@ -200,6 +200,7 @@ export function PanelApp({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [savingRename, setSavingRename] = useState(false);
+  const [renameError, setRenameError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [settingsLabelDraft, setSettingsLabelDraft] = useState<string | null>(null);
   const [settingsGroupDraft, setSettingsGroupDraft] = useState<string | null>(null);
@@ -555,16 +556,20 @@ export function PanelApp({
 
   const handleStartRename = () => {
     setRenameDraft(settings?.connectionLabel || connection);
+    setRenameError("");
     setRenaming(true);
   };
 
   const handleSaveRename = async () => {
     if (savingRename) return;
     setSavingRename(true);
+    setRenameError("");
     const exit = await saveSettingsAsync({ connectionLabel: renameDraft.trim() });
     setSavingRename(false);
     if (Exit.isSuccess(exit)) {
       setRenaming(false);
+    } else {
+      setRenameError("Could not rename browser.");
     }
   };
 
@@ -628,7 +633,7 @@ export function PanelApp({
           type="button"
           variant={showSettings ? "secondary" : "ghost"}
           size="icon-xs"
-          aria-label={showSettings ? "Close settings" : "Options"}
+          aria-label={showSettings ? "Close settings" : "Settings"}
           aria-expanded={showSettings}
           title={showSettings ? "Close settings" : "Settings"}
           onClick={handleToggleSettings}
@@ -742,50 +747,64 @@ export function PanelApp({
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
                 {renaming ? (
-                  <form
-                    className="flex items-center gap-1.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      void handleSaveRename();
-                    }}
-                  >
-                    <Input
-                      aria-label="Browser name"
-                      type="text"
-                      placeholder="Auto (e.g. linux-chrome)"
-                      autoComplete="off"
-                      autoFocus
-                      className="h-8 text-sm font-medium"
-                      value={renameDraft}
-                      onChange={(event) => setRenameDraft(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          setRenaming(false);
-                        }
+                  <div className="flex flex-col gap-1">
+                    <form
+                      className="flex items-center gap-1.5"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void handleSaveRename();
                       }}
-                    />
-                    <Button
-                      type="submit"
-                      variant="outline"
-                      size="icon-xs"
-                      className="size-8 shrink-0"
-                      aria-label="Save browser name"
-                      loading={savingRename}
                     >
-                      <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2} aria-hidden />
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="size-8 shrink-0 text-muted-foreground"
-                      aria-label="Cancel rename"
-                      onClick={() => setRenaming(false)}
-                    >
-                      <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={2} aria-hidden />
-                    </Button>
-                  </form>
+                      <Input
+                        aria-label="Browser name"
+                        type="text"
+                        placeholder="Auto (e.g. linux-chrome)"
+                        autoComplete="off"
+                        autoFocus
+                        className="h-8 text-sm font-medium"
+                        value={renameDraft}
+                        onChange={(event) => {
+                          setRenameDraft(event.target.value);
+                          setRenameError("");
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            setRenameError("");
+                            setRenaming(false);
+                          }
+                        }}
+                      />
+                      <Button
+                        type="submit"
+                        variant="outline"
+                        size="icon-xs"
+                        className="size-8 shrink-0"
+                        aria-label="Save browser name"
+                        loading={savingRename}
+                      >
+                        <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2} aria-hidden />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className="size-8 shrink-0 text-muted-foreground"
+                        aria-label="Cancel rename"
+                        onClick={() => {
+                          setRenameError("");
+                          setRenaming(false);
+                        }}
+                      >
+                        <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={2} aria-hidden />
+                      </Button>
+                    </form>
+                    {renameError && (
+                      <p role="alert" className="text-[11px] text-destructive">
+                        {renameError}
+                      </p>
+                    )}
+                  </div>
                 ) : (
                   <div className="flex items-center gap-1.5">
                     <button
@@ -1326,7 +1345,10 @@ export function PanelApp({
         <div className="flex flex-col gap-2">
           <h2 className="text-xs font-medium text-foreground">Tabs</h2>
           <p className="text-xs text-muted-foreground">
-            {tabsDescription(tabReach, status?.tabs.length ?? 0)}
+            {tabsDescription(
+              tabReach,
+              (status?.tabs ?? []).filter((tab) => /^https?:/i.test(tab.url)).length,
+            )}
           </p>
           <SegmentedControl
             name="tabReach"

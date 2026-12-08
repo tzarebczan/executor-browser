@@ -10,7 +10,7 @@
 1. Find fills a bare tailnet name or a full URL. A saved address that is only offline is left alone.
 2. The API key is checked with `GET {base}/api/browser-bridge/sessions` (Bearer). That lists sessions and does not open one. The v2 local server refuses this extension's origin on `/mcp`, so the key is not checked there. Self-host answers `GET /health` even when this channel is absent.
 3. On success the extension opens `POST /api/browser-bridge/session` and long-polls `GET …/session/:id/jobs`, posting `POST …/result`.
-4. The first unlabeled Chrome stays `desktop`. Another browser gets its own bare connection name. Agents pass that name as `connection`.
+4. By default each browser requests a platform-and-browser connection name (for example `linux-chrome` or `mac-brave`, falling back to `desktop`), and users can rename it inline from the side panel. Agents pass that name as `connection`.
 
 No local Node companion and no `chrome.runtime.connectNative` host. The panel does not preview pages or list tabs. The v2 local server listens on `127.0.0.1:4312`. Find tries that address before the other local ports.
 

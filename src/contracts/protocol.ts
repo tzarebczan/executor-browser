@@ -5,6 +5,7 @@ export const BRIDGE_PROBE_PATH = "/api/browser-bridge/sessions";
 export const BRIDGE_MCP_PATH = "/api/browser-bridge/mcp";
 export const BRIDGE_TRANSPORT = "reverse-longpoll";
 export const JOB_ID_HEADER = "x-executor-job-id";
+export const TOOL_PREFIX_RE = /^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$-]+\./;
 
 export const BROWSER_TOOL_NAMES = Object.freeze([
   "session.status",

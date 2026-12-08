@@ -5,6 +5,7 @@ import {
   BRIDGE_TRANSPORT,
   BROWSER_TOOLS_META,
   JOB_ID_HEADER,
+  TOOL_PREFIX_RE,
   type ChannelMode,
   type ChannelStatus,
   type WireJob,
@@ -44,7 +45,7 @@ const CDP_TOOL_NAMES = new Set([
 ]);
 
 function normalizeToolName(tool: string): string {
-  const bare = String(tool || "").replace(/^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$]+\./, "");
+  const bare = String(tool || "").replace(TOOL_PREFIX_RE, "");
   if (bare === "open") return "navigate";
   if (bare === "open_tab" || bare === "openTab") return "tabs.open";
   return bare;

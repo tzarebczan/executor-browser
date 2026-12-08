@@ -1201,4 +1201,57 @@ describe("browser-tools", () => {
       (globalThis as unknown as { HTMLInputElement?: unknown }).HTMLInputElement = prevHtmlInput;
     }
   });
+
+  test("tabless tools skip about:blank placeholder tabs and return NO_TARGET_TAB when only a placeholder exists", async () => {
+    state.tabs.clear();
+    state.tabs.set(10, {
+      id: 10,
+      windowId: 1,
+      groupId: 11,
+      active: false,
+      url: "about:blank",
+      status: "complete",
+    });
+
+    const emptyRes = await runTool("snapshot", {});
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.code).toBe("NO_TARGET_TAB");
+
+    state.tabs.set(11, {
+      id: 11,
+      windowId: 1,
+      groupId: 11,
+      active: false,
+      url: "https://example.test/real",
+      status: "complete",
+    });
+    state.executeScript = () => [
+      { result: { url: "https://example.test/real", title: "Real", nodes: [] } },
+    ];
+
+    const realRes = await runTool("snapshot", {});
+    expect(realRes.ok).toBe(true);
+    expect((realRes.tab as { id: number; url: string }).id).toBe(11);
+  });
+
+  test("tabs.open reuses a lone about:blank placeholder tab in the Executor group", async () => {
+    state.tabs.clear();
+    state.tabs.set(10, {
+      id: 10,
+      windowId: 1,
+      groupId: 11,
+      active: false,
+      url: "about:blank",
+      status: "complete",
+    });
+
+    const result = await runTool("tabs.open", {
+      url: "https://example.test/reused",
+      active: false,
+    });
+    expect(result.ok).toBe(true);
+    expect((result.tab as { id: number; url: string }).id).toBe(10);
+    expect((result.tab as { id: number; url: string }).url).toBe("https://example.test/reused");
+    expect(state.tabs.size).toBe(1);
+  });
 });

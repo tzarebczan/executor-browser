@@ -146,13 +146,6 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
-  const openOptionsAtom = runtime.fn(() =>
-    Effect.gen(function* () {
-      const client = yield* ExtensionClient;
-      yield* client.openOptionsPage();
-    }),
-  );
-
   const openSidePanelAtom = runtime.fn(() =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -186,7 +179,6 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     openAgentTabAtom,
     removeActivityAtom,
     clearActivityAtom,
-    openOptionsAtom,
     openSidePanelAtom,
     subscribeStorageAtom,
   };

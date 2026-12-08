@@ -780,7 +780,7 @@ describe("panel UI", () => {
       ).toBe(true);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     const groupInput = screen.getByLabelText("Tab group title");
     fireEvent.change(groupInput, { target: { value: "Agent" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));

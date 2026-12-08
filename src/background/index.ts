@@ -9,6 +9,7 @@ import {
   Option,
   Ref,
   Schema,
+  Semaphore,
 } from "effect";
 import type { IconState } from "../contracts/activity.ts";
 import {
@@ -313,33 +314,40 @@ const detectionCandidates = (fromCaller: readonly string[]) =>
   });
 
 const FIRST_GROUP_KEY = "executorFirstGroupCreated";
+const firstRunGroupLock = Semaphore.makeUnsafe(1);
 
-const ensureFirstRunGroup = Effect.gen(function* () {
-  const storage = yield* ChromeStorage;
-  const settingsStore = yield* SettingsStore;
-  const tools = yield* BrowserTools;
-  const stored = yield* storage
-    .get(FIRST_GROUP_KEY)
-    .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
-  if (stored[FIRST_GROUP_KEY]) return;
-  const settings = yield* settingsStore.getSettings();
-  if (settings.accessMode !== "limited") return;
-  const existing = yield* tools.listAgentTabs();
-  if (existing.length > 0) {
-    yield* storage.set({ [FIRST_GROUP_KEY]: true }).pipe(Effect.ignore);
-    return;
-  }
-  const created = yield* Effect.tryPromise({
-    try: () => chrome.tabs.create({ url: "about:blank", active: false }),
-    catch: () => null,
-  }).pipe(Effect.catch(() => Effect.succeed(null)));
-  if (created?.id != null) {
-    const groupId = yield* tools.ensureAgentTabGroup([created.id]);
-    if (groupId != null) {
+const ensureFirstRunGroup = firstRunGroupLock.withPermits(1)(
+  Effect.gen(function* () {
+    const storage = yield* ChromeStorage;
+    const settingsStore = yield* SettingsStore;
+    const tools = yield* BrowserTools;
+    const stored = yield* storage
+      .get(FIRST_GROUP_KEY)
+      .pipe(Effect.catch(() => Effect.succeed({} as Record<string, unknown>)));
+    if (stored[FIRST_GROUP_KEY]) return;
+    const settings = yield* settingsStore.getSettings();
+    if (settings.accessMode !== "limited") return;
+    const existing = yield* tools.listAgentTabs();
+    if (existing.length > 0) {
+      yield* storage.set({ [FIRST_GROUP_KEY]: true }).pipe(Effect.ignore);
+      return;
+    }
+    const created = yield* Effect.tryPromise({
+      try: () => chrome.tabs.create({ url: "about:blank", active: false }),
+      catch: () => null,
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (created?.id != null) {
+      const groupId = yield* tools.ensureAgentTabGroup([created.id]);
+      if (groupId == null) {
+        yield* Effect.tryPromise({
+          try: () => chrome.tabs.remove(created.id!),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+      }
       yield* storage.set({ [FIRST_GROUP_KEY]: true }).pipe(Effect.ignore);
     }
-  }
-});
+  }),
+);
 
 const startChannel = (reason: "auto" | "manual" = "manual") =>
   Effect.gen(function* () {
@@ -357,7 +365,7 @@ const startChannel = (reason: "auto" | "manual" = "manual") =>
       (event) => onUseState(event).pipe(Effect.provide(indicatorEnv)),
       { reason },
     );
-    if (status.mode === "reverse" && status.running) {
+    if (reason === "manual" && status.mode === "reverse" && status.running) {
       yield* ensureFirstRunGroup.pipe(Effect.ignore);
     }
     yield* setReadyIndicators;
@@ -1030,7 +1038,19 @@ const handleRequest = (request: RuntimeRequest) =>
               isAllowedPageUrl(active.url) &&
               !isExecutorOrigin(active.url, settings.executorUrl, settings.knownExecutorUrls)
             ) {
-              yield* tools.ensureAgentTabGroup([active.id]);
+              const solePlaceholderId =
+                existingAgentTabs.length === 1 &&
+                !existingAgentTabs[0]!.active &&
+                (existingAgentTabs[0]!.url === "" || existingAgentTabs[0]!.url === "about:blank")
+                  ? existingAgentTabs[0]!.id
+                  : null;
+              const groupId = yield* tools.ensureAgentTabGroup([active.id]);
+              if (groupId != null && solePlaceholderId != null) {
+                yield* Effect.tryPromise({
+                  try: () => chrome.tabs.remove(solePlaceholderId),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore);
+              }
               yield* settingsStore
                 .pushActivity({
                   kind: "tab",
