@@ -198,7 +198,6 @@ export function PanelApp({
   const [handoffCopyState, setHandoffCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [now, setNow] = useState(() => Date.now());
   const bootedRef = useRef(false);
-  const wasLiveRef = useRef(false);
   const editAuthBaselineRef = useRef<string | null>(null);
   const statusFailed = AsyncResult.isFailure(statusResult) && status === undefined;
 
@@ -221,13 +220,11 @@ export function PanelApp({
   const sessionRunning = Boolean(controlExpiresAt && controlExpiresAt > now);
 
   useEffect(() => {
-    const wasLive = wasLiveRef.current;
-    wasLiveRef.current = live;
     const authReplaced =
       editAuthBaselineRef.current !== null &&
       authSignature !== "" &&
       authSignature !== editAuthBaselineRef.current;
-    if (forceEdit && live && !deviceSignInActive && (!wasLive || authReplaced)) {
+    if (forceEdit && live && !deviceSignInActive && authReplaced) {
       editAuthBaselineRef.current = null;
       setForceEdit(false);
       setUrlDirty(false);
@@ -292,6 +289,7 @@ export function PanelApp({
       status.settings.hasCredential &&
       status.channel.mode !== "reverse" &&
       !status.channel.authRejected &&
+      !status.settings.authRejected &&
       status.executor.ok
     ) {
       void runConnect({ executorUrl: saved });

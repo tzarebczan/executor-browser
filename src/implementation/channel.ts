@@ -1,5 +1,6 @@
 import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Ref, Semaphore } from "effect";
 import type { ActiveUse, ActivityEntry } from "../contracts/activity.ts";
+import { TOOL_CODES } from "../contracts/errors.ts";
 import {
   BRIDGE_TRANSPORT,
   BROWSER_TOOLS_META,
@@ -33,24 +34,38 @@ const REFRESH_BACKOFF_INITIAL_MS = 2_000;
 const REFRESH_BACKOFF_MAX_MS = 60_000;
 const MAX_CONSECUTIVE_404_RECONNECTS = 3;
 
-function toolExecutionTimeoutMs(tool: string, args: Record<string, unknown>): number {
-  if (tool === "wait") {
+const CDP_TOOL_NAMES = new Set([
+  "evaluate",
+  "console.list",
+  "network.list",
+  "dialog.handle",
+  "pdf",
+  "viewport.set",
+]);
+
+function normalizeToolName(tool: string): string {
+  const bare = String(tool || "").replace(/^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$]+\./, "");
+  if (bare === "open") return "navigate";
+  if (bare === "open_tab" || bare === "openTab") return "tabs.open";
+  return bare;
+}
+
+function isCdpToolCall(tool: string, args: Record<string, unknown>): boolean {
+  const name = normalizeToolName(tool);
+  return CDP_TOOL_NAMES.has(name) || (name === "screenshot" && Boolean(args.fullPage));
+}
+
+export function toolExecutionTimeoutMs(tool: string, args: Record<string, unknown>): number {
+  const name = normalizeToolName(tool);
+  if (name === "wait") {
     const requested = typeof args.timeoutMs === "number" ? args.timeoutMs : 10_000;
-    const clamped = Math.min(Math.max(requested, 100), 40_000);
-    return clamped + 3_000;
+    const clamped = Math.min(Math.max(requested, 100), 120_000);
+    return clamped + 2_000;
   }
-  if (tool === "cdp.evaluate") return 43_000;
-  if (tool === "navigate" || tool === "tabs.open") return 28_000;
-  if (
-    tool === "screenshot" ||
-    tool === "snapshot" ||
-    tool === "console" ||
-    tool === "network" ||
-    tool === "storage"
-  ) {
-    return 18_000;
+  if (name === "navigate" || name === "tabs.open" || name === "pdf" || name === "screenshot") {
+    return 115_000;
   }
-  return 15_000;
+  return 42_000;
 }
 
 const CLEAR_REVOKED_OAUTH = {
@@ -89,6 +104,7 @@ interface ChannelState {
   readonly mode: ChannelMode;
   readonly lastError: string | null;
   readonly lastOkAt: number;
+  readonly lastProgressAt: number;
   readonly activeUse: ActiveUse | null;
   readonly lastUse: ActivityEntry | null;
   readonly advertisedAccess: string | null;
@@ -105,6 +121,7 @@ const initialState: ChannelState = {
   mode: "idle",
   lastError: null,
   lastOkAt: 0,
+  lastProgressAt: 0,
   activeUse: null,
   lastUse: null,
   advertisedAccess: null,
@@ -192,6 +209,7 @@ function toPublicStatus(state: ChannelState): ChannelStatus {
     mode: state.mode,
     lastError: state.lastError,
     lastOkAt: state.lastOkAt,
+    lastProgressAt: state.lastProgressAt,
     tools: [...BROWSER_TOOLS_META.tools],
     transport: "extension-reverse",
     activeUse: state.activeUse,
@@ -231,10 +249,11 @@ export const BrowserChannelLive = Layer.effect(
     );
     const httpEnv = Layer.succeed(HttpFetch, http);
 
-    const markAuthRejected = (credentialGeneration: number) =>
+    const markAuthRejected = (credentialGeneration: number, disconnectReason = "") =>
       settingsStore
         .setSettingsIfGeneration(credentialGeneration, {
           authRejectedGeneration: credentialGeneration,
+          ...(disconnectReason ? { disconnectReason } : {}),
         })
         .pipe(Effect.ignore);
 
@@ -687,6 +706,12 @@ export const BrowserChannelLive = Layer.effect(
         const current = yield* Ref.get(stateRef);
         if (current.generation !== generation) return { ok: false as const, retryable: false };
 
+        if (settings.disconnectReason) {
+          yield* settingsStore
+            .setSettingsIfGeneration(boundCredentialGen, { disconnectReason: "" })
+            .pipe(Effect.ignore);
+        }
+
         yield* Ref.update(stateRef, (state): ChannelState =>
           state.generation === generation
             ? {
@@ -698,6 +723,7 @@ export const BrowserChannelLive = Layer.effect(
                 authRejected: false,
                 lastError: null,
                 lastOkAt: now,
+                lastProgressAt: now,
               }
             : state,
         );
@@ -746,6 +772,11 @@ export const BrowserChannelLive = Layer.effect(
         while (true) {
           const current = yield* Ref.get(stateRef);
           if (!current.running || current.generation !== generation) break;
+
+          const iterStartedAt = yield* Clock.currentTimeMillis;
+          yield* Ref.update(stateRef, (state) =>
+            state.generation === generation ? { ...state, lastProgressAt: iterStartedAt } : state,
+          );
 
           const iterResult = yield* Effect.gen(function* () {
             const fresh = yield* ensureFreshSettings(false);
@@ -855,9 +886,9 @@ export const BrowserChannelLive = Layer.effect(
             }
 
             if (response.status === 410) {
-              yield* markAuthRejected(boundCredentialGen);
               const { error } = parseBridgeError(text);
               const message = error || "Disconnected from Executor dashboard.";
+              yield* markAuthRejected(boundCredentialGen, message);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {
@@ -948,7 +979,9 @@ export const BrowserChannelLive = Layer.effect(
 
             const now = yield* Clock.currentTimeMillis;
             yield* Ref.update(stateRef, (state) =>
-              state.generation === generation ? { ...state, lastOkAt: now } : state,
+              state.generation === generation
+                ? { ...state, lastOkAt: now, lastProgressAt: now }
+                : state,
             );
 
             const afterPoll = yield* Ref.get(stateRef);
@@ -980,15 +1013,17 @@ export const BrowserChannelLive = Layer.effect(
                     .pipe(Effect.timeoutOption(Duration.millis(toolTimeoutMs)));
                   let result: Record<string, unknown>;
                   if (Option.isNone(maybeResult)) {
-                    const targetTabId = typeof args.tabId === "number" ? args.tabId : undefined;
-                    if (targetTabId !== undefined) {
-                      yield* browserTools.detachTab(targetTabId).pipe(Effect.ignore);
-                    } else {
-                      yield* browserTools.detachAll().pipe(Effect.ignore);
+                    if (isCdpToolCall(tool, args)) {
+                      const targetTabId = typeof args.tabId === "number" ? args.tabId : undefined;
+                      if (targetTabId !== undefined) {
+                        yield* browserTools.detachTab(targetTabId).pipe(Effect.ignore);
+                      } else {
+                        yield* browserTools.detachAll().pipe(Effect.ignore);
+                      }
                     }
                     result = {
                       ok: false,
-                      code: "TOOL_TIMEOUT",
+                      code: TOOL_CODES.timeout,
                       error: `${tool || "browser tool"} timed out after ${Math.round(toolTimeoutMs / 1000)}s.`,
                     };
                   } else {
@@ -1012,7 +1047,7 @@ export const BrowserChannelLive = Layer.effect(
                   const entry = browserActivityEntry(job, result, startedAt, endedAt);
                   yield* Ref.update(stateRef, (state) =>
                     state.generation === generation
-                      ? { ...state, lastUse: entry, activeUse: null }
+                      ? { ...state, lastUse: entry, activeUse: null, lastProgressAt: endedAt }
                       : state,
                   );
                   yield* settingsStore.pushActivity(entry).pipe(Effect.ignore);

@@ -22,6 +22,8 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       hasApiKey: true,
       authMethod: "api-key",
       hasCredential: true,
+      authRejected: false,
+      disconnectReason: "",
       registeredAt: now - 300_000,
       mode: "existing",
       groupTitle: "Executor",

@@ -117,6 +117,7 @@ export const ChannelStatus = Schema.Struct({
   mode: ChannelMode,
   lastError: Schema.NullOr(Schema.String),
   lastOkAt: Schema.Number,
+  lastProgressAt: Schema.optionalKey(Schema.Number),
   tools: Schema.Array(Schema.String),
   transport: Schema.String,
   activeUse: Schema.NullOr(ActiveUse),

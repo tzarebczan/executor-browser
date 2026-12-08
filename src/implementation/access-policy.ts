@@ -111,6 +111,11 @@ export const getAccessState = Effect.gen(function* () {
     typeof storedSettings.executorUrl === "string" && storedSettings.executorUrl.trim()
       ? storedSettings.executorUrl.trim()
       : undefined;
+  const knownExecutorUrls = Array.isArray(storedSettings.knownExecutorUrls)
+    ? storedSettings.knownExecutorUrls.filter(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      )
+    : undefined;
   const settings: AccessSettings = {
     accessMode: normalizeAccessMode(storedSettings.accessMode ?? ACCESS_DEFAULTS.accessMode),
     fullAccess: normalizeFullAccess(storedSettings.fullAccess ?? ACCESS_DEFAULTS.fullAccess),
@@ -122,6 +127,7 @@ export const getAccessState = Effect.gen(function* () {
       Math.min(240, Number(storedSettings.sessionMinutes) || ACCESS_DEFAULTS.sessionMinutes),
     ),
     ...(executorUrl ? { executorUrl } : {}),
+    ...(knownExecutorUrls && knownExecutorUrls.length > 0 ? { knownExecutorUrls } : {}),
   };
 
   let session = asControlSession(stored[SESSION_KEY]);
@@ -158,16 +164,56 @@ export const endControlSession = Effect.gen(function* () {
   yield* storage.remove(SESSION_KEY);
 });
 
+function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.+$/, "");
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizeHostname(hostname);
+  return (
+    host === "localhost" || host === "::1" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+function effectivePort(url: URL): string {
+  if (url.port) return url.port;
+  if (url.protocol === "https:") return "443";
+  if (url.protocol === "http:") return "80";
+  return "";
+}
+
+function sameOriginOrLoopbackAlias(candidate: URL, blocked: URL): boolean {
+  if (candidate.protocol !== blocked.protocol) return false;
+  if (effectivePort(candidate) !== effectivePort(blocked)) return false;
+  const candHost = normalizeHostname(candidate.hostname);
+  const blockedHost = normalizeHostname(blocked.hostname);
+  if (candHost === blockedHost) return true;
+  return isLoopbackHost(candHost) && isLoopbackHost(blockedHost);
+}
+
 export function isExecutorOrigin(
   urlValue: string | undefined,
   executorUrl: string | undefined,
+  knownExecutorUrls?: readonly string[],
 ): boolean {
-  if (!urlValue || !executorUrl) return false;
+  if (!urlValue) return false;
+  let candidate: URL;
   try {
-    return new URL(urlValue).origin === new URL(executorUrl).origin;
+    candidate = new URL(urlValue);
   } catch {
     return false;
   }
+  const targets = [...(executorUrl ? [executorUrl] : []), ...(knownExecutorUrls ?? [])];
+  for (const target of targets) {
+    if (!target) continue;
+    try {
+      const blocked = new URL(target);
+      if (sameOriginOrLoopbackAlias(candidate, blocked)) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
 }
 
 export function isAllowedPageUrl(urlValue: string | undefined): boolean {
@@ -249,7 +295,12 @@ export const assertToolAccess = (input: {
         urlsToCheck.length === 0 ||
         urlsToCheck.some(
           (candidate) =>
-            !isAllowedPageUrl(candidate) || isExecutorOrigin(candidate, state.settings.executorUrl),
+            !isAllowedPageUrl(candidate) ||
+            isExecutorOrigin(
+              candidate,
+              state.settings.executorUrl,
+              state.settings.knownExecutorUrls,
+            ),
         )
       ) {
         return yield* new BrowserAccessError({

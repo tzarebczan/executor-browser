@@ -222,7 +222,11 @@ export const BrowserToolsLive = Layer.effect(
           landed &&
           ((access.settings.accessMode === "limited" &&
             !hostAllowed(landed, access.settings.allowedHosts)) ||
-            isExecutorOrigin(landed, access.settings.executorUrl))
+            isExecutorOrigin(
+              landed,
+              access.settings.executorUrl,
+              access.settings.knownExecutorUrls,
+            ))
         ) {
           return `restricted://${accessHostLabel(landed)}`;
         }
@@ -572,7 +576,7 @@ export const BrowserToolsLive = Layer.effect(
           return { ok: false, error: "Only http(s) URLs are allowed" };
         }
         const access = yield* getAccessState;
-        if (isExecutorOrigin(url, access.settings.executorUrl)) {
+        if (isExecutorOrigin(url, access.settings.executorUrl, access.settings.knownExecutorUrls)) {
           return {
             ok: false,
             error: "Cannot navigate to the Executor server itself.",

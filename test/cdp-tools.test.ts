@@ -164,4 +164,19 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("dialog.handle attempts Page.handleJavaScriptDialog even after buffer clear or detach", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const result = yield* cdp.runCdpTool(
+          "dialog.handle",
+          4,
+          { accept: true },
+          { origin: "https://one.example", sessionId: "s1", expiresAt: null },
+        );
+        expect(result).toEqual({ ok: true, handled: true });
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

@@ -66,7 +66,8 @@ export const CdpToolsLive = Layer.effect(
     const consoleByTab = new Map<number, ConsoleRecord[]>();
     const networkByTab = new Map<number, NetworkRecord[]>();
     const dialogByTab = new Map<number, DialogRecord>();
-    let detachEpoch = 0;
+    let globalDetachEpoch = 0;
+    const tabDetachEpoch = new Map<number, number>();
 
     const clearBuffers = (tabId: number): void => {
       consoleByTab.delete(tabId);
@@ -179,10 +180,11 @@ export const CdpToolsLive = Layer.effect(
         attachedTabs.set(tabId, scope);
         return;
       }
-      const epochBeforeAttach = detachEpoch;
+      const globalBefore = globalDetachEpoch;
+      const tabBefore = tabDetachEpoch.get(tabId) ?? 0;
       clearBuffers(tabId);
       await chrome.debugger.attach({ tabId }, "1.3");
-      if (detachEpoch !== epochBeforeAttach) {
+      if (globalDetachEpoch !== globalBefore || (tabDetachEpoch.get(tabId) ?? 0) !== tabBefore) {
         await chrome.debugger.detach({ tabId }).catch(() => {});
         throw new Error("Developer tools were turned off while attaching");
       }
@@ -221,14 +223,20 @@ export const CdpToolsLive = Layer.effect(
         return { ok: true, requests };
       }
       if (tool === "dialog.handle") {
-        if (!dialogByTab.has(tabId)) {
-          return { ok: false, error: "No JavaScript dialog is open" };
+        try {
+          await sendCdp(tabId, "Page.handleJavaScriptDialog", {
+            accept: Boolean(args.accept),
+            ...(typeof args.promptText === "string" ? { promptText: args.promptText } : {}),
+          });
+          dialogByTab.delete(tabId);
+          return { ok: true, handled: true };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return {
+            ok: false,
+            error: /no dialog/i.test(message) ? "No JavaScript dialog is open" : message,
+          };
         }
-        await sendCdp(tabId, "Page.handleJavaScriptDialog", {
-          accept: Boolean(args.accept),
-          ...(typeof args.promptText === "string" ? { promptText: args.promptText } : {}),
-        });
-        return { ok: true, handled: true };
       }
       if (tool === "evaluate") {
         const result = (await sendCdp(tabId, "Runtime.evaluate", {
@@ -298,7 +306,7 @@ export const CdpToolsLive = Layer.effect(
 
     const detachTab = (tabId: number) =>
       Effect.gen(function* () {
-        detachEpoch += 1;
+        tabDetachEpoch.set(tabId, (tabDetachEpoch.get(tabId) ?? 0) + 1);
         const wasAttached = attachedTabs.delete(tabId);
         clearBuffers(tabId);
         if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;
@@ -309,7 +317,7 @@ export const CdpToolsLive = Layer.effect(
       });
 
     const detachAll = Effect.gen(function* () {
-      detachEpoch += 1;
+      globalDetachEpoch += 1;
       const tabIds = Array.from(attachedTabs.keys());
       attachedTabs.clear();
       consoleByTab.clear();

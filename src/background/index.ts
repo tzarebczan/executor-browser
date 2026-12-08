@@ -67,7 +67,7 @@ const OAUTH_DISCOVERY_OK_CACHE_MS = 60_000;
 const OAUTH_DISCOVERY_FAIL_CACHE_MS = 3_000;
 const PROBE_CACHE_MS = 10_000;
 const PROBE_BEARER_TIMEOUT_MS = 10_000;
-const STALE_POLL_WATCHDOG_MS = 90_000;
+const STALE_POLL_WATCHDOG_MS = 120_000;
 const DEVICE_SIGNIN_SESSION_KEY = "executorPendingDeviceSignIn";
 
 interface PersistedDeviceSignIn {
@@ -391,6 +391,7 @@ const clearCurrentCredentials = Effect.gen(function* () {
     credentialOrigin: "",
     credentialGeneration: current.credentialGeneration + 1,
     authRejectedGeneration: -1,
+    disconnectReason: "",
     ...clearOAuthFields,
     registeredAt: 0,
   });
@@ -419,7 +420,7 @@ const verifyExecutorAuth = Effect.gen(function* () {
   }
   const snapshotGen = initial.credentialGeneration;
   yield* settingsStore
-    .setSettingsIfGeneration(snapshotGen, { authRejectedGeneration: -1 })
+    .setSettingsIfGeneration(snapshotGen, { authRejectedGeneration: -1, disconnectReason: "" })
     .pipe(Effect.ignore);
 
   const fresh = yield* channel.ensureFreshSettings(false);
@@ -613,6 +614,7 @@ const runDevicePollFiber = (
             credentialOrigin: originOf(targetUrl),
             credentialGeneration: previous.credentialGeneration + 1,
             authRejectedGeneration: -1,
+            disconnectReason: "",
             executorApiKey: "",
             authMethod: "oauth",
             oauthAccessToken: outcome.accessToken,
@@ -747,17 +749,27 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const settingsStore = yield* SettingsStore;
           const channel = yield* BrowserChannel;
-          const current = yield* settingsStore.getSettings();
+          const beforeCancel = yield* settingsStore.getSettings();
           const hasNewKey = executorApiKey !== undefined && executorApiKey.length > 0;
+          const tentativeUrl = executorUrl !== undefined ? executorUrl : beforeCancel.executorUrl;
+          const tentativePrevOrigin =
+            beforeCancel.credentialOrigin || originOf(beforeCancel.executorUrl);
+          const tentativeOriginChanged =
+            executorUrl !== undefined &&
+            tentativePrevOrigin.length > 0 &&
+            originOf(tentativeUrl) !== tentativePrevOrigin;
+
+          if (hasNewKey || tentativeOriginChanged) {
+            yield* cancelDeviceSignIn;
+          }
+
+          const current = yield* settingsStore.getSettings();
           const nextUrl = executorUrl !== undefined ? executorUrl : current.executorUrl;
           const previousOrigin = current.credentialOrigin || originOf(current.executorUrl);
           const nextOrigin = originOf(nextUrl);
           const originChanged =
             executorUrl !== undefined && previousOrigin.length > 0 && nextOrigin !== previousOrigin;
 
-          if (hasNewKey || originChanged) {
-            yield* cancelDeviceSignIn;
-          }
           let latest = current;
           const clearingApiKey =
             executorApiKey !== undefined && !hasNewKey && activeAuthMethod(current) === "api-key";
@@ -783,6 +795,7 @@ const handleRequest = (request: RuntimeRequest) =>
                         credentialOrigin: nextOrigin,
                         credentialGeneration: latest.credentialGeneration + 1,
                         authRejectedGeneration: -1,
+                        disconnectReason: "",
                         ...clearOAuthFields,
                       }
                     : clearingApiKey
@@ -791,6 +804,7 @@ const handleRequest = (request: RuntimeRequest) =>
                           credentialOrigin: "",
                           credentialGeneration: latest.credentialGeneration + 1,
                           authRejectedGeneration: -1,
+                          disconnectReason: "",
                           registeredAt: 0,
                         }
                       : {}),
@@ -1014,12 +1028,13 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
             return;
           }
           const now = yield* Clock.currentTimeMillis;
+          const progressAt = status.lastProgressAt ?? status.lastOkAt;
           const stalePoll =
             status.running &&
             status.mode === "reverse" &&
             !status.activeUse &&
-            status.lastOkAt > 0 &&
-            now - status.lastOkAt > STALE_POLL_WATCHDOG_MS;
+            progressAt > 0 &&
+            now - progressAt > STALE_POLL_WATCHDOG_MS;
           if (stalePoll) {
             yield* channel.stop({ notifyServer: false });
             yield* startChannel;
@@ -1042,7 +1057,10 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id) {
+  if (
+    sender.id !== chrome.runtime.id ||
+    (sender.url !== undefined && !sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))
+  ) {
     return false;
   }
   const decoded = Schema.decodeUnknownOption(RuntimeRequest)(message);

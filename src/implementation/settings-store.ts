@@ -77,11 +77,16 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
     typeof raw.authRejectedGeneration === "number" && Number.isFinite(raw.authRejectedGeneration)
       ? raw.authRejectedGeneration
       : SETTINGS_DEFAULTS.authRejectedGeneration;
+  const disconnectReason =
+    typeof raw.disconnectReason === "string"
+      ? raw.disconnectReason
+      : SETTINGS_DEFAULTS.disconnectReason;
   return {
     executorUrl,
     credentialOrigin,
     credentialGeneration,
     authRejectedGeneration,
+    disconnectReason,
     executorApiKey,
     authMethod,
     oauthAccessToken,

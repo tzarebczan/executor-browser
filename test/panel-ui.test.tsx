@@ -22,6 +22,8 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
       hasApiKey: true,
       authMethod: "api-key",
       hasCredential: true,
+      authRejected: false,
+      disconnectReason: "",
       registeredAt: now - 60_000,
       mode: "existing",
       groupTitle: "Executor",
@@ -708,5 +710,37 @@ describe("panel UI", () => {
       expect(screen.getByText("Sign-in was denied in Executor.")).toBeTruthy();
       expect(screen.getByRole("button", { name: "Switch to Executor sign-in" })).toBeTruthy();
     });
+  });
+
+  test("autoBoot does not reconnect after service worker restart when dashboard disconnect persisted", async () => {
+    const base = makeStatus();
+    const { atoms, calls } = makeTestHarness(
+      makeStatus({
+        settings: {
+          ...base.settings,
+          authRejected: true,
+          disconnectReason: "Disconnected from Executor dashboard.",
+        },
+        channel: {
+          ...base.channel,
+          running: false,
+          sessionId: null,
+          mode: "idle",
+          lastError: null,
+        },
+      }),
+    );
+
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={true} />
+      </RegistryProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Disconnected from Executor dashboard.")).toBeTruthy();
+    });
+    expect(calls.some((call) => call._tag === "VerifyExecutorAuth")).toBe(false);
+    expect(calls.some((call) => call._tag === "SaveSecrets")).toBe(false);
   });
 });

@@ -2,7 +2,11 @@ import { Effect, Fiber, Layer } from "effect";
 import { describe, expect, test } from "vitest";
 import { JOB_ID_HEADER } from "../src/contracts/protocol.ts";
 import { BrowserTools } from "../src/implementation/browser-tools.ts";
-import { BrowserChannel, BrowserChannelLive } from "../src/implementation/channel.ts";
+import {
+  BrowserChannel,
+  BrowserChannelLive,
+  toolExecutionTimeoutMs,
+} from "../src/implementation/channel.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeFetchLayer, makeMemoryStorageLayer, makeRuntimeLayer } from "./helpers.ts";
 
@@ -556,8 +560,20 @@ describe("channel", () => {
         expect(reopenCalls).toBe(1);
         const persisted = yield* (yield* SettingsStore).getSettings();
         expect(persisted.authRejectedGeneration).toBe(4);
+        expect(persisted.disconnectReason).toBe("Disconnected from Executor dashboard.");
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  test("toolExecutionTimeoutMs aligns with server budgets and normalizes prefixed tool names", () => {
+    expect(toolExecutionTimeoutMs("wait", { timeoutMs: 60_000 })).toBe(62_000);
+    expect(toolExecutionTimeoutMs("wait", { timeoutMs: 120_000 })).toBe(122_000);
+    expect(toolExecutionTimeoutMs("pdf", {})).toBe(115_000);
+    expect(toolExecutionTimeoutMs("navigate", {})).toBe(115_000);
+    expect(toolExecutionTimeoutMs("screenshot", {})).toBe(115_000);
+    expect(toolExecutionTimeoutMs("evaluate", {})).toBe(42_000);
+    expect(toolExecutionTimeoutMs("tools.browser.user.desktop.evaluate", {})).toBe(42_000);
+    expect(toolExecutionTimeoutMs("tools.browser.user.desktop.open", {})).toBe(115_000);
   });
 
   test("404 reopen preserves 403 error instead of overwriting with generic session-ended message", async () => {

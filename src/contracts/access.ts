@@ -39,6 +39,7 @@ export const AccessSettings = Schema.Struct({
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
   executorUrl: Schema.optionalKey(Schema.String),
+  knownExecutorUrls: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type AccessSettings = typeof AccessSettings.Type;
 

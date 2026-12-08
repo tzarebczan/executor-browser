@@ -235,5 +235,11 @@ export function deriveGlance(
   if (channel.lastError) {
     return { state: "failed", text: channel.lastError };
   }
+  if (settings.authRejected) {
+    return {
+      state: "failed",
+      text: settings.disconnectReason || "Disconnected from Executor. Reconnect to resume.",
+    };
+  }
   return { state: "checking", text: "Connecting…" };
 }
