@@ -28,9 +28,12 @@ export function detectPlatform(userAgent = "", platformHint = ""): string {
 function slugConnectionName(raw: string, fallback = "desktop"): string {
   const cleaned = raw
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "")
-    .slice(0, 32);
-  return /^[a-z][a-z0-9]*$/.test(cleaned) ? cleaned : fallback;
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+  return /^[a-z][a-z0-9-]*$/.test(cleaned) ? cleaned : fallback;
 }
 
 export function preferredConnectionName(
@@ -43,7 +46,7 @@ export function preferredConnectionName(
   const os = detectPlatform("", platform);
   if (
     assigned &&
-    /^[A-Za-z_][A-Za-z0-9_]*$/.test(assigned) &&
+    /^[A-Za-z_][A-Za-z0-9_-]*$/.test(assigned) &&
     !(assigned === "desktop" && !trimmed && os)
   ) {
     return assigned;
@@ -53,7 +56,7 @@ export function preferredConnectionName(
   const lower = product.toLowerCase();
   const browserSlug =
     lower === "chrome" || lower === "chromium" ? "chrome" : slugConnectionName(product);
-  if (os) return slugConnectionName(`${os}${browserSlug}`);
+  if (os) return slugConnectionName(`${os}-${browserSlug}`);
   if (lower === "chrome" || lower === "chromium") return "desktop";
   return browserSlug;
 }

@@ -233,7 +233,7 @@ describe("panel UI", () => {
     expect(serverLink?.textContent).toBe("executor");
     expect(serverLink?.getAttribute("href")).toBe("https://executor.example:8445/browsers");
     expect(container.querySelector("#versionLabel")?.textContent).toBe("0.1.0");
-    expect(screen.getByRole("button", { name: "Add tab" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add current tab to Executor" })).toBeTruthy();
 
     expect(screen.getByRole("radiogroup", { name: "Developer tools" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Tabs" })).toBeTruthy();
@@ -603,10 +603,11 @@ describe("panel UI", () => {
     };
     listenerBox.current?.();
 
-    // Panel exits edit mode automatically and displays Executor sign-in.
+    // Panel exits edit mode automatically and drops the API key / OAuth tag when connected via OAuth.
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "Switch to Executor sign-in" })).toBeNull();
-      expect(screen.getByText("Executor sign-in")).toBeTruthy();
+      expect(screen.queryByText("API key")).toBeNull();
+      expect(screen.queryByText("Executor sign-in")).toBeNull();
       expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
     });
   });

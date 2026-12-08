@@ -90,15 +90,17 @@ function formatRemaining(expiresAt: number, now: number): string {
 }
 
 function cdpDescription(mode: CdpMode): string {
-  if (mode === "always") return "Always allowed. Chrome shows its debugging bar.";
-  if (mode === "session") return "Console, network, and page scripts, only while you allow it.";
-  return "The debugger stays off. Agents can still open pages, click, and type.";
+  if (mode === "always") return "Always on. Chrome shows its debugging bar.";
+  if (mode === "session") return "Console, network, and scripts during a session.";
+  return "Debugger off. Basic page actions still work.";
 }
 
-function tabsDescription(reach: TabReach): string {
+function tabsDescription(reach: TabReach, groupedCount: number): string {
   if (reach === "always") return "Every tab, always allowed.";
-  if (reach === "session") return "Every tab, only while you allow it.";
-  return "Only tabs in the Executor group.";
+  if (reach === "session") return "Every tab, only during a timed session.";
+  return groupedCount === 0
+    ? "Agents open new tabs here automatically, or add your current tab."
+    : "Agents can use tabs in this group or open new ones.";
 }
 
 function BreakableUrl({ url }: { readonly url: string }) {
@@ -750,7 +752,7 @@ export function PanelApp({
                     <Input
                       aria-label="Browser name"
                       type="text"
-                      placeholder="Auto (platform + browser)"
+                      placeholder="Auto (e.g. linux-chrome)"
                       autoComplete="off"
                       autoFocus
                       className="h-8 text-sm font-medium"
@@ -816,14 +818,12 @@ export function PanelApp({
                 >
                   <span className="size-2 rounded-full bg-live" aria-hidden />
                   <span>{glance.text}</span>
-                  {settings?.authMethod && settings.authMethod !== "none" && (
+                  {settings?.authMethod === "api-key" && (
                     <>
                       <span className="text-muted-foreground" aria-hidden>
                         ·
                       </span>
-                      <span className="font-normal text-muted-foreground">
-                        {settings.authMethod === "oauth" ? "Executor sign-in" : "API key"}
-                      </span>
+                      <span className="font-normal text-muted-foreground">API key</span>
                     </>
                   )}
                 </p>
@@ -863,25 +863,11 @@ export function PanelApp({
                   {shortServerHost}
                 </span>
               )}
-              <div className="flex items-center gap-2">
-                <span>
-                  {allTabsReachable
-                    ? "All Chrome tabs"
-                    : `${status?.tabs.length ?? 0} ${(status?.tabs.length ?? 0) === 1 ? "tab" : "tabs"} in ${settings?.groupTitle || "Executor"}`}
-                </span>
-                {tabReach === "group" && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    title="Add the current tab to this group, or open a new grouped tab"
-                    onClick={() => openAgentTab({ mode: "current" })}
-                  >
-                    <HugeiconsIcon icon={Add01Icon} size={12} strokeWidth={2} aria-hidden />
-                    Add tab
-                  </Button>
-                )}
-              </div>
+              <span>
+                {allTabsReachable
+                  ? "All Chrome tabs"
+                  : `${status?.tabs.length ?? 0} ${(status?.tabs.length ?? 0) === 1 ? "tab" : "tabs"} in ${settings?.groupTitle || "Executor"}`}
+              </span>
             </div>
 
             {channel?.activeUse && (
@@ -1339,7 +1325,9 @@ export function PanelApp({
       >
         <div className="flex flex-col gap-2">
           <h2 className="text-xs font-medium text-foreground">Tabs</h2>
-          <p className="text-xs text-muted-foreground">{tabsDescription(tabReach)}</p>
+          <p className="text-xs text-muted-foreground">
+            {tabsDescription(tabReach, status?.tabs.length ?? 0)}
+          </p>
           <SegmentedControl
             name="tabReach"
             ariaLabel="Tabs"
@@ -1353,6 +1341,19 @@ export function PanelApp({
               )
             }
           />
+
+          {tabReach === "group" && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="mt-0.5 w-full"
+              onClick={() => openAgentTab({ mode: "current" })}
+            >
+              <HugeiconsIcon icon={Add01Icon} size={13} strokeWidth={2} aria-hidden />
+              Add current tab to {settings?.groupTitle || "Executor"}
+            </Button>
+          )}
 
           {tabReach === "group" && (
             <div className="mt-1 flex flex-col gap-2">

@@ -1743,7 +1743,7 @@ export const BrowserToolsLive = Layer.effect(
     const dispatchBrowserTool = (tool: string, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {
         const name = String(tool || "").replace(
-          /^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$]+\./,
+          /^tools\.(chrome|browser)\.user\.[A-Za-z0-9_$-]+\./,
           "",
         );
         const rawTabId = args.tabId ?? args.tab_id ?? null;
