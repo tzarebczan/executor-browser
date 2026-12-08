@@ -975,8 +975,13 @@ const handleRequest = (request: RuntimeRequest) =>
             return { ok: false as const, error: start.error };
           }
           const { started } = start;
+          const settingsStore = yield* SettingsStore;
+          const currentBeforeSignIn = yield* settingsStore.getSettings();
+          const replaceProtected =
+            !currentBeforeSignIn.executorUrl ||
+            originOf(currentBeforeSignIn.executorUrl) !== originOf(targetUrl);
           yield* rememberExecutorUrl(targetUrl);
-          yield* rememberProtectedOrigins(discovery.protectedOrigins, true);
+          yield* rememberProtectedOrigins(discovery.protectedOrigins, replaceProtected);
           if ((yield* Ref.get(deviceSignInGenRef)) !== generation) {
             return { ok: false as const, error: "Sign-in was cancelled." };
           }

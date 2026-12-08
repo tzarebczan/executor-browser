@@ -948,17 +948,27 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
-        const checkLandedUrl = (targetTabId: number | undefined, landedUrl: string) =>
+        const checkLandedUrl = (targetTabId: number | undefined, fallbackUrl: string) =>
           Effect.gen(function* () {
-            if (
-              !isExecutorOrigin(
-                landedUrl,
+            const tab =
+              targetTabId != null
+                ? yield* Effect.tryPromise({
+                    try: () => chrome.tabs.get(targetTabId),
+                    catch: () => null,
+                  }).pipe(Effect.catch(() => Effect.succeed(null)))
+                : null;
+            const rawCandidates = [tab?.url, tab?.pendingUrl, fallbackUrl].filter(
+              (candidate): candidate is string =>
+                typeof candidate === "string" && candidate.length > 0,
+            );
+            const landedRestricted = rawCandidates.some((candidate) =>
+              isExecutorOrigin(
+                candidate,
                 access.settings.executorUrl,
                 access.settings.knownExecutorUrls,
-              )
-            ) {
-              return null;
-            }
+              ),
+            );
+            if (!landedRestricted) return null;
             if (targetTabId != null) {
               yield* cdpTools.detachTab(targetTabId).pipe(Effect.ignore);
               clearSnapshotHandle(targetTabId);

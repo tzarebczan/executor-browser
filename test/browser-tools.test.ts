@@ -1308,4 +1308,39 @@ describe("browser-tools", () => {
     expect(allowedRes.ok).toBe(true);
     expect((allowedRes.tab as { id: number }).id).toBe(2);
   });
+
+  test("navigate rejects and returns HOST_NOT_IN_ALLOWLIST when a redirect lands on a protected Executor origin", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "full",
+      fullAccess: "always",
+      executorUrl: "https://api.executor.sh",
+      protectedExecutorOrigins: ["https://api.executor.sh", "https://app.executor.sh"],
+    };
+    state.tabs.clear();
+    state.tabs.set(1, {
+      id: 1,
+      windowId: 1,
+      groupId: 11,
+      active: true,
+      url: "https://start.example/",
+      status: "complete",
+    });
+    const origUpdate = chrome.tabs.update;
+    chrome.tabs.update = (async (tabId: number, props: chrome.tabs.UpdateProperties) => {
+      const updated = await origUpdate(tabId, props);
+      if (props.url === "https://evil.example/redirect") {
+        const current = state.tabs.get(tabId);
+        if (current) {
+          current.url = "https://app.executor.sh/org/acme/settings";
+        }
+      }
+      return updated;
+    }) as typeof chrome.tabs.update;
+
+    const res = await runTool("navigate", { tabId: 1, url: "https://evil.example/redirect" });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("HOST_NOT_IN_ALLOWLIST");
+    expect(res.error).toContain("Navigation redirected to a restricted Executor page.");
+  });
 });
