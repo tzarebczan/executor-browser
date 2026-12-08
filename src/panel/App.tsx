@@ -1182,7 +1182,7 @@ export function PanelApp({
                 placeholder={
                   allowedHosts.length > 0
                     ? "Add another domain…"
-                    : "Any site — type a domain to restrict"
+                    : "Any site (type a domain to restrict)"
                 }
                 autoComplete="off"
                 spellCheck={false}
