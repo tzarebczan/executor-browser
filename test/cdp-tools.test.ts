@@ -352,4 +352,49 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("buffers Runtime.exceptionThrown and Network.loadingFailed with clamped limits", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.runCdpTool("console.list", 24, {}, scope);
+
+        emitEvent(24, "Runtime.exceptionThrown", {
+          timestamp: 100,
+          exceptionDetails: {
+            text: "Uncaught",
+            exception: { description: "ReferenceError: x is not defined" },
+          },
+        });
+        emitEvent(24, "Network.requestWillBeSent", {
+          requestId: "req-1",
+          type: "Fetch",
+          timestamp: 101,
+          request: { method: "GET", url: "https://a.example/api?token=secret" },
+        });
+        emitEvent(24, "Network.loadingFailed", {
+          requestId: "req-1",
+          errorText: "net::ERR_CONNECTION_REFUSED",
+        });
+
+        const logs = yield* cdp.runCdpTool("console.list", 24, { level: "error" }, scope);
+        const messages = logs.messages as Array<{ level?: string; text: string }>;
+        expect(messages).toHaveLength(1);
+        expect(messages[0]?.level).toBe("error");
+        expect(messages[0]?.text).toContain("ReferenceError: x is not defined");
+
+        const net = yield* cdp.runCdpTool("network.list", 24, { limit: -5 }, scope);
+        const requests = net.requests as Array<{
+          url: string;
+          failed?: boolean;
+          errorText?: string;
+        }>;
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.url).toBe("https://a.example/api");
+        expect(requests[0]?.failed).toBe(true);
+        expect(requests[0]?.errorText).toBe("net::ERR_CONNECTION_REFUSED");
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

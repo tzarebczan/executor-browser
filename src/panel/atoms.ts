@@ -209,7 +209,7 @@ export function deriveGlance(
     return { state: "checking", text: "Finishing sign-in…" };
   }
   if (!settings.executorUrl && !executor.ok) {
-    return { state: "checking", text: "Looking for Executor…" };
+    return { state: "attention", text: "Enter your Executor URL to connect" };
   }
   if (!executor.ok) {
     return {

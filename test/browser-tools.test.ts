@@ -1129,4 +1129,76 @@ describe("browser-tools", () => {
     expect(matches[0]?.i).toBeUndefined();
     expect(matches[0]?.index).toBeUndefined();
   });
+
+  test("find matches implicit ARIA roles like link and textbox on plain HTML elements", async () => {
+    state.executeScript = () => [
+      {
+        frameId: 0,
+        result: {
+          url: "https://example.test",
+          title: "Example",
+          nodes: [
+            { tag: "a", text: "Docs", selector: "#docs", x: 10, y: 10 },
+            { tag: "input", type: "text", name: "Email", selector: "#email", x: 10, y: 40 },
+          ],
+        },
+      },
+    ];
+
+    const links = await runTool("find", { tabId: 1, role: "link" });
+    expect(links.ok).toBe(true);
+    expect((links.matches as Array<{ selector: string }>).map((m) => m.selector)).toEqual([
+      "#docs",
+    ]);
+
+    const inputs = await runTool("find", { tabId: 1, role: "textbox" });
+    expect(inputs.ok).toBe(true);
+    expect((inputs.matches as Array<{ selector: string }>).map((m) => m.selector)).toEqual([
+      "#email",
+    ]);
+  });
+
+  test("check defaults checked to true and single-axis scroll preserves the other axis", async () => {
+    class MockInput {
+      tagName = "INPUT";
+      type = "checkbox";
+      checked = false;
+      click() {
+        this.checked = !this.checked;
+      }
+    }
+    const prevHtmlInput = (globalThis as unknown as { HTMLInputElement?: unknown })
+      .HTMLInputElement;
+    (globalThis as unknown as { HTMLInputElement: unknown }).HTMLInputElement = MockInput;
+    const checkbox = new MockInput();
+    let lastScrollTo: { left?: number; top?: number } | null = null;
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test/app",
+    };
+    (globalThis as unknown as { document: unknown }).document = {
+      body: {},
+      scrollingElement: {
+        scrollLeft: 120,
+        scrollTop: 50,
+        scrollTo(opts: { left?: number; top?: number }) {
+          lastScrollTo = opts;
+        },
+        scrollBy() {},
+      },
+      querySelector: (sel: string) => (sel === "#agree" ? checkbox : null),
+      elementFromPoint: () => null,
+    };
+    state.executeScript = ({ func, args }) => [{ result: func(...args) }];
+    try {
+      const checkedRes = await runTool("check", { tabId: 1, selector: "#agree" });
+      expect(checkedRes.ok).toBe(true);
+      expect(checkbox.checked).toBe(true);
+
+      const scrollRes = await runTool("scroll", { tabId: 1, y: 300 });
+      expect(scrollRes.ok).toBe(true);
+      expect(lastScrollTo).toMatchObject({ left: 120, top: 300 });
+    } finally {
+      (globalThis as unknown as { HTMLInputElement?: unknown }).HTMLInputElement = prevHtmlInput;
+    }
+  });
 });

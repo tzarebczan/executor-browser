@@ -1262,15 +1262,16 @@ export const BrowserToolsLive = Layer.effect(
                     ) {
                       return { ok: false, error: "Target is not a checkbox or radio" };
                     }
-                    if (el.checked !== Boolean(opts.checked)) el.click();
+                    const desired = opts.checked === undefined ? true : Boolean(opts.checked);
+                    if (el.checked !== desired) el.click();
                   }
                   if (kind === "scroll") {
                     const scroller = el ?? document.scrollingElement;
                     if (scroller) {
                       if (opts.x != null || opts.y != null) {
                         scroller.scrollTo({
-                          left: Number(opts.x) || 0,
-                          top: Number(opts.y) || 0,
+                          left: opts.x != null ? Number(opts.x) || 0 : scroller.scrollLeft || 0,
+                          top: opts.y != null ? Number(opts.y) || 0 : scroller.scrollTop || 0,
                           behavior: "instant",
                         });
                       } else {
@@ -1378,7 +1379,7 @@ export const BrowserToolsLive = Layer.effect(
         const selector = typeof args.selector === "string" ? args.selector.trim() : "";
         const text = String(args.text ?? "").toLowerCase();
         const role = String(args.role ?? "").toLowerCase();
-        const limit = Math.min(100, Number(args.limit) || 20);
+        const limit = Math.max(1, Math.min(100, Math.floor(Number(args.limit) || 20)));
         const includeHidden = args.includeHidden === true;
         if (selector) {
           const tab = yield* resolveTab(tabId, "find");
@@ -1495,6 +1496,25 @@ export const BrowserToolsLive = Layer.effect(
                       }
                       return true;
                     };
+                    const implicitRoleFor = (el: Element, tag: string): string => {
+                      if (tag === "a") return "link";
+                      if (tag === "button") return "button";
+                      if (tag === "textarea") return "textbox";
+                      if (tag === "select") return "combobox";
+                      if (tag === "img") return "img";
+                      if (tag === "nav") return "navigation";
+                      if (tag === "main") return "main";
+                      if (/^h[1-6]$/.test(tag)) return "heading";
+                      if (tag === "input") {
+                        const inputType = (el.getAttribute("type") || "text").toLowerCase();
+                        if (inputType === "checkbox") return "checkbox";
+                        if (inputType === "radio") return "radio";
+                        if (inputType === "search") return "searchbox";
+                        if (["button", "submit", "reset"].includes(inputType)) return "button";
+                        return "textbox";
+                      }
+                      return tag;
+                    };
                     const matched: Array<Record<string, unknown>> = [];
                     for (const el of Array.from(queried)) {
                       if (matched.length >= opts.limit) break;
@@ -1502,7 +1522,14 @@ export const BrowserToolsLive = Layer.effect(
                       const tag = el.tagName.toLowerCase();
                       const rawRole = el.getAttribute("role") || "";
                       const elRole = rawRole.toLowerCase();
-                      if (opts.role && (elRole || tag) !== opts.role) continue;
+                      const implied = implicitRoleFor(el, tag);
+                      if (
+                        opts.role &&
+                        elRole !== opts.role &&
+                        implied !== opts.role &&
+                        tag !== opts.role
+                      )
+                        continue;
                       const label =
                         el.getAttribute("aria-label") || el.getAttribute("placeholder") || "";
                       const innerText = (htmlEl.innerText || "").trim();
@@ -1551,13 +1578,39 @@ export const BrowserToolsLive = Layer.effect(
 
         const result = yield* takeSnapshot(tabId, {
           remember: false,
+          maxNodes: 1000,
           includeHidden: args.includeHidden === true,
         });
         if (!result.ok) return result;
         const snapshot = result.snapshot as { nodes?: readonly SnapshotNode[] } | undefined;
+        const implicitSnapshotRole = (node: SnapshotNode): string => {
+          const tag = String(node.tag || "").toLowerCase();
+          if (tag === "a") return "link";
+          if (tag === "button") return "button";
+          if (tag === "textarea") return "textbox";
+          if (tag === "select") return "combobox";
+          if (tag === "img") return "img";
+          if (tag === "nav") return "navigation";
+          if (tag === "main") return "main";
+          if (/^h[1-6]$/.test(tag)) return "heading";
+          if (tag === "input") {
+            const inputType = String(node.type || "text").toLowerCase();
+            if (inputType === "checkbox") return "checkbox";
+            if (inputType === "radio") return "radio";
+            if (inputType === "search") return "searchbox";
+            if (["button", "submit", "reset"].includes(inputType)) return "button";
+            return "textbox";
+          }
+          return tag;
+        };
         const matches = (snapshot?.nodes ?? [])
           .filter((node) => {
-            if (role && String(node.role || node.tag || "").toLowerCase() !== role) return false;
+            if (role) {
+              const explicit = String(node.role || "").toLowerCase();
+              const tag = String(node.tag || "").toLowerCase();
+              const implied = implicitSnapshotRole(node);
+              if (explicit !== role && implied !== role && tag !== role) return false;
+            }
             return !text || `${node.name ?? ""} ${node.text ?? ""}`.toLowerCase().includes(text);
           })
           .slice(0, limit)

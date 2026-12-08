@@ -19,6 +19,8 @@ interface NetworkRecord {
   readonly tabId: number;
   status?: number | undefined;
   mimeType?: string | undefined;
+  failed?: boolean | undefined;
+  errorText?: string | undefined;
 }
 
 interface DialogRecord {
@@ -135,6 +137,22 @@ export const CdpToolsLive = Layer.effect(
             timestamp: typeof params.timestamp === "number" ? params.timestamp : undefined,
             tabId,
           });
+        } else if (method === "Runtime.exceptionThrown") {
+          const details = (params.exceptionDetails ?? {}) as {
+            text?: unknown;
+            exception?: { description?: unknown; value?: unknown };
+          };
+          const text =
+            details.exception?.description ??
+            details.exception?.value ??
+            details.text ??
+            "Uncaught exception";
+          append(consoleByTab, tabId, {
+            level: "error",
+            text: redactText(text),
+            timestamp: typeof params.timestamp === "number" ? params.timestamp : undefined,
+            tabId,
+          });
         } else if (method === "Log.entryAdded") {
           const entry = (params.entry ?? {}) as {
             level?: unknown;
@@ -164,6 +182,15 @@ export const CdpToolsLive = Layer.effect(
           if (request) {
             if (typeof resp.status === "number") request.status = resp.status;
             if (typeof resp.mimeType === "string") request.mimeType = resp.mimeType;
+          }
+        } else if (method === "Network.loadingFailed") {
+          const items = networkByTab.get(tabId) ?? [];
+          const request = [...items].reverse().find((item) => item.requestId === params.requestId);
+          if (request) {
+            request.failed = true;
+            if (typeof params.errorText === "string" && params.errorText) {
+              request.errorText = redactText(params.errorText, 200);
+            }
           }
         } else if (method === "Page.javascriptDialogOpening") {
           dialogByTab.set(tabId, {
@@ -201,13 +228,22 @@ export const CdpToolsLive = Layer.effect(
         await chrome.debugger.detach({ tabId }).catch(() => {});
         throw new Error("Developer tools were turned off while attaching");
       }
+      try {
+        await Promise.all([
+          sendCdp(tabId, "Runtime.enable"),
+          sendCdp(tabId, "Log.enable"),
+          sendCdp(tabId, "Network.enable"),
+          sendCdp(tabId, "Page.enable"),
+        ]);
+      } catch (error) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        throw error;
+      }
+      if (globalDetachEpoch !== globalBefore || (tabDetachEpoch.get(tabId) ?? 0) !== tabBefore) {
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        throw new Error("Developer tools were turned off while attaching");
+      }
       attachedTabs.set(tabId, scope);
-      await Promise.all([
-        sendCdp(tabId, "Runtime.enable"),
-        sendCdp(tabId, "Log.enable"),
-        sendCdp(tabId, "Network.enable"),
-        sendCdp(tabId, "Page.enable"),
-      ]);
     };
 
     const beginCaptureGuard = (tabId: number, scope: CdpAccessScope) => {
@@ -254,7 +290,8 @@ export const CdpToolsLive = Layer.effect(
           const filter = args.filter;
           requests = requests.filter((item) => item.url.includes(filter));
         }
-        requests = requests.slice(-Math.min(500, Number(args.limit) || 100));
+        const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit) || 100)));
+        requests = requests.slice(-limit);
         if (args.clear) networkByTab.set(tabId, []);
         return { ok: true, requests };
       }

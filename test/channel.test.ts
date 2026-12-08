@@ -103,6 +103,7 @@ describe("channel", () => {
         accessMode: "limited",
       },
     };
+    let patchStarted = false;
     let patchAborted = false;
     let resultPosted = false;
 
@@ -125,6 +126,7 @@ describe("channel", () => {
         });
       }
       if (method === "PATCH") {
+        patchStarted = true;
         return new Promise((_resolve, reject) => {
           const abort = () => {
             patchAborted = true;
@@ -145,14 +147,15 @@ describe("channel", () => {
       Effect.gen(function* () {
         const channel = yield* BrowserChannel;
         yield* channel.start();
-        const deadline = Date.now() + 500;
-        while (!resultPosted && Date.now() < deadline) {
+        const deadline = Date.now() + 1000;
+        while ((!resultPosted || !patchStarted) && Date.now() < deadline) {
           yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
         }
+        expect(patchStarted).toBe(true);
         expect(resultPosted).toBe(true);
         expect(patchAborted).toBe(false);
         yield* channel.stop();
-        const abortDeadline = Date.now() + 300;
+        const abortDeadline = Date.now() + 1000;
         while (!patchAborted && Date.now() < abortDeadline) {
           yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
         }
