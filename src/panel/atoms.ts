@@ -6,6 +6,7 @@ import { ExtensionClient } from "./client.ts";
 export interface ConnectInput {
   readonly executorUrl: string;
   readonly executorApiKey?: string | undefined;
+  readonly reason?: "auto" | "manual" | undefined;
 }
 
 export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) {
@@ -59,12 +60,17 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   const connectAtom = runtime.fn((input: ConnectInput, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      yield* client.call({
-        _tag: "SaveSecrets",
-        executorUrl: input.executorUrl,
-        ...(input.executorApiKey ? { executorApiKey: input.executorApiKey } : {}),
+      if (input.reason !== "auto") {
+        yield* client.call({
+          _tag: "SaveSecrets",
+          executorUrl: input.executorUrl,
+          ...(input.executorApiKey ? { executorApiKey: input.executorApiKey } : {}),
+        });
+      }
+      const verdict = yield* client.call({
+        _tag: "VerifyExecutorAuth",
+        ...(input.reason ? { reason: input.reason } : {}),
       });
-      const verdict = yield* client.call({ _tag: "VerifyExecutorAuth" });
       get.refresh(statusAtom);
       return verdict;
     }),

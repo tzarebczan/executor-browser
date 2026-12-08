@@ -9,13 +9,15 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const extensionDir = join(root, "extension");
 const distDir = join(root, "dist");
+const skipCheck = process.argv.includes("--skip-check");
 
-const buildResult = spawnSync("bun", ["scripts/build.ts"], {
+const stepCmd = skipCheck ? ["scripts/build.ts"] : ["run", "check"];
+const buildResult = spawnSync("bun", stepCmd, {
   cwd: root,
   stdio: "inherit",
 });
@@ -68,7 +70,11 @@ function walkFiles(dir: string): string[] {
   return results;
 }
 
-const builtFiles = walkFiles(extensionDir);
+const builtFiles = walkFiles(extensionDir)
+  .map((full) => relative(extensionDir, full).replaceAll("\\", "/"))
+  .filter((rel) => !rel.endsWith(".DS_Store"))
+  .sort();
+
 const mapFiles = builtFiles.filter((file) => file.endsWith(".map"));
 if (mapFiles.length > 0) {
   throw new Error(`Unexpected sourcemap files in extension/: ${mapFiles.join(", ")}`);
@@ -81,15 +87,36 @@ if (existsSync(archivePath)) {
   rmSync(archivePath);
 }
 
-const zipResult = spawnSync("zip", ["-rq", "-X", archivePath, ".", "-x", "*.DS_Store", "*.map"], {
-  cwd: extensionDir,
-  stdio: "inherit",
-});
-if (zipResult.error) {
-  throw zipResult.error;
-}
-if ((zipResult.status ?? 1) !== 0) {
-  throw new Error(`zip failed with exit code ${String(zipResult.status)}`);
+const pythonScript = `
+import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+files = sys.argv[3:]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for rel in files:
+        info = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        with open(os.path.join(src, rel), "rb") as fh:
+            zf.writestr(info, fh.read())
+`;
+
+const pyResult = spawnSync(
+  "python3",
+  ["-c", pythonScript, extensionDir, archivePath, ...builtFiles],
+  {
+    cwd: root,
+    stdio: "inherit",
+  },
+);
+if (pyResult.error || (pyResult.status ?? 1) !== 0) {
+  const zipResult = spawnSync("zip", ["-q", "-X", archivePath, ...builtFiles], {
+    cwd: extensionDir,
+    stdio: "inherit",
+  });
+  if (zipResult.error) throw zipResult.error;
+  if ((zipResult.status ?? 1) !== 0) {
+    throw new Error(`zip failed with exit code ${String(zipResult.status)}`);
+  }
 }
 
 const bytes = readFileSync(archivePath);

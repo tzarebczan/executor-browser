@@ -292,7 +292,7 @@ export function PanelApp({
       !status.settings.authRejected &&
       status.executor.ok
     ) {
-      void runConnect({ executorUrl: saved });
+      void runConnect({ executorUrl: saved, reason: "auto" });
     }
   }, [autoBoot, runConnect, runDetect, saveUrl, status]);
 

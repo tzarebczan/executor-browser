@@ -581,6 +581,7 @@ export const BrowserChannelLive = Layer.effect(
             response = maybeExchange.value.response;
             text = maybeExchange.value.text;
           } else if (!retried.ok && retried.invalid) {
+            yield* browserTools.detachAll().pipe(Effect.ignore);
             yield* Ref.update(stateRef, (state): ChannelState =>
               state.generation === generation
                 ? {
@@ -608,6 +609,7 @@ export const BrowserChannelLive = Layer.effect(
           const { error } = parseBridgeError(text);
           const message = error || "Disconnected from Executor dashboard.";
           yield* markAuthRejected(boundCredentialGen, message);
+          yield* browserTools.detachAll().pipe(Effect.ignore);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -649,6 +651,7 @@ export const BrowserChannelLive = Layer.effect(
 
         if (response.status === 403) {
           yield* markAuthRejected(boundCredentialGen);
+          yield* browserTools.detachAll().pipe(Effect.ignore);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -666,6 +669,7 @@ export const BrowserChannelLive = Layer.effect(
 
         if (response.status === 401) {
           yield* markAuthRejected(boundCredentialGen);
+          yield* browserTools.detachAll().pipe(Effect.ignore);
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -815,6 +819,7 @@ export const BrowserChannelLive = Layer.effect(
             const fresh = yield* ensureFreshSettings(false);
             if (!fresh.ok) {
               if (fresh.invalid) {
+                yield* browserTools.detachAll().pipe(Effect.ignore);
                 yield* Ref.update(stateRef, (state): ChannelState =>
                   state.generation === generation
                     ? { ...state, mode: "error", authRejected: true, lastError: fresh.error }
@@ -862,6 +867,7 @@ export const BrowserChannelLive = Layer.effect(
 
             if (response.status === 403) {
               yield* markAuthRejected(boundCredentialGen);
+              yield* browserTools.detachAll().pipe(Effect.ignore);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {
@@ -888,6 +894,7 @@ export const BrowserChannelLive = Layer.effect(
                   return "continue" as const;
                 }
                 if (retryRefresh.invalid) {
+                  yield* browserTools.detachAll().pipe(Effect.ignore);
                   yield* Ref.update(stateRef, (state): ChannelState =>
                     state.generation === generation
                       ? {
@@ -912,6 +919,7 @@ export const BrowserChannelLive = Layer.effect(
                 return "continue" as const;
               }
               yield* markAuthRejected(boundCredentialGen);
+              yield* browserTools.detachAll().pipe(Effect.ignore);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {
@@ -932,6 +940,7 @@ export const BrowserChannelLive = Layer.effect(
               const { error } = parseBridgeError(text);
               const message = error || "Disconnected from Executor dashboard.";
               yield* markAuthRejected(boundCredentialGen, message);
+              yield* browserTools.detachAll().pipe(Effect.ignore);
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
                   ? {

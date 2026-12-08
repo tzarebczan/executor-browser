@@ -75,7 +75,10 @@ export const RuntimeRequest = Schema.Union([
     executorUrl: Schema.String,
   }),
   Schema.Struct({ _tag: Schema.Literal("CancelDeviceSignIn") }),
-  Schema.Struct({ _tag: Schema.Literal("VerifyExecutorAuth") }),
+  Schema.Struct({
+    _tag: Schema.Literal("VerifyExecutorAuth"),
+    reason: Schema.optionalKey(Schema.Literals(["auto", "manual"])),
+  }),
   Schema.Struct({ _tag: Schema.Literal("StartControlSession") }),
   Schema.Struct({ _tag: Schema.Literal("EndControlSession") }),
   Schema.Struct({

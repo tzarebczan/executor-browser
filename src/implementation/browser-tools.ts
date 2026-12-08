@@ -60,6 +60,7 @@ export class BrowserTools extends Context.Service<
     readonly detachAll: () => Effect.Effect<void>;
     readonly detachTab: (tabId: number) => Effect.Effect<void>;
     readonly purgeTab: (tabId: number) => Effect.Effect<void>;
+    readonly clearSnapshots: () => Effect.Effect<void>;
     readonly hasAttachedTab: (tabId: number) => boolean;
     readonly checkTabScope: (tab: chrome.tabs.Tab) => Effect.Effect<boolean>;
     readonly runBrowserTool: (
@@ -78,6 +79,13 @@ export const BrowserToolsLive = Layer.effect(
     const storageLayer = Layer.succeed(ChromeStorage, storage);
     const snapshotHandles = new Map<number, SnapshotCacheEntry>();
     let lastToolCaptureAt = 0;
+
+    const normalizeScriptResult = (raw: unknown): Record<string, unknown> => {
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        return raw as Record<string, unknown>;
+      }
+      return { ok: false, error: "Script did not run" };
+    };
 
     const clearSnapshotHandle = (tabId: number | null | undefined) => {
       if (tabId != null) snapshotHandles.delete(Number(tabId));
@@ -345,8 +353,12 @@ export const BrowserToolsLive = Layer.effect(
                   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                   const loopback =
                     host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host === "0.0.0.0" ||
                     host === "::1" ||
                     host === "[::1]" ||
+                    host === "::ffff:127.0.0.1" ||
+                    host === "[::ffff:127.0.0.1]" ||
                     /^127(?:\.\d{1,3}){3}$/.test(host);
                   for (const item of opts.blocked) {
                     if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -450,7 +462,7 @@ export const BrowserToolsLive = Layer.effect(
           title: top?.title || tab.title || "",
           nodes,
         };
-        if (result.url) {
+        if (result.url && options.remember !== false) {
           rememberSnapshot(tab.id, { url: result.url, nodes: result.nodes });
         }
         return {
@@ -490,7 +502,7 @@ export const BrowserToolsLive = Layer.effect(
           clickAccess.settings.accessMode === "limited" &&
           clickAccess.settings.allowedHosts.length > 0;
         if (clickRestrictFrames && frameId != null && frameId !== 0) {
-          frameId = undefined;
+          return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
         }
         const clickBlocked = blockedOriginDescriptors(
           clickAccess.settings.executorUrl,
@@ -533,8 +545,12 @@ export const BrowserToolsLive = Layer.effect(
                     const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                     const loopback =
                       host === "localhost" ||
+                      host.endsWith(".localhost") ||
+                      host === "0.0.0.0" ||
                       host === "::1" ||
                       host === "[::1]" ||
+                      host === "::ffff:127.0.0.1" ||
+                      host === "[::ffff:127.0.0.1]" ||
                       /^127(?:\.\d{1,3}){3}$/.test(host);
                     for (const item of opts.blocked) {
                       if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -559,28 +575,35 @@ export const BrowserToolsLive = Layer.effect(
                   } catch {
                     return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                   }
-                  let el: Element | null = null;
-                  if (opts.selector) el = document.querySelector(opts.selector);
-                  if (!el && opts.x != null && opts.y != null) {
-                    el = document.elementFromPoint(opts.x, opts.y);
+                  try {
+                    let el: Element | null = null;
+                    if (opts.selector) el = document.querySelector(opts.selector);
+                    if (!el && opts.x != null && opts.y != null) {
+                      el = document.elementFromPoint(opts.x, opts.y);
+                    }
+                    if (!el) return { ok: false, error: "Element not found" };
+                    const htmlEl = el as HTMLElement;
+                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                    htmlEl.focus?.();
+                    htmlEl.click();
+                    return {
+                      ok: true,
+                      tag: el.tagName.toLowerCase(),
+                      text: (htmlEl.innerText || "").trim().slice(0, 80),
+                    };
+                  } catch (error) {
+                    return {
+                      ok: false,
+                      error: error instanceof Error ? error.message : String(error),
+                    };
                   }
-                  if (!el) return { ok: false, error: "Element not found" };
-                  const htmlEl = el as HTMLElement;
-                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                  htmlEl.focus?.();
-                  htmlEl.click();
-                  return {
-                    ok: true,
-                    tag: el.tagName.toLowerCase(),
-                    text: (htmlEl.innerText || "").trim().slice(0, 80),
-                  };
                 },
               }),
             catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           }),
         );
         if (navigated) clearSnapshotHandle(tab.id);
-        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        const scriptResult = normalizeScriptResult(execResults[0]?.result);
         return {
           ...scriptResult,
           tabId: tab.id,
@@ -596,68 +619,144 @@ export const BrowserToolsLive = Layer.effect(
         if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
         if (args.text == null) return { ok: false, error: "text required" };
 
+        let selector = typeof args.selector === "string" ? args.selector : undefined;
+        let frameId = typeof args.frameId === "number" ? args.frameId : undefined;
+        const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
+        if (!selector && nodeIndex != null) {
+          const cached = snapshotHandles.get(tab.id);
+          const handle = cached && cached.url === tab.url ? cached.nodes[nodeIndex] : undefined;
+          if (!handle) {
+            clearSnapshotHandle(tab.id);
+            return { ok: false, error: "Snapshot handle expired; take a new snapshot" };
+          }
+          selector = handle.selector;
+          frameId = handle.frameId;
+        }
+
+        const typeAccess = yield* getAccessState;
+        const typeRestrictFrames =
+          typeAccess.settings.accessMode === "limited" &&
+          typeAccess.settings.allowedHosts.length > 0;
+        if (typeRestrictFrames && frameId != null && frameId !== 0) {
+          return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
+        }
+        const typeBlocked = blockedOriginDescriptors(
+          typeAccess.settings.executorUrl,
+          typeAccess.settings.knownExecutorUrls,
+        );
+        const typeAllowedHosts =
+          typeAccess.settings.accessMode === "limited" ? typeAccess.settings.allowedHosts : [];
+
         const execResults = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
-              target: { tabId: tab.id! },
+              target:
+                frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
               args: [
                 {
                   text: String(args.text),
-                  selector: typeof args.selector === "string" ? args.selector : undefined,
+                  selector,
                   submit: Boolean(args.submit),
+                  blocked: typeBlocked,
+                  allowedHosts: typeAllowedHosts,
                 },
               ],
-              func: (opts: { text: string; selector?: string | undefined; submit: boolean }) => {
-                const isEditable = (node: Element | null): boolean =>
-                  Boolean(
-                    node &&
-                    node !== document.body &&
-                    node !== document.documentElement &&
-                    ("value" in node || (node as HTMLElement).isContentEditable === true),
-                  );
-                let el: Element | null = null;
-                if (opts.selector) {
-                  el = document.querySelector(opts.selector);
-                  if (!el) return { ok: false, error: `Element not found: ${opts.selector}` };
-                } else {
-                  const active = document.activeElement;
-                  el = isEditable(active)
-                    ? active
-                    : (document.querySelector(
-                        "input:focus, textarea:focus, [contenteditable=true]:focus",
-                      ) ??
-                      document.querySelector(
-                        "input:not([type=hidden]), textarea, [contenteditable=true]",
-                      ));
-                }
-                if (!el) return { ok: false, error: "No input focused, click a field first" };
-                const htmlEl = el as HTMLElement & { value?: string };
-                htmlEl.focus();
-                if ("value" in htmlEl) {
-                  htmlEl.value = opts.text;
-                  htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
-                  htmlEl.dispatchEvent(new Event("change", { bubbles: true }));
-                } else if (htmlEl.isContentEditable) {
-                  htmlEl.textContent = opts.text;
-                  htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
-                }
-                if (opts.submit) {
-                  const form = htmlEl.closest("form");
-                  if (form) {
-                    if (typeof form.requestSubmit === "function") form.requestSubmit();
-                    else form.submit();
-                  } else {
-                    htmlEl.dispatchEvent(
-                      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-                    );
+              func: (opts: {
+                text: string;
+                selector?: string | undefined;
+                submit: boolean;
+                blocked: readonly BlockedOriginDescriptor[];
+                allowedHosts: readonly string[];
+              }) => {
+                try {
+                  const parsed = new URL(location.href);
+                  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                   }
+                  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                  const loopback =
+                    host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host === "0.0.0.0" ||
+                    host === "::1" ||
+                    host === "[::1]" ||
+                    host === "::ffff:127.0.0.1" ||
+                    host === "[::ffff:127.0.0.1]" ||
+                    /^127(?:\.\d{1,3}){3}$/.test(host);
+                  for (const item of opts.blocked) {
+                    if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                    if (host === item.host || (loopback && item.loopback)) {
+                      return {
+                        ok: false,
+                        error: "Cannot run browser tools in a restricted frame.",
+                      };
+                    }
+                  }
+                  if (
+                    opts.allowedHosts.length > 0 &&
+                    !opts.allowedHosts.some(
+                      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                    )
+                  ) {
+                    return { ok: false, error: "Frame host is outside the configured allowlist." };
+                  }
+                  const isEditable = (node: Element | null): boolean =>
+                    Boolean(
+                      node &&
+                      node !== document.body &&
+                      node !== document.documentElement &&
+                      ("value" in node || (node as HTMLElement).isContentEditable === true),
+                    );
+                  let el: Element | null = null;
+                  if (opts.selector) {
+                    el = document.querySelector(opts.selector);
+                    if (!el) return { ok: false, error: `Element not found: ${opts.selector}` };
+                  } else {
+                    const active = document.activeElement;
+                    el = isEditable(active)
+                      ? active
+                      : (document.querySelector(
+                          "input:focus, textarea:focus, [contenteditable=true]:focus",
+                        ) ??
+                        document.querySelector(
+                          "input:not([type=hidden]), textarea, [contenteditable=true]",
+                        ));
+                  }
+                  if (!el) return { ok: false, error: "No input focused, click a field first" };
+                  const htmlEl = el as HTMLElement & { value?: string };
+                  htmlEl.focus();
+                  if ("value" in htmlEl) {
+                    htmlEl.value = opts.text;
+                    htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
+                    htmlEl.dispatchEvent(new Event("change", { bubbles: true }));
+                  } else if (htmlEl.isContentEditable) {
+                    htmlEl.textContent = opts.text;
+                    htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
+                  }
+                  if (opts.submit) {
+                    const form = htmlEl.closest("form");
+                    if (form) {
+                      if (typeof form.requestSubmit === "function") form.requestSubmit();
+                      else form.submit();
+                    } else {
+                      htmlEl.dispatchEvent(
+                        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+                      );
+                    }
+                  }
+                  return { ok: true, tag: htmlEl.tagName.toLowerCase() };
+                } catch (error) {
+                  return {
+                    ok: false,
+                    error: error instanceof Error ? error.message : String(error),
+                  };
                 }
-                return { ok: true, tag: htmlEl.tagName.toLowerCase() };
               },
             }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         });
-        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        const scriptResult = normalizeScriptResult(execResults[0]?.result);
         return { ...scriptResult, tabId: tab.id };
       });
 
@@ -903,7 +1002,10 @@ export const BrowserToolsLive = Layer.effect(
           actionAccess.settings.accessMode === "limited" &&
           actionAccess.settings.allowedHosts.length > 0;
         const rawFrameId = typeof target.frameId === "number" ? target.frameId : undefined;
-        const frameId = actionRestrictFrames && rawFrameId !== 0 ? undefined : rawFrameId;
+        if (actionRestrictFrames && rawFrameId != null && rawFrameId !== 0) {
+          return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
+        }
+        const frameId = rawFrameId;
         const scriptTarget =
           frameId == null ? { tabId: tab.id } : { tabId: tab.id, frameIds: [frameId] };
         const actionBlocked = blockedOriginDescriptors(
@@ -933,8 +1035,12 @@ export const BrowserToolsLive = Layer.effect(
                   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
                   const loopback =
                     host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host === "0.0.0.0" ||
                     host === "::1" ||
                     host === "[::1]" ||
+                    host === "::ffff:127.0.0.1" ||
+                    host === "[::ffff:127.0.0.1]" ||
                     /^127(?:\.\d{1,3}){3}$/.test(host);
                   for (const item of blocked) {
                     if (parsed.protocol !== item.protocol || port !== item.port) continue;
@@ -956,112 +1062,125 @@ export const BrowserToolsLive = Layer.effect(
                 } catch {
                   return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                 }
-                let el: Element | null =
-                  typeof opts.selector === "string" ? document.querySelector(opts.selector) : null;
-                if (!el && typeof opts.x === "number" && typeof opts.y === "number") {
-                  el = document.elementFromPoint(opts.x, opts.y);
-                }
-                if (!el && !["press", "scroll"].includes(kind)) {
-                  return { ok: false, error: "Element not found" };
-                }
-                const htmlEl = el as HTMLElement | null;
-                if (kind === "focus") htmlEl?.focus();
-                if (kind === "hover" && htmlEl) {
-                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                  for (const type of ["pointerover", "mouseover", "pointerenter", "mouseenter"]) {
-                    htmlEl.dispatchEvent(
-                      new MouseEvent(type, {
-                        bubbles: true,
-                        clientX: Number(opts.x) || 0,
-                        clientY: Number(opts.y) || 0,
-                      }),
-                    );
+                try {
+                  let el: Element | null =
+                    typeof opts.selector === "string"
+                      ? document.querySelector(opts.selector)
+                      : null;
+                  if (!el && typeof opts.x === "number" && typeof opts.y === "number") {
+                    el = document.elementFromPoint(opts.x, opts.y);
                   }
-                }
-                if (kind === "dblclick" && htmlEl) {
-                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                  htmlEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
-                }
-                if (kind === "press") {
-                  const keyTarget =
-                    htmlEl ?? (document.activeElement as HTMLElement | null) ?? document.body;
-                  const modifiers = Array.isArray(opts.modifiers)
-                    ? (opts.modifiers as string[])
-                    : [];
-                  const key = String(opts.key ?? "");
-                  const init: KeyboardEventInit = {
-                    key,
-                    code: key,
-                    bubbles: true,
-                    altKey: modifiers.includes("Alt"),
-                    ctrlKey: modifiers.includes("Control"),
-                    metaKey: modifiers.includes("Meta"),
-                    shiftKey: modifiers.includes("Shift"),
-                  };
-                  keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
-                  keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
-                  if (key === "Enter") keyTarget.closest?.("form")?.requestSubmit?.();
-                }
-                if (kind === "select") {
-                  if (!(el instanceof HTMLSelectElement)) {
-                    return { ok: false, error: "Target is not a select" };
+                  if (!el && !["press", "scroll"].includes(kind)) {
+                    return { ok: false, error: "Element not found" };
                   }
-                  const values = new Set(
-                    Array.isArray(opts.values) ? (opts.values as string[]) : [],
-                  );
-                  for (const option of el.options) option.selected = values.has(option.value);
-                  el.dispatchEvent(new Event("input", { bubbles: true }));
-                  el.dispatchEvent(new Event("change", { bubbles: true }));
-                }
-                if (kind === "check") {
-                  if (
-                    !(el instanceof HTMLInputElement) ||
-                    !["checkbox", "radio"].includes(el.type)
-                  ) {
-                    return { ok: false, error: "Target is not a checkbox or radio" };
-                  }
-                  if (el.checked !== Boolean(opts.checked)) el.click();
-                }
-                if (kind === "scroll") {
-                  const scroller = el ?? document.scrollingElement;
-                  if (scroller) {
-                    if (opts.x != null || opts.y != null) {
-                      scroller.scrollTo({
-                        left: Number(opts.x) || 0,
-                        top: Number(opts.y) || 0,
-                        behavior: "instant",
-                      });
-                    } else {
-                      scroller.scrollBy({
-                        left: Number(opts.deltaX) || 0,
-                        top: Number(opts.deltaY) || 0,
-                        behavior: "instant",
-                      });
+                  const htmlEl = el as HTMLElement | null;
+                  if (kind === "focus") htmlEl?.focus();
+                  if (kind === "hover" && htmlEl) {
+                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                    for (const type of ["pointerover", "mouseover", "pointerenter", "mouseenter"]) {
+                      htmlEl.dispatchEvent(
+                        new MouseEvent(type, {
+                          bubbles: true,
+                          clientX: Number(opts.x) || 0,
+                          clientY: Number(opts.y) || 0,
+                        }),
+                      );
                     }
                   }
-                }
-                if (kind === "upload") {
-                  if (!(el instanceof HTMLInputElement) || el.type !== "file") {
-                    return { ok: false, error: "Target is not a file input" };
+                  if (kind === "dblclick" && htmlEl) {
+                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                    htmlEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
                   }
-                  const transfer = new DataTransfer();
-                  const files = Array.isArray(opts.files)
-                    ? (opts.files as Array<{ name: string; dataBase64: string; mimeType?: string }>)
-                    : [];
-                  for (const item of files) {
-                    const raw = atob(item.dataBase64);
-                    const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
-                    transfer.items.add(
-                      new File([bytes], item.name, {
-                        type: item.mimeType || "application/octet-stream",
-                      }),
+                  if (kind === "press") {
+                    const keyTarget =
+                      htmlEl ?? (document.activeElement as HTMLElement | null) ?? document.body;
+                    const modifiers = Array.isArray(opts.modifiers)
+                      ? (opts.modifiers as string[])
+                      : [];
+                    const key = String(opts.key ?? "");
+                    const init: KeyboardEventInit = {
+                      key,
+                      code: key,
+                      bubbles: true,
+                      altKey: modifiers.includes("Alt"),
+                      ctrlKey: modifiers.includes("Control"),
+                      metaKey: modifiers.includes("Meta"),
+                      shiftKey: modifiers.includes("Shift"),
+                    };
+                    keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
+                    keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
+                    if (key === "Enter") keyTarget.closest?.("form")?.requestSubmit?.();
+                  }
+                  if (kind === "select") {
+                    if (!(el instanceof HTMLSelectElement)) {
+                      return { ok: false, error: "Target is not a select" };
+                    }
+                    const values = new Set(
+                      Array.isArray(opts.values) ? (opts.values as string[]) : [],
                     );
+                    for (const option of el.options) option.selected = values.has(option.value);
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
                   }
-                  el.files = transfer.files;
-                  el.dispatchEvent(new Event("input", { bubbles: true }));
-                  el.dispatchEvent(new Event("change", { bubbles: true }));
+                  if (kind === "check") {
+                    if (
+                      !(el instanceof HTMLInputElement) ||
+                      !["checkbox", "radio"].includes(el.type)
+                    ) {
+                      return { ok: false, error: "Target is not a checkbox or radio" };
+                    }
+                    if (el.checked !== Boolean(opts.checked)) el.click();
+                  }
+                  if (kind === "scroll") {
+                    const scroller = el ?? document.scrollingElement;
+                    if (scroller) {
+                      if (opts.x != null || opts.y != null) {
+                        scroller.scrollTo({
+                          left: Number(opts.x) || 0,
+                          top: Number(opts.y) || 0,
+                          behavior: "instant",
+                        });
+                      } else {
+                        scroller.scrollBy({
+                          left: Number(opts.deltaX) || 0,
+                          top: Number(opts.deltaY) || 0,
+                          behavior: "instant",
+                        });
+                      }
+                    }
+                  }
+                  if (kind === "upload") {
+                    if (!(el instanceof HTMLInputElement) || el.type !== "file") {
+                      return { ok: false, error: "Target is not a file input" };
+                    }
+                    const transfer = new DataTransfer();
+                    const files = Array.isArray(opts.files)
+                      ? (opts.files as Array<{
+                          name: string;
+                          dataBase64: string;
+                          mimeType?: string;
+                        }>)
+                      : [];
+                    for (const item of files) {
+                      const raw = atob(item.dataBase64);
+                      const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+                      transfer.items.add(
+                        new File([bytes], item.name, {
+                          type: item.mimeType || "application/octet-stream",
+                        }),
+                      );
+                    }
+                    el.files = transfer.files;
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                  }
+                  return { ok: true, tag: el?.tagName?.toLowerCase() };
+                } catch (error) {
+                  return {
+                    ok: false,
+                    error: error instanceof Error ? error.message : String(error),
+                  };
                 }
-                return { ok: true, tag: el?.tagName?.toLowerCase() };
               },
             }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
@@ -1071,7 +1190,7 @@ export const BrowserToolsLive = Layer.effect(
           ? yield* withNavigationWatch(tab.id, runScript)
           : { value: yield* runScript, navigated: false };
         if (navigated) clearSnapshotHandle(tab.id);
-        const scriptResult = (execResults[0]?.result ?? {}) as Record<string, unknown>;
+        const scriptResult = normalizeScriptResult(execResults[0]?.result);
         const files = Array.isArray(args.files)
           ? (args.files as Array<{ name?: string }>).map((file) => file.name)
           : [];
@@ -1110,24 +1229,111 @@ export const BrowserToolsLive = Layer.effect(
 
     const findElements = (tabId: number | null, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {
-        const result = yield* takeSnapshot(tabId);
-        if (!result.ok) return result;
+        const selector = typeof args.selector === "string" ? args.selector.trim() : "";
         const text = String(args.text ?? "").toLowerCase();
         const role = String(args.role ?? "").toLowerCase();
+        const limit = Math.min(100, Number(args.limit) || 20);
+        if (selector && !role && !text) {
+          const tab = yield* resolveTab(tabId, "find");
+          if (!tab?.id) return { ok: false, error: "No tab", code: TOOL_CODES.noTab };
+          if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
+          const findAccess = yield* getAccessState;
+          const restrictFrames =
+            findAccess.settings.accessMode === "limited" &&
+            findAccess.settings.allowedHosts.length > 0;
+          const blocked = blockedOriginDescriptors(
+            findAccess.settings.executorUrl,
+            findAccess.settings.knownExecutorUrls,
+          );
+          const allowedHosts =
+            findAccess.settings.accessMode === "limited" ? findAccess.settings.allowedHosts : [];
+          const frames = yield* Effect.tryPromise({
+            try: () =>
+              chrome.scripting.executeScript({
+                target: { tabId: tab.id!, allFrames: !restrictFrames },
+                args: [{ selector, limit, blocked, allowedHosts }],
+                func: (opts: {
+                  selector: string;
+                  limit: number;
+                  blocked: readonly BlockedOriginDescriptor[];
+                  allowedHosts: readonly string[];
+                }) => {
+                  try {
+                    const parsed = new URL(location.href);
+                    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+                    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                    const loopback =
+                      host === "localhost" ||
+                      host.endsWith(".localhost") ||
+                      host === "0.0.0.0" ||
+                      host === "::1" ||
+                      host === "[::1]" ||
+                      host === "::ffff:127.0.0.1" ||
+                      host === "[::ffff:127.0.0.1]" ||
+                      /^127(?:\.\d{1,3}){3}$/.test(host);
+                    for (const item of opts.blocked) {
+                      if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                      if (host === item.host || (loopback && item.loopback)) return null;
+                    }
+                    if (
+                      opts.allowedHosts.length > 0 &&
+                      !opts.allowedHosts.some(
+                        (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                      )
+                    ) {
+                      return null;
+                    }
+                    const found = Array.from(document.querySelectorAll(opts.selector)).slice(
+                      0,
+                      opts.limit,
+                    );
+                    return found.map((el) => {
+                      const htmlEl = el as HTMLElement;
+                      const rect = el.getBoundingClientRect();
+                      return {
+                        tag: el.tagName.toLowerCase(),
+                        role: el.getAttribute("role") || undefined,
+                        text: (htmlEl.innerText || "").trim().slice(0, 80),
+                        selector: opts.selector,
+                        x: Math.round(rect.x + rect.width / 2),
+                        y: Math.round(rect.y + rect.height / 2),
+                      };
+                    });
+                  } catch {
+                    return null;
+                  }
+                },
+              }),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          });
+          const matches = frames
+            .flatMap((frame) => {
+              const items = Array.isArray(frame.result)
+                ? (frame.result as Array<Record<string, unknown>>)
+                : [];
+              return items.map((item) => ({ ...item, frameId: frame.frameId }));
+            })
+            .slice(0, limit);
+          return {
+            ok: true,
+            tab: { id: tab.id, url: tab.url, title: tab.title },
+            matches,
+          };
+        }
+
+        const result = yield* takeSnapshot(tabId, { remember: false });
+        if (!result.ok) return result;
         const snapshot = result.snapshot as { nodes?: readonly SnapshotNode[] } | undefined;
         const matches = (snapshot?.nodes ?? [])
           .filter((node) => {
-            if (
-              typeof args.selector === "string" &&
-              args.selector &&
-              node.selector !== args.selector
-            ) {
+            if (selector && node.selector !== selector) {
               return false;
             }
             if (role && String(node.role || node.tag || "").toLowerCase() !== role) return false;
             return !text || `${node.name ?? ""} ${node.text ?? ""}`.toLowerCase().includes(text);
           })
-          .slice(0, Math.min(100, Number(args.limit) || 20));
+          .slice(0, limit);
         return { ok: true, tab: result.tab, matches };
       });
 
@@ -1420,6 +1626,7 @@ export const BrowserToolsLive = Layer.effect(
       detachAll: () => cdpTools.detachAll(),
       detachTab: (tabId) => cdpTools.detachTab(tabId),
       purgeTab: (tabId) => cdpTools.purgeTab(tabId),
+      clearSnapshots: () => Effect.sync(() => snapshotHandles.clear()),
       hasAttachedTab: (tabId) => cdpTools.hasAttachedTab(tabId),
       checkTabScope,
       runBrowserTool,

@@ -347,6 +347,9 @@ describe("browser-tools", () => {
         return form;
       },
     };
+    (globalThis as unknown as { location: unknown }).location = {
+      href: "https://example.test",
+    };
     (globalThis as unknown as { document: unknown }).document = {
       activeElement: element,
       body: {},
@@ -632,5 +635,71 @@ describe("browser-tools", () => {
     expect(result.ok).toBe(false);
     expect(String(result.error)).toMatch(/restricted frame/i);
     expect(clicked).toBe(false);
+  });
+
+  test("type refuses to write inside a restricted Executor-origin document", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      executorUrl: "http://127.0.0.1:4788",
+      accessMode: "limited",
+      allowedHosts: [],
+    };
+    let wrote = false;
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "http://app.localhost:4788/tokens",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        querySelector() {
+          wrote = true;
+          return { tagName: "INPUT", value: "", focus() {}, dispatchEvent() {} };
+        },
+      };
+      return [{ result: func(...args) }];
+    };
+
+    const result = await runTool("type", { tabId: 1, selector: "input", text: "secret" });
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/restricted frame/i);
+    expect(wrote).toBe(false);
+  });
+
+  test("click refuses non-zero frameId when a site allowlist is active instead of hitting top frame", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["example.test"],
+    };
+    const result = await runTool("click", { tabId: 1, frameId: 3, selector: "button" });
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toMatch(/Frames are unavailable/i);
+  });
+
+  test("find evaluates real CSS selectors in-page instead of requiring synthesized snapshot selectors", async () => {
+    state.executeScript = ({ func, args }) => {
+      (globalThis as unknown as { location: unknown }).location = {
+        href: "https://example.test/form",
+      };
+      (globalThis as unknown as { document: unknown }).document = {
+        querySelectorAll(sel: string) {
+          if (sel !== "button.submit") return [];
+          return [
+            {
+              tagName: "BUTTON",
+              innerText: "Submit order",
+              getAttribute: () => null,
+              getBoundingClientRect: () => ({ x: 10, y: 20, width: 80, height: 30 }),
+            },
+          ];
+        },
+      };
+      return [{ frameId: 0, result: func(...args) }];
+    };
+
+    const found = await runTool("find", { tabId: 1, selector: "button.submit" });
+    expect(found.ok).toBe(true);
+    const matches = found.matches as Array<{ tag: string; text: string }>;
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.text).toBe("Submit order");
   });
 });
