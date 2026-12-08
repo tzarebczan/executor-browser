@@ -44,19 +44,20 @@ export function preferredConnectionName(
 ): string {
   const trimmed = label.trim();
   const os = detectPlatform("", platform);
-  if (
-    assigned &&
-    /^[A-Za-z_][A-Za-z0-9_-]*$/.test(assigned) &&
-    !(assigned === "desktop" && !trimmed && os)
-  ) {
-    return assigned;
-  }
-  if (trimmed) return slugConnectionName(trimmed);
   const product = browser || "Chrome";
   const lower = product.toLowerCase();
   const browserSlug =
     lower === "chrome" || lower === "chromium" ? "chrome" : slugConnectionName(product);
-  if (os) return slugConnectionName(`${os}-${browserSlug}`);
+  if (
+    assigned &&
+    /^[A-Za-z_][A-Za-z0-9_-]*$/.test(assigned) &&
+    !(assigned === "desktop" && !trimmed && os) &&
+    !(os && !trimmed && assigned === slugConnectionName(`${os}-${browserSlug}`))
+  ) {
+    return assigned;
+  }
+  if (trimmed) return slugConnectionName(trimmed);
+  if (os) return slugConnectionName(`${browserSlug}-${os}`);
   if (lower === "chrome" || lower === "chromium") return "desktop";
   return browserSlug;
 }

@@ -325,7 +325,9 @@ export function PanelApp({
   )
     ? (Number(settings?.sessionMinutes) as WindowMinutes)
     : 30;
-  const showWindow = cdpMode === "session" || tabReach === "session";
+  const showWindowInTabs = tabReach === "session" && cdpMode !== "session";
+  const showWindowInCdp = cdpMode === "session" && tabReach !== "session";
+  const showWindowShared = tabReach === "session" && cdpMode === "session";
   const wideOpen = cdpMode === "always" && tabReach === "always";
   const allTabsReachable = tabReach === "always" || (tabReach === "session" && sessionRunning);
 
@@ -619,6 +621,54 @@ export function PanelApp({
     saveSettings({ allowedHosts: next });
   };
 
+  const renderWindowControls = (label: string, inline: boolean) => (
+    <div className={cn("flex flex-col gap-2.5", inline ? "mt-1" : "border-t border-border pt-3.5")}>
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <SegmentedControl
+        name="sessionMinutes"
+        ariaLabel="How long"
+        value={String(sessionMinutes)}
+        options={WINDOW_OPTIONS}
+        compact
+        onChange={(next) => saveSettings({ sessionMinutes: Number(next) })}
+      />
+      <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
+        <span
+          id="sessionStatus"
+          className={cn(sessionRunning ? "font-medium text-warning" : "text-muted-foreground")}
+        >
+          {sessionRunning && status?.controlSession
+            ? formatRemaining(status.controlSession.expiresAt, now)
+            : "Not allowed right now"}
+        </span>
+        {sessionRunning ? (
+          <Button
+            type="button"
+            id="btnEndSession"
+            variant="outline"
+            size="xs"
+            loading={AsyncResult.isWaiting(endSessionResult)}
+            onClick={() => runEndSession()}
+          >
+            <HugeiconsIcon icon={StopIcon} size={12} strokeWidth={2} aria-hidden />
+            Stop
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            id="btnStartSession"
+            variant="outline"
+            size="xs"
+            loading={AsyncResult.isWaiting(startSessionResult)}
+            onClick={() => runStartSession()}
+          >
+            Allow {WINDOW_LABELS[sessionMinutes]}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <main className="mx-auto flex min-h-full w-full max-w-[400px] flex-col gap-3.5 px-4 py-4">
       <header className="flex items-center justify-between gap-2 border-b border-border pb-3">
@@ -758,7 +808,7 @@ export function PanelApp({
                       <Input
                         aria-label="Browser name"
                         type="text"
-                        placeholder="Auto (e.g. linux-chrome)"
+                        placeholder="Auto (e.g. chrome-linux)"
                         autoComplete="off"
                         autoFocus
                         className="h-8 text-sm font-medium"
@@ -1435,6 +1485,7 @@ export function PanelApp({
               )}
             </div>
           )}
+          {showWindowInTabs && renderWindowControls("How long to allow it", true)}
         </div>
 
         <div className="flex flex-col gap-2 border-t border-border pt-3.5">
@@ -1472,57 +1523,10 @@ export function PanelApp({
               })
             }
           />
+          {showWindowInCdp && renderWindowControls("How long to allow it", true)}
         </div>
 
-        {showWindow && (
-          <div className="flex flex-col gap-2.5 border-t border-border pt-3.5">
-            <p className="text-xs text-muted-foreground">How long to allow it</p>
-            <SegmentedControl
-              name="sessionMinutes"
-              ariaLabel="How long"
-              value={String(sessionMinutes)}
-              options={WINDOW_OPTIONS}
-              compact
-              onChange={(next) => saveSettings({ sessionMinutes: Number(next) })}
-            />
-            <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
-              <span
-                id="sessionStatus"
-                className={cn(
-                  sessionRunning ? "font-medium text-warning" : "text-muted-foreground",
-                )}
-              >
-                {sessionRunning && status?.controlSession
-                  ? formatRemaining(status.controlSession.expiresAt, now)
-                  : "Not allowed right now"}
-              </span>
-              {sessionRunning ? (
-                <Button
-                  type="button"
-                  id="btnEndSession"
-                  variant="outline"
-                  size="xs"
-                  loading={AsyncResult.isWaiting(endSessionResult)}
-                  onClick={() => runEndSession()}
-                >
-                  <HugeiconsIcon icon={StopIcon} size={12} strokeWidth={2} aria-hidden />
-                  Stop
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  id="btnStartSession"
-                  variant="outline"
-                  size="xs"
-                  loading={AsyncResult.isWaiting(startSessionResult)}
-                  onClick={() => runStartSession()}
-                >
-                  Allow {WINDOW_LABELS[sessionMinutes]}
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
+        {showWindowShared && renderWindowControls("How long to allow both", false)}
       </section>
 
       {live && (

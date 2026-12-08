@@ -23,10 +23,11 @@ describe("browser-identity", () => {
     expect(detectPlatform("", "Windows")).toBe("win");
     expect(detectPlatform("Mozilla/5.0 (X11; CrOS x86_64) Chrome/131.0.0.0")).toBe("cros");
 
-    expect(preferredConnectionName("Chrome", "", undefined, "linux")).toBe("linux-chrome");
-    expect(preferredConnectionName("Chrome", "", "desktop", "linux")).toBe("linux-chrome");
-    expect(preferredConnectionName("Brave", "", undefined, "mac")).toBe("mac-brave");
-    expect(preferredConnectionName("Edge", "", undefined, "Windows")).toBe("win-edge");
+    expect(preferredConnectionName("Chrome", "", undefined, "linux")).toBe("chrome-linux");
+    expect(preferredConnectionName("Chrome", "", "desktop", "linux")).toBe("chrome-linux");
+    expect(preferredConnectionName("Chrome", "", "linux-chrome", "linux")).toBe("chrome-linux");
+    expect(preferredConnectionName("Brave", "", undefined, "mac")).toBe("brave-mac");
+    expect(preferredConnectionName("Edge", "", undefined, "Windows")).toBe("edge-win");
   });
 
   test("falls back to desktop or browser name when platform is unavailable", () => {
@@ -43,7 +44,7 @@ describe("browser-identity", () => {
 
   test("the display name is tools.browser.user plus the connection", () => {
     expect(localToolAddress("desktop")).toBe("tools.browser.user.desktop");
-    expect(localToolAddress("linux-chrome")).toBe("tools.browser.user.linux-chrome");
+    expect(localToolAddress("chrome-linux")).toBe("tools.browser.user.chrome-linux");
   });
 
   it.effect("persists a stable instanceId and detects platform+browser from runtime", () => {
@@ -63,7 +64,7 @@ describe("browser-identity", () => {
       expect(first.instanceId).toBe("stable-uuid-1");
       expect(second.instanceId).toBe("stable-uuid-1");
       expect(first.client.version).toBe("0.1.0");
-      expect(first.connectionName).toBe("linux-chrome");
+      expect(first.connectionName).toBe("chrome-linux");
     }).pipe(Effect.provide(env));
   });
 });

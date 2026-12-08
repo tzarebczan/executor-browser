@@ -819,7 +819,7 @@ const handleRequest = (request: RuntimeRequest) =>
             const currentStatus = yield* channel.getStatus();
             if (currentStatus.mode === "reverse" || currentStatus.running) {
               yield* channel.stop({ notifyServer: true });
-              yield* startChannel("manual");
+              yield* startChannel("auto");
             }
           } else if (accessChanged) {
             yield* channel.refreshAdvertisedAccess();
@@ -1046,10 +1046,29 @@ const handleRequest = (request: RuntimeRequest) =>
                   : null;
               const groupId = yield* tools.ensureAgentTabGroup([active.id]);
               if (groupId != null && solePlaceholderId != null) {
-                yield* Effect.tryPromise({
-                  try: () => chrome.tabs.remove(solePlaceholderId),
-                  catch: () => undefined,
-                }).pipe(Effect.ignore);
+                const [joined, placeholder] = yield* Effect.all([
+                  Effect.tryPromise({
+                    try: () => chrome.tabs.get(active.id!),
+                    catch: () => null,
+                  }).pipe(Effect.catch(() => Effect.succeed(null))),
+                  Effect.tryPromise({
+                    try: () => chrome.tabs.get(solePlaceholderId),
+                    catch: () => null,
+                  }).pipe(Effect.catch(() => Effect.succeed(null))),
+                ]);
+                if (
+                  joined?.groupId === groupId &&
+                  placeholder != null &&
+                  placeholder.groupId === groupId &&
+                  !placeholder.active &&
+                  !placeholder.pendingUrl &&
+                  (!placeholder.url || placeholder.url === "about:blank")
+                ) {
+                  yield* Effect.tryPromise({
+                    try: () => chrome.tabs.remove(solePlaceholderId),
+                    catch: () => undefined,
+                  }).pipe(Effect.ignore);
+                }
               }
               yield* settingsStore
                 .pushActivity({

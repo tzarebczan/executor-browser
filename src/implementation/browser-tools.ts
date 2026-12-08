@@ -194,6 +194,47 @@ export const BrowserToolsLive = Layer.effect(
         return groupId ?? null;
       });
 
+    const listControllableTabs = Effect.gen(function* () {
+      const [state, groupId, tabs] = yield* Effect.all([
+        getAccessState,
+        getOwnedGroupId,
+        Effect.tryPromise({
+          try: () => chrome.tabs.query({}),
+          catch: () => [] as chrome.tabs.Tab[],
+        }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[]))),
+      ]);
+      return tabs
+        .filter((tab): tab is chrome.tabs.Tab & { id: number } => {
+          if (tab.id == null) return false;
+          if (!/^https?:/i.test(String(tab.url ?? ""))) return false;
+          if (
+            isExecutorOrigin(tab.url, state.settings.executorUrl, state.settings.knownExecutorUrls)
+          ) {
+            return false;
+          }
+          if (
+            state.settings.accessMode === "limited" &&
+            !hostAllowed(
+              tab.url,
+              state.settings.allowedHosts,
+              state.settings.allowedHostsConfigured === true,
+            )
+          ) {
+            return false;
+          }
+          return reachesAllTabs(state) ? true : tab.groupId === groupId;
+        })
+        .map((tab) => ({
+          id: tab.id,
+          title: tab.title ?? "",
+          url: tab.url ?? "",
+          active: Boolean(tab.active),
+          windowId: tab.windowId,
+          groupId: tab.groupId,
+          controlled: tab.groupId === groupId,
+        }));
+    });
+
     const resolveTab = (tabId: number | null, tool?: string) =>
       Effect.gen(function* () {
         const groupId = yield* getOwnedGroupId;
@@ -205,9 +246,13 @@ export const BrowserToolsLive = Layer.effect(
           }).pipe(Effect.catch(() => Effect.succeed(null)));
           if (!candidate) return null;
         } else {
-          const agent = yield* listAgentTabs();
-          const usable = agent.filter((tab) => isAllowedPageUrl(tab.url));
-          const preferred = usable.find((tab) => tab.active) ?? usable[0];
+          const controllable = yield* listControllableTabs;
+          const fallback =
+            controllable.length === 0
+              ? (yield* listAgentTabs()).filter((tab) => isAllowedPageUrl(tab.url))
+              : [];
+          const pool = controllable.length > 0 ? controllable : fallback;
+          const preferred = pool.find((tab) => tab.active) ?? pool[0];
           if (!preferred) return null;
           candidate = yield* Effect.tryPromise({
             try: () => chrome.tabs.get(preferred.id),
@@ -1077,47 +1122,6 @@ export const BrowserToolsLive = Layer.effect(
           }),
         );
       });
-
-    const listControllableTabs = Effect.gen(function* () {
-      const [state, groupId, tabs] = yield* Effect.all([
-        getAccessState,
-        getOwnedGroupId,
-        Effect.tryPromise({
-          try: () => chrome.tabs.query({}),
-          catch: () => [] as chrome.tabs.Tab[],
-        }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[]))),
-      ]);
-      return tabs
-        .filter((tab): tab is chrome.tabs.Tab & { id: number } => {
-          if (tab.id == null) return false;
-          if (!/^https?:/i.test(String(tab.url ?? ""))) return false;
-          if (
-            isExecutorOrigin(tab.url, state.settings.executorUrl, state.settings.knownExecutorUrls)
-          ) {
-            return false;
-          }
-          if (
-            state.settings.accessMode === "limited" &&
-            !hostAllowed(
-              tab.url,
-              state.settings.allowedHosts,
-              state.settings.allowedHostsConfigured === true,
-            )
-          ) {
-            return false;
-          }
-          return reachesAllTabs(state) ? true : tab.groupId === groupId;
-        })
-        .map((tab) => ({
-          id: tab.id,
-          title: tab.title ?? "",
-          url: tab.url ?? "",
-          active: Boolean(tab.active),
-          windowId: tab.windowId,
-          groupId: tab.groupId,
-          controlled: tab.groupId === groupId,
-        }));
-    });
 
     const domAction = (tabId: number | null, action: string, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {

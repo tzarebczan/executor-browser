@@ -39,11 +39,11 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **One status screen, always live.** Shows the connection name, live status, active agent call, and group tab count (or `All Chrome tabs`), updating automatically on storage, tab, and focus changes.
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`), or leave either setting always on (with a warning if both are always on).
 - **Transparent agent details & activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
-- **Multi-browser support.** Each browser gets a platform-and-browser connection name by default (for example `linux-chrome`, `mac-chrome`, or `win-edge`). You can rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
+- **Multi-browser support.** Each browser gets a browser-and-OS connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). You can rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
 ## Calling this browser from agents
 
-Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `click`, `type`, `screenshot`, `evaluate`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"linux-chrome"` or `"work"`), not the dotted display address:
+Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `click`, `type`, `screenshot`, `evaluate`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
 
 ```json
 {
@@ -53,7 +53,7 @@ Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp`
   "params": {
     "name": "navigate",
     "arguments": {
-      "connection": "linux-chrome",
+      "connection": "chrome-linux",
       "url": "https://example.com"
     }
   }

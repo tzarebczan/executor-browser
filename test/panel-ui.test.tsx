@@ -791,4 +791,31 @@ describe("panel UI", () => {
       ).toBe(true);
     });
   });
+
+  test("renders timed window controls inline under Tabs when only Tabs is set to For a while", async () => {
+    const status = makeStatus({
+      settings: {
+        ...makeStatus().settings,
+        accessMode: "full",
+        fullAccess: "session",
+        cdpMode: "off",
+      },
+    });
+    const { atoms } = makeTestHarness(status);
+    const { container } = render(
+      <RegistryProvider>
+        <PanelApp atoms={atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const sessionStatus = await waitFor(() => {
+      const el = container.querySelector("#sessionStatus");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const cdpHeading = screen.getByRole("heading", { name: /Developer tools/i });
+    expect(
+      Boolean(sessionStatus.compareDocumentPosition(cdpHeading) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
 });

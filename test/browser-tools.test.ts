@@ -1254,4 +1254,58 @@ describe("browser-tools", () => {
     expect((result.tab as { id: number; url: string }).url).toBe("https://example.test/reused");
     expect(state.tabs.size).toBe(1);
   });
+
+  test("tabless tools target controllable tabs in All-tabs mode and prefer allowed tabs in group mode", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "full",
+      fullAccess: "always",
+    };
+    state.tabs.clear();
+    state.tabs.set(77, {
+      id: 77,
+      windowId: 1,
+      groupId: -1,
+      active: true,
+      url: "https://example.test/outside-group",
+      status: "complete",
+    });
+    state.executeScript = () => [
+      { result: { url: "https://example.test/outside-group", title: "Outside", nodes: [] } },
+    ];
+
+    const fullRes = await runTool("snapshot", {});
+    expect(fullRes.ok).toBe(true);
+    expect((fullRes.tab as { id: number }).id).toBe(77);
+
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "limited",
+      allowedHosts: ["allowed.test"],
+    };
+    state.tabs.clear();
+    state.tabs.set(1, {
+      id: 1,
+      windowId: 1,
+      groupId: 11,
+      active: true,
+      url: "https://blocked.test/page",
+      status: "complete",
+    });
+    state.tabs.set(2, {
+      id: 2,
+      windowId: 1,
+      groupId: 11,
+      active: false,
+      url: "https://allowed.test/page",
+      status: "complete",
+    });
+    state.executeScript = () => [
+      { result: { url: "https://allowed.test/page", title: "Allowed", nodes: [] } },
+    ];
+
+    const allowedRes = await runTool("snapshot", {});
+    expect(allowedRes.ok).toBe(true);
+    expect((allowedRes.tab as { id: number }).id).toBe(2);
+  });
 });

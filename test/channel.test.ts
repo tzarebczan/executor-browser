@@ -742,8 +742,8 @@ describe("channel", () => {
   });
 
   test("toolExecutionTimeoutMs normalizes hyphenated prefixed connection names", () => {
-    expect(toolExecutionTimeoutMs("tools.browser.user.linux-chrome.pdf", {})).toBe(115_000);
-    expect(toolExecutionTimeoutMs("tools.browser.user.mac-brave.navigate", {})).toBe(115_000);
-    expect(toolExecutionTimeoutMs("tools.browser.user.linux-chrome.snapshot", {})).toBe(42_000);
+    expect(toolExecutionTimeoutMs("tools.browser.user.chrome-linux.pdf", {})).toBe(115_000);
+    expect(toolExecutionTimeoutMs("tools.browser.user.brave-mac.navigate", {})).toBe(115_000);
+    expect(toolExecutionTimeoutMs("tools.browser.user.chrome-linux.snapshot", {})).toBe(42_000);
   });
 });
