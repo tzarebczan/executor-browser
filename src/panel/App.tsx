@@ -172,6 +172,7 @@ export function PanelApp({
   const [startSessionResult, runStartSession] = useAtom(atoms.startSessionAtom);
   const [endSessionResult, runEndSession] = useAtom(atoms.endSessionAtom);
   const openAgentTab = useAtomSet(atoms.openAgentTabAtom);
+  const removeAgentTab = useAtomSet(atoms.removeAgentTabAtom);
   const removeActivity = useAtomSet(atoms.removeActivityAtom);
   const clearActivity = useAtomSet(atoms.clearActivityAtom);
 
@@ -1414,18 +1415,45 @@ export function PanelApp({
             }
           />
 
-          {tabReach === "group" && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-0.5 w-full"
-              onClick={() => openAgentTab({ mode: "current" })}
-            >
-              <HugeiconsIcon icon={Add01Icon} size={13} strokeWidth={2} aria-hidden />
-              Add current tab to {settings?.groupTitle || "Executor"}
-            </Button>
-          )}
+          {tabReach === "group" &&
+            (status?.activeTab?.inGroup ? (
+              <div className="mt-0.5 flex h-7 items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/30 px-2.5 text-xs">
+                <span className="inline-flex min-w-0 items-center gap-1.5 text-muted-foreground">
+                  <HugeiconsIcon
+                    icon={Tick02Icon}
+                    size={13}
+                    strokeWidth={2}
+                    className="shrink-0 text-emerald-500"
+                    aria-hidden
+                  />
+                  <span className="truncate">
+                    Current tab is in {settings?.groupTitle || "Executor"}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeAgentTab(status.activeTab?.id)}
+                  className="shrink-0 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  Remove
+                </button>
+              </div>
+            ) : status?.activeTab && !status.activeTab.canAdd ? (
+              <Button type="button" variant="outline" size="sm" disabled className="mt-0.5 w-full">
+                {status.activeTab.reason || "Open a website tab to add it"}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-0.5 w-full"
+                onClick={() => openAgentTab({ mode: "current" })}
+              >
+                <HugeiconsIcon icon={Add01Icon} size={13} strokeWidth={2} aria-hidden />
+                Add current tab to {settings?.groupTitle || "Executor"}
+              </Button>
+            ))}
 
           {tabReach === "group" && (
             <div className="mt-1 flex flex-col gap-2">

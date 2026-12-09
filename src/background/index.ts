@@ -19,13 +19,14 @@ import {
   type OAuthDiscovery,
   type ProbeResult,
 } from "../contracts/protocol.ts";
-import { RuntimeRequest, type ExtensionStatus } from "../contracts/rpc.ts";
+import { RuntimeRequest, type ActiveTabState, type ExtensionStatus } from "../contracts/rpc.ts";
 import { ChromeAction, ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
 import {
   activeAuthMethod,
   activeBearerToken,
   originOf,
   redactSettings,
+  type ExtensionSettings,
 } from "../contracts/settings.ts";
 import {
   accessAdvertisement,
@@ -754,6 +755,58 @@ const runDevicePollFiber = (
     }
   }).pipe(Effect.ignore);
 
+const queryActiveTab = Effect.gen(function* () {
+  const fromFocused = yield* Effect.tryPromise({
+    try: () => chrome.tabs.query({ active: true, lastFocusedWindow: true }),
+    catch: () => [] as chrome.tabs.Tab[],
+  }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
+  if (fromFocused[0]) return fromFocused[0];
+  const fromCurrent = yield* Effect.tryPromise({
+    try: () => chrome.tabs.query({ active: true, currentWindow: true }),
+    catch: () => [] as chrome.tabs.Tab[],
+  }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
+  return fromCurrent[0] ?? null;
+});
+
+const describeActiveTab = (
+  active: chrome.tabs.Tab | null,
+  settings: ExtensionSettings,
+  agentTabs: readonly { readonly id: number }[],
+): ActiveTabState | null => {
+  if (!active || active.id == null) return null;
+  const url = active.url ?? active.pendingUrl ?? "";
+  const title = active.title ?? "";
+  const inGroup = agentTabs.some((item) => item.id === active.id);
+  if (inGroup) {
+    return { id: active.id, url, title, inGroup: true, canAdd: false };
+  }
+  const blockedExecutor = isExecutorOrigin(url, settings.executorUrl, [
+    ...settings.knownExecutorUrls,
+    ...settings.protectedExecutorOrigins,
+  ]);
+  if (blockedExecutor) {
+    return {
+      id: active.id,
+      url,
+      title,
+      inGroup: false,
+      canAdd: false,
+      reason: "Executor pages can't be added",
+    };
+  }
+  if (!isAllowedPageUrl(url)) {
+    return {
+      id: active.id,
+      url,
+      title,
+      inGroup: false,
+      canAdd: false,
+      reason: "Open a website tab to add it",
+    };
+  }
+  return { id: active.id, url, title, inGroup: false, canAdd: true };
+};
+
 const handleRequest = (request: RuntimeRequest) =>
   Match.value(request).pipe(
     Match.tagsExhaustive({
@@ -763,16 +816,26 @@ const handleRequest = (request: RuntimeRequest) =>
           const tools = yield* BrowserTools;
           const channel = yield* BrowserChannel;
           const runtime = yield* ChromeRuntime;
-          const [settings, tabs, channelStatus, access, accessState, activity, deviceSignIn] =
-            yield* Effect.all([
-              settingsStore.getSettings(),
-              tools.listAgentTabs(),
-              channel.getStatus(),
-              accessAdvertisement,
-              getAccessState,
-              settingsStore.getActivity(),
-              Ref.get(deviceSignInRef),
-            ]);
+          const [
+            settings,
+            tabs,
+            activeRaw,
+            channelStatus,
+            access,
+            accessState,
+            activity,
+            deviceSignIn,
+          ] = yield* Effect.all([
+            settingsStore.getSettings(),
+            tools.listAgentTabs(),
+            queryActiveTab,
+            channel.getStatus(),
+            accessAdvertisement,
+            getAccessState,
+            settingsStore.getActivity(),
+            Ref.get(deviceSignInRef),
+          ]);
+          const activeTab = describeActiveTab(activeRaw, settings, tabs);
           const signInActive =
             deviceSignIn?.status === "pending" || deviceSignIn?.status === "verifying";
           const executor: ProbeResult = settings.executorUrl
@@ -797,6 +860,7 @@ const handleRequest = (request: RuntimeRequest) =>
             access,
             controlSession: accessState.session,
             tabs: [...tabs],
+            activeTab,
             activity: [...activity],
             manifestVersion: runtime.manifestVersion(),
           } satisfies ExtensionStatus;
@@ -1058,63 +1122,63 @@ const handleRequest = (request: RuntimeRequest) =>
           const settingsStore = yield* SettingsStore;
           const tools = yield* BrowserTools;
           if (mode === "current" && !url) {
-            const [active] = yield* Effect.tryPromise({
-              try: () => chrome.tabs.query({ active: true, currentWindow: true }),
-              catch: () => [] as chrome.tabs.Tab[],
-            }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
-            const settings = yield* settingsStore.getSettings();
-            const existingAgentTabs = yield* tools.listAgentTabs();
-            const alreadyGrouped =
-              active?.id != null && existingAgentTabs.some((item) => item.id === active.id);
-            if (
-              active?.id != null &&
-              !alreadyGrouped &&
-              isAllowedPageUrl(active.url) &&
-              !isExecutorOrigin(active.url, settings.executorUrl, [
-                ...settings.knownExecutorUrls,
-                ...settings.protectedExecutorOrigins,
-              ])
-            ) {
-              const solePlaceholderId =
-                existingAgentTabs.length === 1 &&
-                !existingAgentTabs[0]!.active &&
-                (existingAgentTabs[0]!.url === "" || existingAgentTabs[0]!.url === "about:blank")
-                  ? existingAgentTabs[0]!.id
-                  : null;
-              const groupId = yield* tools.ensureAgentTabGroup([active.id]);
-              if (groupId != null && solePlaceholderId != null) {
-                const [joined, placeholder] = yield* Effect.all([
-                  Effect.tryPromise({
-                    try: () => chrome.tabs.get(active.id!),
-                    catch: () => null,
-                  }).pipe(Effect.catch(() => Effect.succeed(null))),
-                  Effect.tryPromise({
-                    try: () => chrome.tabs.get(solePlaceholderId),
-                    catch: () => null,
-                  }).pipe(Effect.catch(() => Effect.succeed(null))),
-                ]);
-                if (
-                  joined?.groupId === groupId &&
-                  placeholder != null &&
-                  placeholder.groupId === groupId &&
-                  !placeholder.active &&
-                  !placeholder.pendingUrl &&
-                  (!placeholder.url || placeholder.url === "about:blank")
-                ) {
-                  yield* Effect.tryPromise({
-                    try: () => chrome.tabs.remove(solePlaceholderId),
-                    catch: () => undefined,
-                  }).pipe(Effect.ignore);
-                }
-              }
-              yield* settingsStore
-                .pushActivity({
-                  kind: "tab",
-                  message: `Added ${active.title || active.url || "current tab"} to ${settings.groupTitle || "Executor"}`,
-                })
-                .pipe(Effect.ignore);
-              return { ok: true as const, tabId: active.id };
+            const [active, settings, existingAgentTabs] = yield* Effect.all([
+              queryActiveTab,
+              settingsStore.getSettings(),
+              tools.listAgentTabs(),
+            ]);
+            const inspected = describeActiveTab(active, settings, existingAgentTabs);
+            if (!inspected || active?.id == null) {
+              return { ok: false as const, error: "No active browser tab found" };
             }
+            if (inspected.inGroup) {
+              return { ok: true as const, tabId: inspected.id, alreadyInGroup: true };
+            }
+            if (!inspected.canAdd) {
+              return {
+                ok: false as const,
+                error: inspected.reason ?? "This tab can't be added to the group",
+              };
+            }
+            const solePlaceholderId =
+              existingAgentTabs.length === 1 &&
+              !existingAgentTabs[0]!.active &&
+              (existingAgentTabs[0]!.url === "" || existingAgentTabs[0]!.url === "about:blank")
+                ? existingAgentTabs[0]!.id
+                : null;
+            const groupId = yield* tools.ensureAgentTabGroup([active.id]);
+            if (groupId != null && solePlaceholderId != null) {
+              const [joined, placeholder] = yield* Effect.all([
+                Effect.tryPromise({
+                  try: () => chrome.tabs.get(active.id!),
+                  catch: () => null,
+                }).pipe(Effect.catch(() => Effect.succeed(null))),
+                Effect.tryPromise({
+                  try: () => chrome.tabs.get(solePlaceholderId),
+                  catch: () => null,
+                }).pipe(Effect.catch(() => Effect.succeed(null))),
+              ]);
+              if (
+                joined?.groupId === groupId &&
+                placeholder != null &&
+                placeholder.groupId === groupId &&
+                !placeholder.active &&
+                !placeholder.pendingUrl &&
+                (!placeholder.url || placeholder.url === "about:blank")
+              ) {
+                yield* Effect.tryPromise({
+                  try: () => chrome.tabs.remove(solePlaceholderId),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore);
+              }
+            }
+            yield* settingsStore
+              .pushActivity({
+                kind: "tab",
+                message: `Added ${active.title || active.url || "current tab"} to ${settings.groupTitle || "Executor"}`,
+              })
+              .pipe(Effect.ignore);
+            return { ok: true as const, tabId: active.id };
           }
           const target = url || "about:blank";
           const tab = yield* Effect.tryPromise({
@@ -1128,6 +1192,42 @@ const handleRequest = (request: RuntimeRequest) =>
               .pipe(Effect.ignore);
           }
           return { ok: true as const, tabId: tab?.id ?? null };
+        }),
+      RemoveAgentTab: ({ tabId }) =>
+        Effect.gen(function* () {
+          const settingsStore = yield* SettingsStore;
+          const tools = yield* BrowserTools;
+          const [active, settings, existingAgentTabs] = yield* Effect.all([
+            queryActiveTab,
+            settingsStore.getSettings(),
+            tools.listAgentTabs(),
+          ]);
+          const targetId = tabId ?? active?.id ?? null;
+          if (targetId == null || !existingAgentTabs.some((item) => item.id === targetId)) {
+            return { ok: true as const, removed: false };
+          }
+          yield* tools.detachTab(targetId);
+          yield* tools.clearSnapshots();
+          const ungrouped = yield* Effect.tryPromise({
+            try: async () => {
+              await chrome.tabs.ungroup(targetId);
+              return true;
+            },
+            catch: () => false,
+          }).pipe(Effect.catch(() => Effect.succeed(false)));
+          if (ungrouped) {
+            const label =
+              existingAgentTabs.find((item) => item.id === targetId)?.title ||
+              active?.title ||
+              "current tab";
+            yield* settingsStore
+              .pushActivity({
+                kind: "tab",
+                message: `Removed ${label} from ${settings.groupTitle || "Executor"}`,
+              })
+              .pipe(Effect.ignore);
+          }
+          return { ok: true as const, removed: ungrouped };
         }),
       RemoveActivity: ({ id }) =>
         Effect.gen(function* () {

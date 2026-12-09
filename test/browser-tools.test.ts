@@ -1377,4 +1377,86 @@ describe("browser-tools", () => {
     expect(state.tabs.has(20)).toBe(false);
     expect(state.tabs.get(1)?.url).toBe("https://start.example/");
   });
+
+  test("snapshot prunes wrapper containers, resolves form labels, exposes non-password state, and flags truncation", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://form.example/order" });
+    win.document.body.innerHTML = `
+      <div><table><tbody><tr><td>
+        <h1>Order</h1>
+        <form>
+          <label>Customer name <input type="text" name="custname" value="Tom"></label>
+          <label>Secret <input type="password" name="pw" value="super-secret"></label>
+          <label><input type="checkbox" name="topping" value="cheese" checked> Extra Cheese</label>
+          <button type="submit">Submit order</button>
+        </form>
+      </td></tr></tbody></table></div>
+    `;
+    const rect = () => ({ x: 10, y: 10, width: 100, height: 24 });
+    for (const el of win.document.querySelectorAll("*")) {
+      (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = rect;
+    }
+
+    const origDocument = globalThis.document;
+    const origLocation = globalThis.location;
+    const origElement = globalThis.Element;
+    const origCss = (globalThis as { CSS?: unknown }).CSS;
+    try {
+      Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: win.location, configurable: true });
+      Object.defineProperty(globalThis, "Element", { value: win.Element, configurable: true });
+      Object.defineProperty(globalThis, "CSS", {
+        value: { escape: (v: string) => v },
+        configurable: true,
+      });
+
+      state.tabs.set(1, {
+        id: 1,
+        groupId: 11,
+        windowId: 1,
+        url: "https://form.example/order",
+        active: true,
+      });
+      state.executeScript = (details) => {
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+
+      const res = await runTool("snapshot", { tabId: 1, maxNodes: 20 });
+      expect(res.ok).toBe(true);
+      const snap = res.snapshot as {
+        truncated?: boolean;
+        nodes: Array<{
+          tag: string;
+          name?: string;
+          value?: string;
+          checked?: boolean;
+          type?: string;
+        }>;
+      };
+      expect(snap.truncated).toBeUndefined();
+      // Layout wrappers (body, div, table, tbody, tr, td, form, wrapping labels) should not bloat nodes
+      expect(snap.nodes.map((n) => n.tag)).toEqual(["h1", "input", "input", "input", "button"]);
+      const textInput = snap.nodes[1];
+      const pwInput = snap.nodes[2];
+      const cbInput = snap.nodes[3];
+      expect(textInput?.name).toBe("Customer name");
+      expect(textInput?.value).toBe("Tom");
+      expect(pwInput?.name).toBe("Secret");
+      expect(pwInput?.value).toBeUndefined();
+      expect(cbInput?.name).toBe("Extra Cheese");
+      expect(cbInput?.checked).toBe(true);
+
+      const truncRes = await runTool("snapshot", { tabId: 1, maxNodes: 2 });
+      const truncSnap = truncRes.snapshot as { truncated?: boolean; nodes: unknown[] };
+      expect(truncSnap.nodes).toHaveLength(2);
+      expect(truncSnap.truncated).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
+      Object.defineProperty(globalThis, "Element", { value: origElement, configurable: true });
+      Object.defineProperty(globalThis, "CSS", { value: origCss, configurable: true });
+      await win.happyDOM.close();
+    }
+  });
 });

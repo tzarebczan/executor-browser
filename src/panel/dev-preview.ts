@@ -379,6 +379,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               return { ok: true as const };
             },
             OpenAgentTab: () => ({ ok: true as const, tabId: 99 }),
+            RemoveAgentTab: () => ({ ok: true as const, removed: true }),
             RemoveActivity: ({ id }) => {
               const activity = state.activity.filter((entry) => entry.id !== id);
               state = { ...state, activity };

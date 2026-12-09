@@ -397,4 +397,45 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("viewport.set resets emulation with reset: true or 0x0 and rejects invalid dimensions", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        const methods: string[] = [];
+        state.sendCommand = (method) => {
+          methods.push(method);
+          return {};
+        };
+
+        const setRes = yield* cdp.runCdpTool(
+          "viewport.set",
+          30,
+          { width: 390, height: 844, deviceScaleFactor: 2 },
+          scope,
+        );
+        expect(setRes).toEqual({ ok: true, width: 390, height: 844, deviceScaleFactor: 2 });
+        expect(methods).toContain("Emulation.setDeviceMetricsOverride");
+
+        methods.length = 0;
+        const resetRes = yield* cdp.runCdpTool("viewport.set", 30, { reset: true }, scope);
+        expect(resetRes).toEqual({ ok: true, reset: true });
+        expect(methods).toContain("Emulation.clearDeviceMetricsOverride");
+
+        methods.length = 0;
+        const zeroRes = yield* cdp.runCdpTool("viewport.set", 30, { width: 0, height: 0 }, scope);
+        expect(zeroRes).toEqual({ ok: true, reset: true });
+        expect(methods).toContain("Emulation.clearDeviceMetricsOverride");
+
+        const invalidRes = yield* cdp.runCdpTool(
+          "viewport.set",
+          30,
+          { width: -10, height: 500 },
+          scope,
+        );
+        expect(invalidRes.ok).toBe(false);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

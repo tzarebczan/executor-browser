@@ -190,6 +190,7 @@ function makeTestHarness(initial: ExtensionStatus) {
               return { ok: true as const };
             },
             OpenAgentTab: () => ({ ok: true as const, tabId: 5 }),
+            RemoveAgentTab: () => ({ ok: true as const, removed: true }),
             RemoveActivity: ({ id }) => {
               const activity = current.activity.filter((entry) => entry.id !== id);
               current = { ...current, activity };
@@ -545,6 +546,7 @@ describe("panel UI", () => {
               }),
               EndControlSession: () => ({ ok: true as const }),
               OpenAgentTab: () => ({ ok: true as const, tabId: 1 }),
+              RemoveAgentTab: () => ({ ok: true as const, removed: true }),
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
             }),
@@ -666,6 +668,7 @@ describe("panel UI", () => {
               }),
               EndControlSession: () => ({ ok: true as const }),
               OpenAgentTab: () => ({ ok: true as const, tabId: 1 }),
+              RemoveAgentTab: () => ({ ok: true as const, removed: true }),
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
             }),
@@ -818,5 +821,54 @@ describe("panel UI", () => {
     expect(
       Boolean(sessionStatus.compareDocumentPosition(cdpHeading) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
+  });
+
+  test("shows in-group status with Remove when current tab is already in Executor, and disables Add on non-website tabs", async () => {
+    const inGroupStatus = makeStatus({
+      activeTab: {
+        id: 7,
+        url: "about:blank",
+        title: "about:blank",
+        inGroup: true,
+        canAdd: false,
+      },
+    });
+    const { atoms: inGroupAtoms, calls: inGroupCalls } = makeTestHarness(inGroupStatus);
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={inGroupAtoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    expect(await screen.findByText("Current tab is in Executor")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add current tab to Executor" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => {
+      expect(inGroupCalls.some((c) => c._tag === "RemoveAgentTab" && c.tabId === 7)).toBe(true);
+    });
+
+    cleanup();
+
+    const blockedStatus = makeStatus({
+      activeTab: {
+        id: 8,
+        url: "https://executor.example:8445/browsers",
+        title: "Executor",
+        inGroup: false,
+        canAdd: false,
+        reason: "Executor pages can't be added",
+      },
+    });
+    const { atoms: blockedAtoms } = makeTestHarness(blockedStatus);
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={blockedAtoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+
+    const disabledBtn = await screen.findByRole("button", {
+      name: "Executor pages can't be added",
+    });
+    expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
   });
 });

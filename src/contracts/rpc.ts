@@ -18,6 +18,16 @@ import {
 } from "./protocol.ts";
 import { RedactedSettings } from "./settings.ts";
 
+export const ActiveTabState = Schema.Struct({
+  id: Schema.Number,
+  url: Schema.String,
+  title: Schema.String,
+  inGroup: Schema.Boolean,
+  canAdd: Schema.Boolean,
+  reason: Schema.optionalKey(Schema.String),
+});
+export type ActiveTabState = typeof ActiveTabState.Type;
+
 export const ExtensionStatus = Schema.Struct({
   settings: RedactedSettings,
   executor: ProbeResult,
@@ -28,6 +38,7 @@ export const ExtensionStatus = Schema.Struct({
   access: AccessAdvertisement,
   controlSession: Schema.NullOr(ControlSession),
   tabs: Schema.Array(ControlledTab),
+  activeTab: Schema.optionalKey(Schema.NullOr(ActiveTabState)),
   activity: Schema.Array(ActivityEntry),
   manifestVersion: Schema.String,
 });
@@ -86,6 +97,10 @@ export const RuntimeRequest = Schema.Union([
     mode: Schema.optionalKey(Schema.Literals(["new", "current"])),
   }),
   Schema.Struct({
+    _tag: Schema.Literal("RemoveAgentTab"),
+    tabId: Schema.optionalKey(Schema.Number),
+  }),
+  Schema.Struct({
     _tag: Schema.Literal("RemoveActivity"),
     id: Schema.String,
   }),
@@ -108,7 +123,10 @@ export interface RuntimeResponses {
   readonly VerifyExecutorAuth: CredentialCheckResult;
   readonly StartControlSession: { readonly ok: true; readonly session: ControlSession };
   readonly EndControlSession: { readonly ok: true };
-  readonly OpenAgentTab: { readonly ok: true; readonly tabId: number | null };
+  readonly OpenAgentTab:
+    | { readonly ok: true; readonly tabId: number | null; readonly alreadyInGroup?: boolean }
+    | { readonly ok: false; readonly error: string };
+  readonly RemoveAgentTab: { readonly ok: true; readonly removed: boolean };
   readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
   readonly ClearActivity: { readonly ok: true };
 }

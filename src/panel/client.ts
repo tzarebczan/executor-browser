@@ -30,6 +30,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
         }
         if (
           request._tag !== "StartDeviceSignIn" &&
+          request._tag !== "OpenAgentTab" &&
           typeof response === "object" &&
           response !== null &&
           "ok" in response &&
@@ -89,17 +90,25 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
     if (typeof chrome !== "undefined" && chrome.tabs) {
       const onCreated = () => scheduleTabRefresh();
       const onRemoved = () => scheduleTabRefresh();
-      const onUpdated = (_id: number, info: { groupId?: number; status?: string }) => {
-        if (info.groupId !== undefined || info.status === "complete") scheduleTabRefresh();
+      const onActivated = () => scheduleTabRefresh();
+      const onUpdated = (
+        _id: number,
+        info: { groupId?: number; status?: string; url?: string },
+      ) => {
+        if (info.groupId !== undefined || info.status === "complete" || info.url !== undefined) {
+          scheduleTabRefresh();
+        }
       };
       chrome.tabs.onCreated?.addListener(onCreated);
       chrome.tabs.onRemoved?.addListener(onRemoved);
+      chrome.tabs.onActivated?.addListener(onActivated);
       chrome.tabs.onUpdated?.addListener(onUpdated);
       cleanups.push(() => {
         if (tabTimer !== undefined) clearTimeout(tabTimer);
         if (typeof chrome !== "undefined") {
           chrome.tabs?.onCreated?.removeListener(onCreated);
           chrome.tabs?.onRemoved?.removeListener(onRemoved);
+          chrome.tabs?.onActivated?.removeListener(onActivated);
           chrome.tabs?.onUpdated?.removeListener(onUpdated);
         }
       });

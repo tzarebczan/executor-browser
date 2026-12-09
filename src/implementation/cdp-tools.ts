@@ -371,6 +371,16 @@ export const CdpToolsLive = Layer.effect(
       if (tool === "viewport.set") {
         const width = Number(args.width);
         const height = Number(args.height);
+        if (args.reset === true || (width === 0 && height === 0)) {
+          await sendCdp(tabId, "Emulation.clearDeviceMetricsOverride");
+          return { ok: true, reset: true };
+        }
+        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+          return {
+            ok: false,
+            error: "viewport.set requires positive width and height, or reset: true",
+          };
+        }
         const deviceScaleFactor = Number(args.deviceScaleFactor) || 1;
         await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
           width,

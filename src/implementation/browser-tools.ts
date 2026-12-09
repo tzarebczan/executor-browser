@@ -36,6 +36,9 @@ interface SnapshotNode {
   readonly text?: string | undefined;
   readonly href?: string | undefined;
   readonly type?: string | undefined;
+  readonly value?: string | undefined;
+  readonly checked?: boolean | undefined;
+  readonly disabled?: boolean | undefined;
   readonly selector: string;
   readonly x: number;
   readonly y: number;
@@ -427,6 +430,124 @@ export const BrowserToolsLive = Layer.effect(
                 }
                 const max = opts.max;
                 const nodes: SnapshotNode[] = [];
+                let truncated = false;
+                const SKIP_TAGS = new Set([
+                  "script",
+                  "style",
+                  "noscript",
+                  "svg",
+                  "path",
+                  "template",
+                  "head",
+                  "meta",
+                  "link",
+                ]);
+                const INTERACTIVE_TAGS = new Set([
+                  "a",
+                  "button",
+                  "input",
+                  "textarea",
+                  "select",
+                  "option",
+                  "summary",
+                ]);
+                const INTERACTIVE_ROLES = new Set([
+                  "button",
+                  "link",
+                  "textbox",
+                  "checkbox",
+                  "radio",
+                  "combobox",
+                  "listbox",
+                  "menuitem",
+                  "menuitemcheckbox",
+                  "menuitemradio",
+                  "option",
+                  "tab",
+                  "switch",
+                  "slider",
+                  "searchbox",
+                  "spinbutton",
+                ]);
+                const HEADING_TAGS = new Set([
+                  "h1",
+                  "h2",
+                  "h3",
+                  "h4",
+                  "h5",
+                  "h6",
+                  "legend",
+                  "caption",
+                ]);
+                const CONTAINER_TAGS = new Set([
+                  "body",
+                  "center",
+                  "div",
+                  "section",
+                  "main",
+                  "article",
+                  "aside",
+                  "header",
+                  "footer",
+                  "nav",
+                  "table",
+                  "tbody",
+                  "thead",
+                  "tfoot",
+                  "tr",
+                  "td",
+                  "th",
+                  "form",
+                  "fieldset",
+                  "ul",
+                  "ol",
+                  "li",
+                  "p",
+                  "label",
+                  "span",
+                  "dl",
+                  "dt",
+                  "dd",
+                  "figure",
+                  "figcaption",
+                ]);
+                const cleanText = (raw: string | null | undefined, limit = 100): string =>
+                  (raw || "").replace(/\s+/g, " ").trim().slice(0, limit);
+                const directTextOf = (el: Element): string => {
+                  let text = "";
+                  for (const child of el.childNodes) {
+                    if (child.nodeType === 3) {
+                      const part = (child.textContent || "").trim();
+                      if (part) text = text ? `${text} ${part}` : part;
+                    }
+                  }
+                  return cleanText(text, 100);
+                };
+                const labelledByText = (el: Element): string => {
+                  const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\s+/);
+                  const parts: string[] = [];
+                  for (const id of ids) {
+                    if (!id) continue;
+                    const ref = document.getElementById(id);
+                    const text = cleanText(ref?.textContent, 80);
+                    if (text) parts.push(text);
+                  }
+                  return cleanText(parts.join(" "), 100);
+                };
+                const formLabelText = (el: Element): string => {
+                  const labels = (el as HTMLInputElement).labels;
+                  if (labels && labels.length > 0) {
+                    const parts: string[] = [];
+                    for (const label of labels) {
+                      const text = cleanText(label.textContent, 80);
+                      if (text) parts.push(text);
+                    }
+                    if (parts.length > 0) return cleanText(parts.join(" "), 100);
+                  }
+                  const enclosing = el.closest("label");
+                  if (enclosing) return cleanText(enclosing.textContent, 100);
+                  return "";
+                };
                 const selectorFor = (el: Element): string => {
                   if (el === document.body) return "body";
                   if (el.id) return `#${CSS.escape(el.id)}`;
@@ -447,64 +568,156 @@ export const BrowserToolsLive = Layer.effect(
                   return `body > ${path.join(" > ")}`;
                 };
                 const walk = (el: Element | null, depth: number): void => {
-                  if (!el || nodes.length >= max || depth > 64) return;
+                  if (!el || depth > 64) return;
                   if (!(el instanceof Element)) return;
                   const tag = el.tagName.toLowerCase();
-                  if (["script", "style", "noscript", "svg", "path"].includes(tag)) return;
-                  const role = el.getAttribute("role") || "";
+                  if (SKIP_TAGS.has(tag)) return;
+                  if (tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden")
+                    return;
+                  const role = (el.getAttribute("role") || "").toLowerCase();
                   const htmlEl = el as HTMLElement;
-                  const name =
-                    el.getAttribute("aria-label") ||
-                    el.getAttribute("placeholder") ||
-                    (htmlEl.innerText || "").trim().slice(0, 80) ||
-                    el.getAttribute("name") ||
-                    el.getAttribute("href") ||
-                    "";
+                  const isFormControl = tag === "input" || tag === "textarea" || tag === "select";
                   const interactive =
-                    ["a", "button", "input", "textarea", "select", "option"].includes(tag) ||
-                    role === "button" ||
+                    INTERACTIVE_TAGS.has(tag) ||
+                    INTERACTIVE_ROLES.has(role) ||
+                    htmlEl.isContentEditable ||
                     htmlEl.onclick != null ||
-                    htmlEl.tabIndex >= 0;
-                  if (interactive || (name && name.length > 1)) {
+                    (tag !== "body" && htmlEl.tabIndex >= 0);
+                  const ariaLabel = cleanText(el.getAttribute("aria-label"), 100);
+                  let name = "";
+                  if (isFormControl) {
+                    const inputType = (el.getAttribute("type") || "text").toLowerCase();
+                    name =
+                      ariaLabel ||
+                      labelledByText(el) ||
+                      formLabelText(el) ||
+                      cleanText(el.getAttribute("placeholder"), 100) ||
+                      cleanText(el.getAttribute("title"), 100) ||
+                      (["button", "submit", "reset"].includes(inputType)
+                        ? cleanText((el as HTMLInputElement).value, 100)
+                        : "") ||
+                      cleanText(el.getAttribute("name"), 100);
+                  } else if (tag === "img") {
+                    name = ariaLabel || cleanText(el.getAttribute("alt"), 100);
+                  } else {
+                    name =
+                      ariaLabel ||
+                      labelledByText(el) ||
+                      cleanText(el.getAttribute("placeholder"), 100) ||
+                      cleanText(
+                        interactive || HEADING_TAGS.has(tag)
+                          ? htmlEl.innerText || el.textContent
+                          : directTextOf(el),
+                        100,
+                      ) ||
+                      cleanText(el.getAttribute("title"), 100) ||
+                      cleanText(el.getAttribute("name"), 100) ||
+                      cleanText(el.getAttribute("href"), 100);
+                  }
+                  const wrapsControl =
+                    tag === "label" &&
+                    el.querySelector("input, textarea, select") !== null &&
+                    !interactive;
+                  const shouldEmit =
+                    interactive ||
+                    (tag === "img" && name.length > 0) ||
+                    (HEADING_TAGS.has(tag) && name.length > 0) ||
+                    (!wrapsControl &&
+                      (CONTAINER_TAGS.has(tag)
+                        ? ariaLabel.length > 0 || directTextOf(el).length > 1
+                        : name.length > 1));
+                  if (shouldEmit) {
                     const r = el.getBoundingClientRect();
                     if (opts.includeHidden || (r.width > 0 && r.height > 0)) {
+                      if (nodes.length >= max) {
+                        truncated = true;
+                        return;
+                      }
+                      const inputType =
+                        tag === "input"
+                          ? (el.getAttribute("type") || "text").toLowerCase()
+                          : undefined;
+                      let value: string | undefined;
+                      let checked: boolean | undefined;
+                      let disabled: boolean | undefined;
+                      if (tag === "input") {
+                        const inputEl = el as HTMLInputElement;
+                        if (inputType === "checkbox" || inputType === "radio") {
+                          checked = Boolean(inputEl.checked);
+                        } else if (
+                          inputType !== "password" &&
+                          inputType !== "file" &&
+                          inputType !== "button" &&
+                          inputType !== "submit" &&
+                          inputType !== "reset" &&
+                          inputEl.value
+                        ) {
+                          value = inputEl.value.slice(0, 120);
+                        }
+                        if (inputEl.disabled) disabled = true;
+                      } else if (tag === "textarea") {
+                        const ta = el as HTMLTextAreaElement;
+                        if (ta.value) value = ta.value.slice(0, 120);
+                        if (ta.disabled) disabled = true;
+                      } else if (tag === "select") {
+                        const sel = el as HTMLSelectElement;
+                        if (sel.value) value = sel.value.slice(0, 120);
+                        if (sel.disabled) disabled = true;
+                      } else if (tag === "button" && (el as HTMLButtonElement).disabled) {
+                        disabled = true;
+                      }
                       nodes.push({
                         i: nodes.length,
                         index: nodes.length,
                         tag,
                         role: role || undefined,
-                        name: name.slice(0, 100) || undefined,
+                        name: name || undefined,
                         href: tag === "a" ? el.getAttribute("href") || undefined : undefined,
                         type: tag === "input" ? el.getAttribute("type") || undefined : undefined,
+                        value,
+                        checked,
+                        disabled,
                         selector: selectorFor(el),
                         x: Math.round(r.x + r.width / 2),
                         y: Math.round(r.y + r.height / 2),
                       });
                     }
                   }
-                  for (const child of el.children) walk(child, depth + 1);
+                  for (const child of el.children) {
+                    walk(child, depth + 1);
+                    if (truncated) return;
+                  }
                 };
                 walk(document.body, 0);
-                return { url: location.href, title: document.title, nodes };
+                return {
+                  url: location.href,
+                  title: document.title,
+                  nodes,
+                  ...(truncated ? { truncated: true } : {}),
+                };
               },
             }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         });
 
         const top = (frames.find((frame) => frame.frameId === 0)?.result ?? frames[0]?.result) as
-          | { url?: string; title?: string; nodes?: SnapshotNode[] }
+          | { url?: string; title?: string; nodes?: SnapshotNode[]; truncated?: boolean }
           | undefined;
-        const nodes: SnapshotNode[] = frames
-          .flatMap((frame) => {
-            const frameResult = frame.result as { nodes?: SnapshotNode[] } | undefined;
-            return (frameResult?.nodes ?? []).map((node) => ({
-              ...node,
-              i: 0,
-              index: 0,
-              frameId: frame.frameId,
-            }));
-          })
-          .slice(0, maxNodes);
+        let truncated = false;
+        const allNodes: SnapshotNode[] = frames.flatMap((frame) => {
+          const frameResult = frame.result as
+            | { nodes?: SnapshotNode[]; truncated?: boolean }
+            | undefined;
+          if (frameResult?.truncated) truncated = true;
+          return (frameResult?.nodes ?? []).map((node) => ({
+            ...node,
+            i: 0,
+            index: 0,
+            frameId: frame.frameId,
+          }));
+        });
+        if (allNodes.length > maxNodes) truncated = true;
+        const nodes: SnapshotNode[] = allNodes.slice(0, maxNodes);
         nodes.forEach((node, index) => {
           node.i = index;
           node.index = index;
@@ -513,6 +726,7 @@ export const BrowserToolsLive = Layer.effect(
           url: top?.url || tab.url || "",
           title: top?.title || tab.title || "",
           nodes,
+          ...(truncated ? { truncated: true } : {}),
         };
         if (result.url && options.remember !== false) {
           rememberSnapshot(tab.id, { url: result.url, nodes: result.nodes });

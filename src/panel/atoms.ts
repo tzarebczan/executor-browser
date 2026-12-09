@@ -130,6 +130,17 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
       }),
   );
 
+  const removeAgentTabAtom = runtime.fn((tabId: number | undefined, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      yield* client.call({
+        _tag: "RemoveAgentTab",
+        ...(tabId !== undefined ? { tabId } : {}),
+      });
+      get.refresh(statusAtom);
+    }),
+  );
+
   const removeActivityAtom = runtime.fn((id: string, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -177,6 +188,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     startSessionAtom,
     endSessionAtom,
     openAgentTabAtom,
+    removeAgentTabAtom,
     removeActivityAtom,
     clearActivityAtom,
     openSidePanelAtom,
