@@ -232,7 +232,7 @@ describe("panel UI", () => {
 
     expect(container.querySelector("#callName")?.textContent).toBe("desktop");
     const serverLink = container.querySelector("#serverLine");
-    expect(serverLink?.textContent).toBe("executor");
+    expect(serverLink?.textContent).toBe("executor.example");
     expect(serverLink?.getAttribute("href")).toBe("https://executor.example:8445/browsers");
     expect(container.querySelector("#versionLabel")?.textContent).toBe("0.1.0");
     expect(screen.getByRole("button", { name: "Add current tab to Executor" })).toBeTruthy();

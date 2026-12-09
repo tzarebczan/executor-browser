@@ -30,7 +30,10 @@ export function shortHost(url: string | undefined): string {
   try {
     const parsed = new URL(url);
     if (isLoopbackHost(parsed.hostname)) return parsed.host;
-    return parsed.hostname.split(".")[0] || parsed.host;
+    if (parsed.hostname.endsWith(".ts.net")) {
+      return parsed.hostname.split(".")[0] || parsed.host;
+    }
+    return parsed.hostname;
   } catch {
     return url;
   }

@@ -43,9 +43,22 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **Transparent agent details and activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
 - **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
+## Local vs Self-Host vs Executor Cloud
+
+Executor Browser connects to all three Executor v2 environments using the same extension and tool surface:
+
+| Environment        | Address                                          | Authentication                               | Transport                                                   | Dashboard & App                                                          |
+| ------------------ | ------------------------------------------------ | -------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------ |
+| **Local**          | `http://127.0.0.1:4312`                          | Local server API key or local OAuth consent  | Authenticated HTTP long-poll                                | `/browsers` + built-in **Executor Browser** app                          |
+| **Self-Host**      | Your HTTPS / Tailscale URL                       | **Sign in with Executor** (OAuth) or API key | Authenticated HTTPS long-poll                               | `/org/:slug/browsers` + auto-linked **Executor Browser** app             |
+| **Executor Cloud** | `https://app.executor.sh` (or `api.executor.sh`) | **Sign in with Executor** (OAuth) or API key | Hibernatable WebSocket push (with HTTPS long-poll fallback) | `/org/:slug/browsers` + auto-linked **Executor Browser** app (DO-backed) |
+
+- **Automatic app linking and scoped keys:** On Self-Host and Executor Cloud, connecting a browser automatically links the **Executor Browser** app in your organization (for owners/admins) with a dedicated browser-MCP-only API key that cannot access general API routes or other apps.
+- **Built-in `browser-control` skill:** The Executor host automatically serves the `browser-control` skill alongside the **Executor Browser** app. Connected agents read it to learn the fast `snapshot` / `find` / `act` / `wait` loop, `execute` script batching, multi-browser `connection` routing, DevTools (CDP) capabilities, and access boundaries without custom prompting.
+
 ## Calling this browser from agents
 
-Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` (or through the auto-linked **Executor Browser** app in Executor) using short tool names (`ping`, `navigate`, `snapshot`, `find`, `wait`, `click`, `type`, `press`, `select`, `check`, `scroll`, `upload`, `screenshot`, `evaluate`, `console.list`, `network.list`, `dialog.handle`, `pdf`, `viewport.set`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
+Agents connected to Executor use the **Executor Browser** app directly (guided by its built-in `browser-control` skill), or call the direct MCP endpoint at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `find`, `wait`, `click`, `type`, `press`, `select`, `check`, `scroll`, `upload`, `screenshot`, `evaluate`, `console.list`, `network.list`, `dialog.handle`, `pdf`, `viewport.set`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
 
 ```json
 {

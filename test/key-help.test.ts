@@ -18,7 +18,9 @@ describe("key-help", () => {
     expect(handoff).toMatch(/\/account\/tokens/);
     expect(handoff).toMatch(/pin it to the organization/i);
     expect(handoff).not.toMatch(/exp_|api[_ ]?key\s*[:=]/i);
-    expect(shortHost(hosted)).toBe("executor");
+    expect(shortHost(hosted)).toBe("executor.example");
+    expect(shortHost("https://app.executor.sh")).toBe("app.executor.sh");
+    expect(shortHost("https://my-box.tail0000.ts.net:8445")).toBe("my-box");
     expect(agentMcpUrl(hosted)).toBe(`${hosted}/api/browser-bridge/mcp`);
   });
 
