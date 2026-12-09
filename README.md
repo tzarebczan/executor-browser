@@ -1,6 +1,6 @@
 # Executor Browser
 
-Chrome MV3 side panel that pairs your browser with **Executor** over localhost or Tailscale so agents can drive tabs without a companion process or native messaging host.
+Chrome MV3 side panel that pairs your live Chrome browser with **Executor** (Local, Self-Host, or Executor Cloud) so agents can drive tabs with scoped controls and no companion process or native messaging host.
 
 Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-react`), React 19, Tailwind CSS v4 (vendored Geist fonts), Radix UI, Hugeicons, Vite, Vitest, `oxfmt`, and `oxlint`.
 
@@ -35,15 +35,17 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 
 ## What it does
 
-- **Find and sign in in one step.** Discovers Executor on this machine (`http://127.0.0.1:4312`) or resolves a bare tailnet hostname. On self-hosted Executor, **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with automatic rotating refresh tokens (and revokes tokens on disconnect). Personal and local server **API keys** remain supported as a first-class option.
-- **One status screen, always live.** Shows the connection name, live status, active agent call, and group tab count (or `All Chrome tabs`), updating automatically on storage, tab, and focus changes.
-- **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`), or leave either setting always on (with a warning if both are always on).
-- **Transparent agent details & activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
-- **Multi-browser support.** Each browser gets a browser-and-OS connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). You can rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
+- **Works with Local, Self-Host, and Executor Cloud.** Discovers Executor on this machine (`http://127.0.0.1:4312`), resolves a bare tailnet hostname, or connects to Executor Cloud (`https://app.executor.sh` or `https://api.executor.sh` via `/.well-known/executor` discovery). On Cloud and self-hosted Executor, **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with automatic rotating refresh tokens (and revokes tokens on disconnect). Personal and local server **API keys** remain supported as a first-class option.
+- **Push WebSockets on Cloud, long-poll everywhere else.** Uses hibernatable WebSockets (with short-lived single-use tickets, 20s keepalive pings, and proactive drain rotation) when the host advertises WebSocket support on Executor Cloud, with automatic fallback to authenticated HTTPS long-poll on local, self-host, or restricted networks.
+- **One status screen, always live.** Shows the connection name, live status, active agent call, and current tab group status (`Add current tab to Executor` or `Current tab is in Executor` with one-click `Remove`, disabled on Chrome internal and Executor tabs), updating automatically on storage, tab, and focus changes.
+- **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`) right under the setting you toggle, or leave either setting always on (with a warning if both are always on).
+- **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, foreground `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` race JavaScript dialogs so modal `alert`/`confirm`/`prompt` boxes never wedge the session.
+- **Transparent agent details and activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
+- **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
 ## Calling this browser from agents
 
-Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `click`, `type`, `screenshot`, `evaluate`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
+Agents call the Executor browser channel at `POST <base>/api/browser-bridge/mcp` (or through the auto-linked **Executor Browser** app in Executor) using short tool names (`ping`, `navigate`, `snapshot`, `find`, `wait`, `click`, `type`, `press`, `select`, `check`, `scroll`, `upload`, `screenshot`, `evaluate`, `console.list`, `network.list`, `dialog.handle`, `pdf`, `viewport.set`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
 
 ```json
 {
@@ -74,10 +76,21 @@ The side panel displays `tools.browser.user.<connection>` so multiple connected 
 - No `externally_connectable`, no web-page messaging, and no local native messaging host.
 - No remote scripts, stylesheets, or CDN fonts. Geist Sans and Geist Mono are vendored locally.
 - Navigation is restricted to `http:` and `https:` URLs, and access policy is enforced inside the extension on every tool call.
+- **Protected Executor origins:** Origins advertised by discovery, OAuth, and session open (`app`, `api`, `mcp`, AuthKit, and local server origins) are automatically excluded from tab access, frame scripting, CDP attachment, and post-redirect `navigate` / `tabs.open` landings.
+- **Persistent disconnects:** Disconnecting from the Executor dashboard persists across Chrome service worker restarts until you explicitly reconnect in the side panel.
 
 ## Install
 
-Requires [Bun](https://bun.sh) and an Executor v2 local server (`http://127.0.0.1:4312`) or self-hosted instance with the browser channel enabled.
+Requires Chrome 116+ and an Executor v2 instance (Local at `http://127.0.0.1:4312`, Self-Host, or Executor Cloud) with the browser channel enabled.
+
+### Option A: Pre-built release zip
+
+1. Download `executor-browser-v0.1.0.zip` from [GitHub Releases](https://github.com/tzarebczan/executor-browser/releases) and unzip it.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
+
+### Option B: Build from source
+
+Requires [Bun](https://bun.sh):
 
 ```bash
 bun install
@@ -85,23 +98,28 @@ bun run build
 ```
 
 1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `extension/`.
-2. Click the extension icon to open the side panel.
-3. On self-hosted Executor, click **Sign in with Executor** and approve **All apps** in the browser tab that opens (or expand **Or use an API key**). On local Executor, paste the local server API key and click **Connect**.
-4. On first connect, the extension creates the **Executor** tab group automatically. Agents can open new tabs in it directly, or click **Add current tab to Executor** in the side panel.
+
+### Connect
+
+1. Click the extension icon to open the side panel.
+2. On Executor Cloud or self-hosted Executor, click **Sign in with Executor** and approve **All apps** in the browser tab that opens (or expand **Or use an API key**). On local Executor, paste the local server API key and click **Connect**.
+3. On first connect, the extension creates the **Executor** tab group automatically. Agents can open new tabs in it directly, or click **Add current tab to Executor** in the side panel.
 
 ## Architecture
 
 ```text
-Agent  →  POST /api/browser-bridge/mcp  →  Executor browser channel
-          optional bare connection         │
-Extension ←── long-poll jobs / POST results ──┘
-    │
-    └── src/background (Effect v4 ManagedRuntime + BrowserChannel + BrowserTools)
-        └── chrome.tabs / scripting / debugger (enforced by AccessPolicy)
+Agent  ->  POST /api/browser-bridge/mcp  ->  Executor browser channel
+           optional bare connection          (Local, Self-Host, or Cloud DO)
+                                              |
+Extension <-- WebSocket push (Cloud) ---------+
+          <-- or HTTPS long-poll / POST result
+    |
+    +-- src/background (Effect v4 ManagedRuntime + BrowserChannel + BrowserTools)
+        +-- chrome.tabs / scripting / debugger (enforced by AccessPolicy)
 ```
 
 - `src/contracts/`: Effect `Schema` definitions, tagged errors, RPC union, and `Context.Service` interfaces.
-- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`).
+- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`, `browser-identity`).
 - `src/background/`: MV3 service worker entry point bundled to `extension/background.js`.
 - `src/ui/`, `src/panel/`, `src/options/`: React 19 + `@effect/atom-react` side panel and Options UI styled with Tailwind CSS v4 and Hugeicons.
 - `public/`: `manifest.json`, status icons, and vendored Geist fonts copied into `extension/` on build.
@@ -113,9 +131,9 @@ More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/BRIDGE-MODES
 ```bash
 bun run dev        # interactive side-panel preview (http://localhost:5173/sidebar.html)
 bun run build      # build unpacked MV3 extension into extension/
-bun run package    # build & zip release archive into dist/executor-browser-v<version>.zip
+bun run package    # check, build, and zip release archive into dist/executor-browser-v<version>.zip
 bun run check      # oxfmt --check, oxlint, tsc --noEmit, build, vitest
-npm test           # vitest run
+bun run test       # vitest run
 ```
 
 Reload `extension/` in `chrome://extensions` after rebuilding.

@@ -1,33 +1,42 @@
 # Architecture
 
-| Piece                        | Role                                                                                                                                                                                 |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Extension (MV3)**          | One side panel: status, Tailscale find, API key, developer tools                                                                                                                     |
-| **Executor browser channel** | Session / long-poll jobs / results on the v2 host. Agents call `POST /api/browser-bridge/mcp` and pass the bare `connection`. The display name is `tools.browser.user.<connection>`. |
+| Piece                        | Role                                                                                                                                                                                                              |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Extension (MV3)**          | Single-screen side panel: discovery, OAuth device flow or API key auth, scoped tab and Developer tools (CDP) controls, activity log, and inline settings                                                          |
+| **Executor browser channel** | Session, job dispatch, and result relay on Local, Self-Host, or Executor Cloud (Durable Objects). Agents call `POST /api/browser-bridge/mcp` with optional bare `connection` (`tools.browser.user.<connection>`). |
 
-## Connect
+## Connect & Transport
 
-1. Find fills a bare tailnet name or a full URL. A saved address that is only offline is left alone.
-2. The API key is checked with `GET {base}/api/browser-bridge/sessions` (Bearer). That lists sessions and does not open one. The v2 local server refuses this extension's origin on `/mcp`, so the key is not checked there. Self-host answers `GET /health` even when this channel is absent.
-3. On success the extension opens `POST /api/browser-bridge/session` and long-polls `GET …/session/:id/jobs`, posting `POST …/result`.
-4. By default each browser requests a browser-and-OS connection name (for example `chrome-linux` or `brave-mac`, falling back to `desktop`), and users can rename it inline from the side panel. Agents pass that name as `connection`.
+1. Find probes `http://127.0.0.1:4312`, expands a bare tailnet hostname, or accepts a full HTTPS URL (including `https://app.executor.sh` or `https://api.executor.sh`, resolving Cloud API origins via `/.well-known/executor`). A saved address that is only offline is left alone.
+2. **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with rotating refresh tokens. Alternatively, API keys are checked with `GET {base}/api/browser-bridge/sessions` (Bearer), which lists sessions without opening one.
+3. On connect, the extension opens `POST /api/browser-bridge/session`, which returns `sessionId`, `protectedOrigins`, and (on Executor Cloud) a short-lived single-use `wsTicket` + `wsPath` + `wsMaxAgeMs`.
+4. **Transport:**
+   - **WebSocket push (Executor Cloud):** connects to `GET .../session/:id/ws` with `wsTicket`, sends lightweight 20s `"ping"` keepalives (handled at the edge without waking hibernated Durable Objects), detects silent drops after 65s, isolates terminal close codes (`4100` dashboard disconnect, `4003` credential revoked) from the job queue, and rotates sockets cleanly before `wsMaxAgeMs`.
+   - **HTTPS long-poll (Local, Self-Host, or WebSocket fallback):** long-polls `GET .../session/:id/jobs` and posts results to `POST .../session/:id/result` (with `413` oversized-result handling via `x-executor-job-id`).
+5. By default each browser requests a `browser-os` connection name (for example `chrome-linux` or `brave-mac`, falling back to `desktop`), and users can rename it inline from the side panel. Agents pass that bare name as `connection`.
 
-No local Node companion and no `chrome.runtime.connectNative` host. The panel does not preview pages or list tabs. The v2 local server listens on `127.0.0.1:4312`. Find tries that address before the other local ports.
+No local Node companion and no `chrome.runtime.connectNative` host. The panel does not preview pages or list all tabs.
 
-## Developer tools
+## Developer tools (CDP)
 
-`cdpMode` is `off`, `session` (a timed window, 30 minutes by default), or `always`. An older install that only stored `advancedMode: true` is read as `session`. Always-on does not need that window. The extension still limits tools to its own tab group unless access is set to full.
+`cdpMode` is `off`, `session` (a timed window, 30 minutes by default), or `always`. An older install that only stored `advancedMode: true` is read as `session`. When Developer tools are enabled:
+
+- Foreground `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (`Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`) with line-rect hit-testing and obscured-element detection.
+- `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` race `Page.javascriptDialogOpening` so synchronous modal dialogs return immediately instead of stalling the session.
+- `console.list`, `network.list`, `dialog.handle`, `pdf`, `viewport.set`, and `screenshot({ fullPage: true })` attach on demand within the configured tab and origin scope.
 
 ## Controllable tabs
 
-By default, automation stays in the **tab group created and owned by the extension** (default title “Executor”). Tabs set to “For a while” or “Always” can reach every tab while that choice is in effect. Developer tools follow the same off / for a while / always choice, separately.
+By default, automation stays in the **tab group created and owned by the extension** (default title "Executor"). Agents can open tabs directly into the group, or users can add/remove the current tab from the side panel. Tabs set to "For a while" or "Always" can reach every non-restricted tab while that choice is in effect. Developer tools follow the same Off / For a while / Always choice, separately.
 
 ## Screenshot
 
-The `screenshot` tool returns the image to Executor as a job result. There is no side-panel preview.
+The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to Executor as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
 
 ## Security notes
 
-- No `externally_connectable` / no web-page messaging into the extension.
-- The extension enforces the scope it advertises: its own tab group, the host allowlist, and developer tools off, for a window, or always on.
-- Navigate/open only allow `http:` / `https:` URLs.
+- No `externally_connectable` and no web-page messaging into the extension.
+- The extension enforces the scope it advertises on every tool call: its own tab group, optional host allowlist, and Developer tools off, timed, or always on.
+- `protectedOrigins` (collected from `/.well-known/executor`, OAuth discovery, and session open) block access, scripting, CDP attachment, and post-redirect `navigate` / `tabs.open` landings on any Executor server or AuthKit origin.
+- `navigate` / `tabs.open` only allow `http:` and `https:` URLs.
+- Dashboard disconnects (`4100` / `410`) persist across service worker restarts until explicit manual reconnect.
