@@ -514,4 +514,204 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("evaluate races synchronous dialogs fast, awaits returned Promises with replMode:false, and retries top-level await", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.runCdpTool("console.list", 32, {}, scope);
+
+        // Synchronous dialog inside Runtime.evaluate resolves via dialog race immediately.
+        state.sendCommand = (method) => {
+          if (method === "Runtime.evaluate") {
+            setTimeout(() => {
+              emitEvent(32, "Page.javascriptDialogOpening", {
+                type: "alert",
+                message: "sync!",
+              });
+            }, 5);
+            return new Promise(() => {});
+          }
+          return {};
+        };
+        const dialogRes = yield* cdp.runCdpTool(
+          "evaluate",
+          32,
+          { expression: "alert('sync!'); 'after'" },
+          scope,
+        );
+        expect(dialogRes.ok).toBe(false);
+        expect(dialogRes.dialogOpen).toBe(true);
+        expect(dialogRes.dialog).toEqual({ type: "alert", message: "sync!" });
+        emitEvent(32, "Page.javascriptDialogClosed", {});
+
+        // Default replMode: false so returned Promises work, plus fallback retry on top-level await.
+        const evalCalls: Array<Record<string, unknown>> = [];
+        state.sendCommand = (method, params) => {
+          const p = params ?? {};
+          if (method === "Runtime.evaluate") {
+            evalCalls.push(p);
+            if (p.replMode === false && String(p.expression).includes("await ")) {
+              return {
+                exceptionDetails: {
+                  text: "Uncaught",
+                  exception: {
+                    description: "SyntaxError: await is only valid in async functions",
+                  },
+                },
+              };
+            }
+            return { result: { value: 42, type: "number" } };
+          }
+          return {};
+        };
+
+        const promiseRes = yield* cdp.runCdpTool(
+          "evaluate",
+          32,
+          { expression: "Promise.resolve(42)" },
+          scope,
+        );
+        expect(promiseRes).toEqual({ ok: true, value: 42, type: "number" });
+        expect(evalCalls[0]?.replMode).toBe(false);
+        expect(evalCalls[0]?.awaitPromise).toBe(true);
+
+        evalCalls.length = 0;
+        const topAwaitRes = yield* cdp.runCdpTool(
+          "evaluate",
+          32,
+          { expression: "await Promise.resolve(42)" },
+          scope,
+        );
+        expect(topAwaitRes).toEqual({ ok: true, value: 42, type: "number" });
+        expect(evalCalls.map((c) => c.replMode)).toEqual([false, true]);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("evaluate handles unserializable values, circular errors, oversized objects, and navigation errors", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+
+        state.sendCommand = (method) =>
+          method === "Runtime.evaluate"
+            ? { result: { type: "number", unserializableValue: "NaN" } }
+            : {};
+        const nanRes = yield* cdp.runCdpTool("evaluate", 33, { expression: "NaN" }, scope);
+        expect(nanRes.ok).toBe(true);
+        expect(nanRes.unserializableValue).toBe("NaN");
+
+        state.sendCommand = (method) => {
+          if (method === "Runtime.evaluate") {
+            throw new Error("Object reference chain is too long");
+          }
+          return {};
+        };
+        const circRes = yield* cdp.runCdpTool("evaluate", 33, { expression: "window" }, scope);
+        expect(circRes.ok).toBe(false);
+        expect(String(circRes.error)).toMatch(/cannot be serialized/i);
+
+        state.sendCommand = (method) => {
+          if (method === "Runtime.evaluate") {
+            throw new Error("Inspected target navigated or closed");
+          }
+          return {};
+        };
+        const navRes = yield* cdp.runCdpTool("evaluate", 33, { expression: "nav()" }, scope);
+        expect(navRes.ok).toBe(false);
+        expect(navRes.navigated).toBe(true);
+
+        state.sendCommand = (method) =>
+          method === "Runtime.evaluate"
+            ? { result: { type: "object", value: { big: "x".repeat(600_000) } } }
+            : {};
+        const bigRes = yield* cdp.runCdpTool("evaluate", 33, { expression: "big()" }, scope);
+        expect(bigRes.ok).toBe(false);
+        expect(bigRes.truncated).toBe(true);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("network.list preserves redirect chain and case-insensitive filter; console.list rejects limit < 1; viewport mobile toggles touch; screenshot validates quality", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        const sentMethods: Array<{ method: string; params: Record<string, unknown> }> = [];
+        state.sendCommand = (method, params) => {
+          sentMethods.push({ method, params: params ?? {} });
+          return {};
+        };
+        yield* cdp.runCdpTool("network.list", 34, {}, scope);
+
+        const nowSec = Date.now() / 1000;
+        emitEvent(34, "Network.requestWillBeSent", {
+          requestId: "nav-1",
+          type: "Document",
+          wallTime: nowSec,
+          request: { method: "GET", url: "https://a.example/redirect/1" },
+        });
+        emitEvent(34, "Network.requestWillBeSent", {
+          requestId: "nav-1",
+          type: "Document",
+          wallTime: nowSec + 0.05,
+          redirectResponse: { status: 302, mimeType: "text/html" },
+          request: { method: "GET", url: "https://a.example/FinalPage" },
+        });
+        emitEvent(34, "Network.responseReceived", {
+          requestId: "nav-1",
+          response: { status: 200, mimeType: "text/html" },
+        });
+        emitEvent(34, "Page.frameNavigated", {
+          frame: { id: "main", url: "https://a.example/FinalPage" },
+        });
+
+        const netAll = yield* cdp.runCdpTool("network.list", 34, {}, scope);
+        const allReqs = netAll.requests as Array<{ url: string; status?: number }>;
+        expect(allReqs).toHaveLength(2);
+        expect(allReqs[0]?.url).toBe("https://a.example/redirect/1");
+        expect(allReqs[0]?.status).toBe(302);
+        expect(allReqs[1]?.url).toBe("https://a.example/FinalPage");
+        expect(allReqs[1]?.status).toBe(200);
+
+        const netFiltered = yield* cdp.runCdpTool(
+          "network.list",
+          34,
+          { filter: "finalpage" },
+          scope,
+        );
+        expect((netFiltered.requests as unknown[]).length).toBe(1);
+
+        const badConsoleLimit = yield* cdp.runCdpTool("console.list", 34, { limit: 0 }, scope);
+        expect(badConsoleLimit.ok).toBe(false);
+
+        const badQualityPng = yield* cdp.runCdpTool(
+          "screenshot",
+          34,
+          { fullPage: true, quality: 200 },
+          scope,
+        );
+        expect(badQualityPng.ok).toBe(false);
+
+        sentMethods.length = 0;
+        yield* cdp.runCdpTool("viewport.set", 34, { width: 390, height: 844, mobile: true }, scope);
+        expect(
+          sentMethods.some(
+            (m) => m.method === "Emulation.setTouchEmulationEnabled" && m.params.enabled === true,
+          ),
+        ).toBe(true);
+
+        sentMethods.length = 0;
+        yield* cdp.runCdpTool("viewport.set", 34, { reset: true }, scope);
+        expect(
+          sentMethods.some(
+            (m) => m.method === "Emulation.setTouchEmulationEnabled" && m.params.enabled === false,
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });

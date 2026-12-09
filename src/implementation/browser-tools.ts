@@ -113,12 +113,15 @@ export const BrowserToolsLive = Layer.effect(
     };
 
     const resolveSnapshotHandle = (tab: chrome.tabs.Tab, nodeIndex: number) => {
+      if (!Number.isInteger(nodeIndex) || nodeIndex < 0) {
+        return { ok: false as const, error: "nodeIndex must be a non-negative integer" };
+      }
       const cached = tab.id != null ? snapshotHandles.get(tab.id) : undefined;
       if (!cached || cached.url !== tab.url) {
         clearSnapshotHandle(tab.id);
         return { ok: false as const, error: "Snapshot handle expired; take a new snapshot" };
       }
-      if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= cached.nodes.length) {
+      if (nodeIndex >= cached.nodes.length) {
         return {
           ok: false as const,
           error: `Snapshot nodeIndex ${nodeIndex} is out of range (snapshot has ${cached.nodes.length} nodes)`,
@@ -664,6 +667,15 @@ export const BrowserToolsLive = Layer.effect(
                   if (SKIP_TAGS.has(tag)) return;
                   if (tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden")
                     return;
+                  let computedStyle: CSSStyleDeclaration | null = null;
+                  if (!opts.includeHidden && typeof getComputedStyle === "function") {
+                    try {
+                      computedStyle = getComputedStyle(el);
+                      if (computedStyle.display === "none") return;
+                    } catch {
+                      computedStyle = null;
+                    }
+                  }
                   const role = (el.getAttribute("role") || "").toLowerCase();
                   const htmlEl = el as HTMLElement;
                   const isFormControl = tag === "input" || tag === "textarea" || tag === "select";
@@ -735,7 +747,13 @@ export const BrowserToolsLive = Layer.effect(
                         : name.length > 1 && hasWordChar(name)));
                   if (shouldEmit) {
                     const r = el.getBoundingClientRect();
-                    if (opts.includeHidden || (r.width > 0 && r.height > 0)) {
+                    const styleHidden =
+                      computedStyle != null &&
+                      (computedStyle.display === "none" ||
+                        computedStyle.visibility === "hidden" ||
+                        computedStyle.visibility === "collapse" ||
+                        computedStyle.opacity === "0");
+                    if (opts.includeHidden || (r.width > 0 && r.height > 0 && !styleHidden)) {
                       totalMatched += 1;
                       if (nodes.length >= max) {
                         truncated = true;
@@ -888,6 +906,9 @@ export const BrowserToolsLive = Layer.effect(
         let frameId = typeof args.frameId === "number" ? args.frameId : undefined;
         const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
 
+        if ((x != null) !== (y != null)) {
+          return { ok: false, error: "Both x and y coordinates must be provided together" };
+        }
         if (!selector && x == null && y == null && nodeIndex == null) {
           return { ok: false, error: "click requires selector, nodeIndex, or x and y coordinates" };
         }
@@ -911,7 +932,10 @@ export const BrowserToolsLive = Layer.effect(
           clickAccess.settings.executorUrl,
           clickAccess.settings.knownExecutorUrls,
         );
-        const cdpScope = frameId == null || frameId === 0 ? yield* tryCdpScope(tab, "click") : null;
+        const cdpScope =
+          tab.active !== false && (frameId == null || frameId === 0)
+            ? yield* tryCdpScope(tab, "click")
+            : null;
         const runClick = Effect.gen(function* () {
           const execResults = yield* Effect.tryPromise({
             try: () =>
@@ -998,16 +1022,74 @@ export const BrowserToolsLive = Layer.effect(
                     if (!el) return { ok: false, error: "Element not found" };
                     const htmlEl = el as HTMLElement;
                     htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                    const rect =
+                    const clientRects =
+                      typeof el.getClientRects === "function"
+                        ? Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
+                        : [];
+                    const boundingRect =
                       typeof el.getBoundingClientRect === "function"
                         ? el.getBoundingClientRect()
                         : null;
-                    const cx =
-                      rect && rect.width > 0 ? Math.round(rect.x + rect.width / 2) : (opts.x ?? 0);
-                    const cy =
-                      rect && rect.height > 0
-                        ? Math.round(rect.y + rect.height / 2)
-                        : (opts.y ?? 0);
+                    const rects =
+                      clientRects.length > 0
+                        ? clientRects
+                        : boundingRect && boundingRect.width > 0 && boundingRect.height > 0
+                          ? [boundingRect]
+                          : [];
+                    let cx =
+                      !opts.selector && opts.x != null
+                        ? opts.x
+                        : rects[0]
+                          ? Math.round(rects[0].x + rects[0].width / 2)
+                          : (opts.x ?? 0);
+                    let cy =
+                      !opts.selector && opts.y != null
+                        ? opts.y
+                        : rects[0]
+                          ? Math.round(rects[0].y + rects[0].height / 2)
+                          : (opts.y ?? 0);
+                    if (opts.selector && typeof document.elementFromPoint === "function") {
+                      const hitsTarget = (hit: Element | null): boolean => {
+                        if (!hit) return false;
+                        if (hit === el || el.contains(hit)) return true;
+                        const hitLabel = hit as HTMLLabelElement;
+                        if (hitLabel.control === el) return true;
+                        const elLabel = el as HTMLLabelElement;
+                        if (elLabel.control === hit) return true;
+                        return false;
+                      };
+                      let matchedPoint: { readonly x: number; readonly y: number } | null = null;
+                      let obscurer: Element | null = null;
+                      for (const r of rects) {
+                        const px = Math.round(r.x + r.width / 2);
+                        const py = Math.round(r.y + r.height / 2);
+                        const hit = document.elementFromPoint(px, py);
+                        if (hitsTarget(hit)) {
+                          matchedPoint = { x: px, y: py };
+                          break;
+                        }
+                        if (hit && !obscurer) obscurer = hit;
+                      }
+                      if (matchedPoint) {
+                        cx = matchedPoint.x;
+                        cy = matchedPoint.y;
+                      } else if (opts.useCdp) {
+                        if (rects.length === 0) {
+                          return {
+                            ok: false,
+                            error: "Element is not visible (zero bounding box)",
+                          };
+                        }
+                        if (obscurer) {
+                          const obsTag = obscurer.tagName.toLowerCase();
+                          const obsId = obscurer.id ? `#${obscurer.id}` : "";
+                          return {
+                            ok: false,
+                            error: `Element is obscured at click point by <${obsTag}${obsId}>`,
+                          };
+                        }
+                      }
+                    }
                     if (opts.useCdp) {
                       return {
                         ok: true,
@@ -1516,61 +1598,87 @@ export const BrowserToolsLive = Layer.effect(
           return permitted ? active : null;
         });
 
+        const requestedFormat = args.format === "png" ? "png" : "jpeg";
+        const requestedQuality = args.quality !== undefined ? Math.round(Number(args.quality)) : 55;
+        const [previouslyActive] = yield* Effect.tryPromise({
+          try: () => chrome.tabs.query({ active: true, windowId: targetWindowId }),
+          catch: () => [] as chrome.tabs.Tab[],
+        }).pipe(Effect.catch(() => Effect.succeed([] as chrome.tabs.Tab[])));
+        const restoreTabId =
+          previouslyActive?.id != null && previouslyActive.id !== targetTabId
+            ? previouslyActive.id
+            : null;
+
         yield* Effect.tryPromise({
           try: () => chrome.tabs.update(targetTabId, { active: true }),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         });
 
-        const now = yield* Clock.currentTimeMillis;
-        const wait = Math.max(0, TOOL_CAPTURE_GAP_MS - (now - lastToolCaptureAt));
-        yield* delay(wait > 0 ? wait : 100);
-        lastToolCaptureAt = yield* Clock.currentTimeMillis;
+        const runCapture = Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const wait = Math.max(0, TOOL_CAPTURE_GAP_MS - (now - lastToolCaptureAt));
+          yield* delay(wait > 0 ? wait : 100);
+          lastToolCaptureAt = yield* Clock.currentTimeMillis;
 
-        const captureVerified = Effect.gen(function* () {
-          const before = yield* verifyActiveTarget;
-          if (!before) {
+          const captureVerified = Effect.gen(function* () {
+            const before = yield* verifyActiveTarget;
+            if (!before) {
+              return {
+                ok: false as const,
+                error: "Active tab changed or left access scope before screenshot capture",
+                code: ACCESS_CODES.outsideGroup,
+              };
+            }
+            const dataUrl = yield* Effect.tryPromise({
+              try: () =>
+                chrome.tabs.captureVisibleTab(
+                  targetWindowId,
+                  requestedFormat === "png"
+                    ? { format: "png" }
+                    : { format: "jpeg", quality: requestedQuality },
+                ),
+              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+            });
+            const after = yield* verifyActiveTarget;
+            if (!after || (before.url && after.url && after.url !== before.url)) {
+              return {
+                ok: false as const,
+                error: "Active tab changed or left access scope during screenshot capture",
+                code: ACCESS_CODES.outsideGroup,
+              };
+            }
             return {
-              ok: false as const,
-              error: "Active tab changed or left access scope before screenshot capture",
-              code: ACCESS_CODES.outsideGroup,
+              ok: true as const,
+              tab: { id: after.id, url: after.url, title: after.title },
+              dataUrl,
+              bytes: base64ByteLength(dataUrl),
+              mime: requestedFormat === "png" ? "image/png" : "image/jpeg",
             };
-          }
-          const dataUrl = yield* Effect.tryPromise({
-            try: () =>
-              chrome.tabs.captureVisibleTab(targetWindowId, {
-                format: "jpeg",
-                quality: 55,
-              }),
-            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           });
-          const after = yield* verifyActiveTarget;
-          if (!after || (before.url && after.url && after.url !== before.url)) {
-            return {
-              ok: false as const,
-              error: "Active tab changed or left access scope during screenshot capture",
-              code: ACCESS_CODES.outsideGroup,
-            };
-          }
-          return {
-            ok: true as const,
-            tab: { id: after.id, url: after.url, title: after.title },
-            dataUrl,
-            bytes: base64ByteLength(dataUrl),
-            mime: "image/jpeg",
-          };
+
+          return yield* captureVerified.pipe(
+            Effect.catch((error) => {
+              if (/MAX_CAPTURE|quota|exceeds/i.test(error.message)) {
+                return Effect.gen(function* () {
+                  yield* delay(TOOL_CAPTURE_GAP_MS);
+                  lastToolCaptureAt = yield* Clock.currentTimeMillis;
+                  return yield* captureVerified;
+                });
+              }
+              return Effect.fail(error);
+            }),
+          );
         });
 
-        return yield* captureVerified.pipe(
-          Effect.catch((error) => {
-            if (/MAX_CAPTURE|quota|exceeds/i.test(error.message)) {
-              return Effect.gen(function* () {
-                yield* delay(TOOL_CAPTURE_GAP_MS);
-                lastToolCaptureAt = yield* Clock.currentTimeMillis;
-                return yield* captureVerified;
-              });
-            }
-            return Effect.fail(error);
-          }),
+        return yield* runCapture.pipe(
+          Effect.ensuring(
+            restoreTabId != null
+              ? Effect.tryPromise({
+                  try: () => chrome.tabs.update(restoreTabId, { active: true }),
+                  catch: () => undefined,
+                }).pipe(Effect.ignore)
+              : Effect.void,
+          ),
         );
       });
 
@@ -1582,8 +1690,62 @@ export const BrowserToolsLive = Layer.effect(
         if (dialogBlocked) return dialogBlocked;
         if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
 
-        if (action === "press" && (typeof args.key !== "string" || args.key.length === 0)) {
-          return { ok: false, error: "press requires a non-empty key" };
+        if (action === "press") {
+          if (typeof args.key !== "string" || args.key.length === 0) {
+            return { ok: false, error: "press requires a non-empty key" };
+          }
+          const validNamedKeys = new Set([
+            "Enter",
+            "Backspace",
+            "Tab",
+            "Escape",
+            "Delete",
+            "Insert",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "Space",
+            "Control",
+            "Shift",
+            "Alt",
+            "Meta",
+            "CapsLock",
+            "F1",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+          ]);
+          if (Array.from(args.key).length > 1 && !validNamedKeys.has(args.key)) {
+            return { ok: false, error: `Unknown key "${args.key}"` };
+          }
+        }
+        if (
+          action === "scroll" &&
+          args.x == null &&
+          args.y == null &&
+          args.deltaX == null &&
+          args.deltaY == null
+        ) {
+          return { ok: false, error: "scroll requires x, y, deltaX, or deltaY" };
+        }
+        if (
+          (action === "hover" || action === "dblclick") &&
+          (args.x != null) !== (args.y != null)
+        ) {
+          return { ok: false, error: "Both x and y coordinates must be provided together" };
         }
 
         let target: Record<string, unknown> = args;
@@ -1626,6 +1788,7 @@ export const BrowserToolsLive = Layer.effect(
           actionAccess.settings.knownExecutorUrls,
         );
         const cdpScope =
+          tab.active !== false &&
           (action === "hover" || action === "dblclick" || action === "press") &&
           (frameId == null || frameId === 0)
             ? yield* tryCdpScope(tab, action)
@@ -1775,7 +1938,23 @@ export const BrowserToolsLive = Layer.effect(
                     }
                     if (kind === "press") {
                       if (useCdp) {
-                        if (htmlEl) htmlEl.focus?.();
+                        if (htmlEl) {
+                          const wasFocused = document.activeElement === htmlEl;
+                          htmlEl.focus?.();
+                          if (
+                            !wasFocused &&
+                            (htmlEl instanceof HTMLInputElement ||
+                              htmlEl instanceof HTMLTextAreaElement) &&
+                            typeof htmlEl.setSelectionRange === "function"
+                          ) {
+                            try {
+                              const end = htmlEl.value.length;
+                              htmlEl.setSelectionRange(end, end);
+                            } catch {
+                              /* non-text input types do not support setSelectionRange */
+                            }
+                          }
+                        }
                         return {
                           ok: true,
                           tag: (
@@ -1816,7 +1995,7 @@ export const BrowserToolsLive = Layer.effect(
                       const requested = Array.isArray(opts.values)
                         ? (opts.values as unknown[]).map((v) => String(v))
                         : [];
-                      if (requested.length === 0) {
+                      if (requested.length === 0 && !el.multiple) {
                         return { ok: false, error: "select requires at least one value" };
                       }
                       if (!el.multiple && requested.length > 1) {
@@ -1834,7 +2013,18 @@ export const BrowserToolsLive = Layer.effect(
                         if (!found) {
                           return { ok: false, error: `Option not found: ${want}` };
                         }
-                        if (found.disabled) {
+                        let isDisabled = found.disabled;
+                        if (!isDisabled && typeof found.closest === "function") {
+                          isDisabled = Boolean(found.closest("optgroup[disabled]"));
+                        }
+                        if (!isDisabled && typeof found.matches === "function") {
+                          try {
+                            isDisabled = found.matches(":disabled");
+                          } catch {
+                            /* ignore selector mock errors */
+                          }
+                        }
+                        if (isDisabled) {
                           return { ok: false, error: `Option is disabled: ${want}` };
                         }
                         matched.add(found);
@@ -1888,12 +2078,19 @@ export const BrowserToolsLive = Layer.effect(
                           });
                         }
                       }
+                      return {
+                        ok: true,
+                        tag: scroller?.tagName?.toLowerCase(),
+                        scrollLeft: scroller?.scrollLeft ?? 0,
+                        scrollTop: scroller?.scrollTop ?? 0,
+                        scrollWidth: scroller?.scrollWidth ?? 0,
+                        scrollHeight: scroller?.scrollHeight ?? 0,
+                      };
                     }
                     if (kind === "upload") {
                       if (!(el instanceof HTMLInputElement) || el.type !== "file") {
                         return { ok: false, error: "Target is not a file input" };
                       }
-                      const transfer = new DataTransfer();
                       const files = Array.isArray(opts.files)
                         ? (opts.files as Array<{
                             name: string;
@@ -1901,12 +2098,45 @@ export const BrowserToolsLive = Layer.effect(
                             mimeType?: string;
                           }>)
                         : [];
+                      if (!el.multiple && files.length > 1) {
+                        return {
+                          ok: false,
+                          error: "File input does not accept multiple files",
+                        };
+                      }
+                      const inferMime = (filename: string): string => {
+                        const ext = filename.toLowerCase().split(".").pop() ?? "";
+                        const byExt: Record<string, string> = {
+                          txt: "text/plain",
+                          html: "text/html",
+                          htm: "text/html",
+                          css: "text/css",
+                          js: "text/javascript",
+                          mjs: "text/javascript",
+                          json: "application/json",
+                          csv: "text/csv",
+                          xml: "application/xml",
+                          pdf: "application/pdf",
+                          png: "image/png",
+                          jpg: "image/jpeg",
+                          jpeg: "image/jpeg",
+                          gif: "image/gif",
+                          webp: "image/webp",
+                          svg: "image/svg+xml",
+                          zip: "application/zip",
+                        };
+                        return byExt[ext] ?? "application/octet-stream";
+                      };
+                      const transfer = new DataTransfer();
                       for (const item of files) {
+                        if (typeof item.name !== "string" || item.name.trim().length === 0) {
+                          return { ok: false, error: "Upload file requires a non-empty name" };
+                        }
                         const raw = atob(item.dataBase64);
                         const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
                         transfer.items.add(
                           new File([bytes], item.name, {
-                            type: item.mimeType || "application/octet-stream",
+                            type: item.mimeType?.trim() || inferMime(item.name),
                           }),
                         );
                       }
@@ -2377,6 +2607,9 @@ export const BrowserToolsLive = Layer.effect(
           evalNavigated ||
           ((tool === "screenshot" || tool === "evaluate" || tool === "pdf") && result.ok)
         ) {
+          if (tool === "evaluate" && result.ok) {
+            yield* delay(40);
+          }
           const after = yield* Effect.tryPromise({
             try: () => chrome.tabs.get(tab.id!),
             catch: () => null,
@@ -2407,13 +2640,17 @@ export const BrowserToolsLive = Layer.effect(
             };
           }
           const urlChanged =
-            evalNavigated || Boolean(tab.url && after.url && after.url !== tab.url);
+            evalNavigated ||
+            Boolean(tab.url && after.url && after.url !== tab.url) ||
+            Boolean(after.pendingUrl && after.pendingUrl !== tab.url) ||
+            (tool === "evaluate" && after.status === "loading" && tab.status !== "loading");
           if (urlChanged) {
             if (tool === "evaluate") {
+              clearSnapshotHandle(tab.id);
               return {
                 ok: true,
                 navigated: true,
-                url: after.url,
+                url: after.pendingUrl || after.url,
                 note: "Evaluation triggered a navigation; return value withheld.",
               };
             }

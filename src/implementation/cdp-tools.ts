@@ -58,6 +58,19 @@ const NAMED_KEYS: Record<
   PageDown: { code: "PageDown", keyCode: 34 },
   Space: { code: "Space", keyCode: 32, text: " " },
   " ": { code: "Space", keyCode: 32, text: " " },
+  Insert: { code: "Insert", keyCode: 45 },
+  F1: { code: "F1", keyCode: 112 },
+  F2: { code: "F2", keyCode: 113 },
+  F3: { code: "F3", keyCode: 114 },
+  F4: { code: "F4", keyCode: 115 },
+  F5: { code: "F5", keyCode: 116 },
+  F6: { code: "F6", keyCode: 117 },
+  F7: { code: "F7", keyCode: 118 },
+  F8: { code: "F8", keyCode: 119 },
+  F9: { code: "F9", keyCode: 120 },
+  F10: { code: "F10", keyCode: 121 },
+  F11: { code: "F11", keyCode: 122 },
+  F12: { code: "F12", keyCode: 123 },
 };
 
 export interface OpenDialogInfo {
@@ -144,6 +157,7 @@ export const CdpToolsLive = Layer.effect(
     const consoleByTab = new Map<number, ConsoleRecord[]>();
     const networkByTab = new Map<number, NetworkRecord[]>();
     const dialogByTab = new Map<number, DialogRecord>();
+    const dialogWaiters = new Map<number, Set<(dialog: DialogRecord) => void>>();
     let globalDetachEpoch = 0;
     const tabDetachEpoch = new Map<number, number>();
     const tabNavEpoch = new Map<number, number>();
@@ -156,6 +170,7 @@ export const CdpToolsLive = Layer.effect(
 
     const detachNow = (tabId: number): void => {
       const wasAttached = attachedTabs.delete(tabId);
+      dialogWaiters.delete(tabId);
       clearBuffers(tabId);
       if (wasAttached && typeof chrome !== "undefined" && chrome.debugger?.detach) {
         chrome.debugger.detach({ tabId }).catch(() => {});
@@ -191,8 +206,8 @@ export const CdpToolsLive = Layer.effect(
               typeof frame.url === "string" && frame.url ? redactUrl(frame.url) : "";
             const prevNetwork = networkByTab.get(tabId) ?? [];
             const now = Date.now();
-            // Keep the main Document request that initiated this top-frame navigation.
-            const keptDocument = targetUrl
+            // Keep the main Document request chain (including redirect hops) for this top-frame navigation.
+            const matchingDocs = targetUrl
               ? prevNetwork.filter(
                   (item) =>
                     item.resourceType === "Document" &&
@@ -200,9 +215,18 @@ export const CdpToolsLive = Layer.effect(
                     (item.timestamp == null || now - item.timestamp < 15_000),
                 )
               : [];
+            const navRequestId = matchingDocs.at(-1)?.requestId;
+            const keptDocument =
+              navRequestId !== undefined
+                ? prevNetwork.filter(
+                    (item) =>
+                      item.requestId === navRequestId &&
+                      (item.timestamp == null || now - item.timestamp < 15_000),
+                  )
+                : matchingDocs;
             clearBuffers(tabId);
             if (keptDocument.length > 0) {
-              networkByTab.set(tabId, keptDocument.slice(-2));
+              networkByTab.set(tabId, keptDocument.slice(-10));
             }
             if (typeof frame.url === "string" && frame.url) {
               try {
@@ -266,6 +290,17 @@ export const CdpToolsLive = Layer.effect(
         } else if (method === "Network.requestWillBeSent") {
           const req = (params.request ?? {}) as { method?: unknown; url?: unknown };
           if (isExtensionUrl(req.url)) return;
+          const redirectResp = params.redirectResponse as
+            | { status?: unknown; mimeType?: unknown }
+            | undefined;
+          if (redirectResp && typeof params.requestId === "string") {
+            const items = networkByTab.get(tabId) ?? [];
+            const prev = [...items].reverse().find((item) => item.requestId === params.requestId);
+            if (prev) {
+              if (typeof redirectResp.status === "number") prev.status = redirectResp.status;
+              if (typeof redirectResp.mimeType === "string") prev.mimeType = redirectResp.mimeType;
+            }
+          }
           const wallTime =
             typeof params.wallTime === "number" ? Math.round(params.wallTime * 1000) : undefined;
           append(networkByTab, tabId, {
@@ -294,10 +329,16 @@ export const CdpToolsLive = Layer.effect(
             }
           }
         } else if (method === "Page.javascriptDialogOpening") {
-          dialogByTab.set(tabId, {
+          const dialog: DialogRecord = {
             type: typeof params.type === "string" ? params.type : undefined,
             message: redactText(params.message, 500),
-          });
+          };
+          dialogByTab.set(tabId, dialog);
+          const waiters = dialogWaiters.get(tabId);
+          if (waiters) {
+            dialogWaiters.delete(tabId);
+            for (const notify of waiters) notify(dialog);
+          }
         } else if (method === "Page.javascriptDialogClosed") {
           dialogByTab.delete(tabId);
         }
@@ -393,8 +434,11 @@ export const CdpToolsLive = Layer.effect(
           }
         }
         if (args.limit !== undefined) {
-          const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit))));
-          if (Number.isFinite(limit)) messages = messages.slice(-limit);
+          const rawLimit = Number(args.limit);
+          if (!Number.isFinite(rawLimit) || rawLimit < 1) {
+            return { ok: false, error: "console.list limit must be a positive integer" };
+          }
+          messages = messages.slice(-Math.min(500, Math.floor(rawLimit)));
         }
         if (args.clear) consoleByTab.set(tabId, []);
         return { ok: true, messages };
@@ -402,8 +446,8 @@ export const CdpToolsLive = Layer.effect(
       if (tool === "network.list") {
         let requests = networkByTab.get(tabId) ?? [];
         if (typeof args.filter === "string" && args.filter) {
-          const filter = args.filter;
-          requests = requests.filter((item) => item.url.includes(filter));
+          const filter = args.filter.toLowerCase();
+          requests = requests.filter((item) => item.url.toLowerCase().includes(filter));
         }
         const rawLimit = args.limit === undefined ? 100 : Number(args.limit);
         const limit = Number.isFinite(rawLimit)
@@ -439,24 +483,106 @@ export const CdpToolsLive = Layer.effect(
         if (openDialog) {
           return {
             ok: false,
+            dialogOpen: true,
+            dialog: openDialog,
             error: `A JavaScript ${openDialog.type ? `${openDialog.type} ` : ""}dialog is open${openDialog.message ? ` ("${openDialog.message}")` : ""}; call dialog.handle first.`,
           };
         }
         const checkGuard = beginCaptureGuard(tabId, scope);
-        const result = (await sendCdp(tabId, "Runtime.evaluate", {
-          expression: String(args.expression ?? ""),
-          awaitPromise: args.awaitPromise !== false,
-          returnByValue: true,
-          userGesture: true,
-          replMode: true,
-          timeout: 40_000,
-        })) as {
+        const expression = String(args.expression ?? "");
+        const awaitPromise = args.awaitPromise !== false;
+        type EvalPayload = {
           exceptionDetails?: {
             text?: string;
             exception?: { description?: string; value?: unknown };
           };
-          result?: { value?: unknown; type?: string };
+          result?: { value?: unknown; type?: string; unserializableValue?: string };
         };
+        const runEval = async (
+          replMode: boolean,
+        ): Promise<
+          | { readonly kind: "result"; readonly payload: EvalPayload }
+          | { readonly kind: "dialog"; readonly dialog: DialogRecord }
+          | { readonly kind: "error"; readonly error: Error }
+        > => {
+          let notifyDialog: ((dialog: DialogRecord) => void) | undefined;
+          const dialogRace = new Promise<{
+            readonly kind: "dialog";
+            readonly dialog: DialogRecord;
+          }>((resolve) => {
+            notifyDialog = (dialog) => resolve({ kind: "dialog", dialog });
+            const set = dialogWaiters.get(tabId) ?? new Set();
+            set.add(notifyDialog);
+            dialogWaiters.set(tabId, set);
+          });
+          const evalPromise = sendCdp(tabId, "Runtime.evaluate", {
+            expression,
+            awaitPromise,
+            returnByValue: true,
+            userGesture: true,
+            replMode,
+            timeout: 40_000,
+          }).then(
+            (raw) => ({ kind: "result" as const, payload: raw as EvalPayload }),
+            (err) => ({
+              kind: "error" as const,
+              error: err instanceof Error ? err : new Error(String(err)),
+            }),
+          );
+          try {
+            return await Promise.race([evalPromise, dialogRace]);
+          } finally {
+            if (notifyDialog) {
+              const set = dialogWaiters.get(tabId);
+              if (set) {
+                set.delete(notifyDialog);
+                if (set.size === 0) dialogWaiters.delete(tabId);
+              }
+            }
+          }
+        };
+
+        let outcome = await runEval(false);
+        if (
+          outcome.kind === "result" &&
+          awaitPromise &&
+          outcome.payload?.exceptionDetails &&
+          /\bawait\b/.test(expression)
+        ) {
+          const errText =
+            outcome.payload.exceptionDetails.exception?.description ||
+            outcome.payload.exceptionDetails.text ||
+            "";
+          if (/await is only valid in async functions|Unexpected identifier/i.test(errText)) {
+            outcome = await runEval(true);
+          }
+        }
+        if (outcome.kind === "dialog") {
+          const d = outcome.dialog;
+          return {
+            ok: false,
+            dialogOpen: true,
+            dialog: d,
+            error: `Evaluation opened a JavaScript ${d.type ? `${d.type} ` : ""}dialog${d.message ? ` ("${d.message}")` : ""}; call dialog.handle first.`,
+          };
+        }
+        if (outcome.kind === "error") {
+          const msg = outcome.error.message;
+          if (/Inspected target navigated or closed|Execution context was destroyed/i.test(msg)) {
+            return { ok: false, navigated: true, error: "Tab navigated during evaluation" };
+          }
+          if (
+            /Object reference chain is too long|Object couldn't be returned by value/i.test(msg)
+          ) {
+            return {
+              ok: false,
+              error:
+                "Evaluation returned a value that cannot be serialized to JSON (circular reference, Symbol, or non-plain object). Return plain JSON instead.",
+            };
+          }
+          throw outcome.error;
+        }
+        const result = outcome.payload;
         const guardState = checkGuard();
         if (guardState !== "ok") {
           return {
@@ -474,11 +600,36 @@ export const CdpToolsLive = Layer.effect(
             "Evaluation failed";
           return { ok: false, error: desc };
         }
+        if (result?.result?.unserializableValue !== undefined) {
+          return {
+            ok: true,
+            value: undefined,
+            unserializableValue: result.result.unserializableValue,
+            type: result.result.type,
+          };
+        }
         let value = result?.result?.value;
         let truncated = false;
         if (typeof value === "string" && value.length > MAX_EVAL_STRING_CHARS) {
           value = value.slice(0, MAX_EVAL_STRING_CHARS);
           truncated = true;
+        } else if (value !== undefined && value !== null && typeof value === "object") {
+          try {
+            const serialized = JSON.stringify(value);
+            if (serialized.length > MAX_EVAL_STRING_CHARS) {
+              return {
+                ok: false,
+                truncated: true,
+                error: `Evaluation result exceeded ${MAX_EVAL_STRING_CHARS} bytes (${serialized.length} bytes). Filter or slice the data in JavaScript before returning.`,
+              };
+            }
+          } catch {
+            return {
+              ok: false,
+              error:
+                "Evaluation returned a value that cannot be serialized to JSON. Return plain JSON instead.",
+            };
+          }
         }
         return {
           ok: true,
@@ -512,6 +663,9 @@ export const CdpToolsLive = Layer.effect(
         const height = Number(args.height);
         if (args.reset === true || (width === 0 && height === 0)) {
           await sendCdp(tabId, "Emulation.clearDeviceMetricsOverride");
+          await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", { enabled: false }).catch(
+            () => {},
+          );
           return { ok: true, reset: true };
         }
         if (
@@ -541,6 +695,10 @@ export const CdpToolsLive = Layer.effect(
           deviceScaleFactor: rawDpr,
           mobile,
         });
+        await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
+          enabled: mobile,
+          maxTouchPoints: mobile ? 5 : 0,
+        }).catch(() => {});
         return {
           ok: true,
           width: Math.round(width),
@@ -556,15 +714,17 @@ export const CdpToolsLive = Layer.effect(
             error: `Unsupported screenshot format "${String(args.format)}". Use "png" or "jpeg".`,
           };
         }
-        const format = args.format === "jpeg" ? "jpeg" : "png";
-        let quality: number | undefined;
-        if (format === "jpeg") {
-          const rawQuality = args.quality === undefined ? 80 : Number(args.quality);
-          if (!Number.isFinite(rawQuality) || rawQuality < 1 || rawQuality > 100) {
+        if (args.quality !== undefined) {
+          const rawQ = Number(args.quality);
+          if (!Number.isFinite(rawQ) || rawQ < 1 || rawQ > 100) {
             return { ok: false, error: "screenshot quality must be between 1 and 100" };
           }
-          quality = Math.round(rawQuality);
         }
+        const format = args.format === "jpeg" ? "jpeg" : "png";
+        const quality =
+          format === "jpeg"
+            ? Math.round(args.quality === undefined ? 80 : Number(args.quality))
+            : undefined;
         const checkGuard = beginCaptureGuard(tabId, scope);
         const metrics = (await sendCdp(tabId, "Page.getLayoutMetrics")) as {
           cssContentSize?: { width: number; height: number };
@@ -602,6 +762,7 @@ export const CdpToolsLive = Layer.effect(
         tabDetachEpoch.set(tabId, (tabDetachEpoch.get(tabId) ?? 0) + 1);
         tabNavEpoch.set(tabId, (tabNavEpoch.get(tabId) ?? 0) + 1);
         const wasAttached = attachedTabs.delete(tabId);
+        dialogWaiters.delete(tabId);
         clearBuffers(tabId);
         if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;
         yield* Effect.tryPromise({
@@ -614,6 +775,7 @@ export const CdpToolsLive = Layer.effect(
       globalDetachEpoch += 1;
       const tabIds = Array.from(attachedTabs.keys());
       attachedTabs.clear();
+      dialogWaiters.clear();
       consoleByTab.clear();
       networkByTab.clear();
       dialogByTab.clear();

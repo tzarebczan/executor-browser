@@ -1589,4 +1589,279 @@ describe("browser-tools", () => {
       await win.happyDOM.close();
     }
   });
+
+  test("Pass 2 validation: optgroup disabled, multi-select clear, unknown press key, partial click coords, empty scroll, and upload checks", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://form.example/pass2" });
+    win.document.body.innerHTML = `
+      <select id="grp">
+        <option value="ok" selected>OK</option>
+        <optgroup label="Locked" disabled>
+          <option value="locked">Locked Option</option>
+        </optgroup>
+      </select>
+      <select id="multi" multiple>
+        <option value="a" selected>A</option>
+        <option value="b" selected>B</option>
+      </select>
+      <input id="file-single" type="file" />
+      <div id="scroller">content</div>
+    `;
+    const origDocument = globalThis.document;
+    const origLocation = globalThis.location;
+    const origSelect = globalThis.HTMLSelectElement;
+    const origInput = globalThis.HTMLInputElement;
+    const origEvent = globalThis.Event;
+    const origDataTransfer = (globalThis as { DataTransfer?: unknown }).DataTransfer;
+    const origFile = (globalThis as { File?: unknown }).File;
+    try {
+      Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: win.location, configurable: true });
+      Object.defineProperty(globalThis, "HTMLSelectElement", {
+        value: win.HTMLSelectElement,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: win.HTMLInputElement,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: win.Event, configurable: true });
+      Object.defineProperty(globalThis, "DataTransfer", {
+        value: win.DataTransfer,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "File", { value: win.File, configurable: true });
+      state.tabs.set(1, {
+        id: 1,
+        groupId: 11,
+        windowId: 1,
+        url: "https://form.example/pass2",
+        active: true,
+      });
+      state.executeScript = (details) => {
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+
+      // Rejects option inside <optgroup disabled>
+      const grpRes = await runTool("select", { tabId: 1, selector: "#grp", values: ["locked"] });
+      expect(grpRes.ok).toBe(false);
+      expect(String(grpRes.error)).toMatch(/disabled/i);
+
+      // Allows clearing <select multiple> with values: []
+      const clearMulti = await runTool("select", { tabId: 1, selector: "#multi", values: [] });
+      expect(clearMulti.ok).toBe(true);
+      expect(clearMulti.values).toEqual([]);
+
+      // Rejects unknown key name, partial click coords, fractional nodeIndex, and empty scroll
+      const badKey = await runTool("press", { tabId: 1, key: "NotARealKey" });
+      expect(badKey.ok).toBe(false);
+      expect(String(badKey.error)).toMatch(/unknown key/i);
+
+      const partialClick = await runTool("click", { tabId: 1, x: 20 });
+      expect(partialClick.ok).toBe(false);
+      expect(String(partialClick.error)).toMatch(/both x and y/i);
+
+      const fracIdx = await runTool("click", { tabId: 1, nodeIndex: 1.5 });
+      expect(fracIdx.ok).toBe(false);
+      expect(String(fracIdx.error)).toMatch(/non-negative integer/i);
+
+      const emptyScroll = await runTool("scroll", { tabId: 1 });
+      expect(emptyScroll.ok).toBe(false);
+      expect(String(emptyScroll.error)).toMatch(/requires/i);
+
+      // Upload rejects multiple files on single input, empty filename, and infers PNG MIME
+      const multiOnSingle = await runTool("upload", {
+        tabId: 1,
+        selector: "#file-single",
+        files: [
+          { name: "a.txt", dataBase64: btoa("a") },
+          { name: "b.txt", dataBase64: btoa("b") },
+        ],
+      });
+      expect(multiOnSingle.ok).toBe(false);
+      expect(String(multiOnSingle.error)).toMatch(/multiple/i);
+
+      const emptyName = await runTool("upload", {
+        tabId: 1,
+        selector: "#file-single",
+        files: [{ name: "   ", dataBase64: btoa("a") }],
+      });
+      expect(emptyName.ok).toBe(false);
+      expect(String(emptyName.error)).toMatch(/non-empty name/i);
+
+      const inferred = await runTool("upload", {
+        tabId: 1,
+        selector: "#file-single",
+        files: [{ name: "pic.png", dataBase64: btoa("pngbytes") }],
+      });
+      expect(inferred.ok).toBe(true);
+      const fileInput = win.document.querySelector("#file-single") as unknown as HTMLInputElement;
+      expect(fileInput.files?.[0]?.type).toBe("image/png");
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
+      Object.defineProperty(globalThis, "HTMLSelectElement", {
+        value: origSelect,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: origInput,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: origEvent, configurable: true });
+      Object.defineProperty(globalThis, "DataTransfer", {
+        value: origDataTransfer,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "File", { value: origFile, configurable: true });
+      await win.happyDOM.close();
+    }
+  });
+
+  test("viewport screenshot honors format:png and restores the previously active tab", async () => {
+    state.tabs.set(1, {
+      id: 1,
+      groupId: 11,
+      windowId: 1,
+      url: "https://a.example/active",
+      active: true,
+    });
+    state.tabs.set(2, {
+      id: 2,
+      groupId: 11,
+      windowId: 1,
+      url: "https://b.example/inactive",
+      active: false,
+    });
+    let capturedOptions: Record<string, unknown> | undefined;
+    (
+      chrome.tabs as unknown as {
+        captureVisibleTab: (windowId: number, options: Record<string, unknown>) => Promise<string>;
+      }
+    ).captureVisibleTab = async (_windowId, options) => {
+      capturedOptions = options;
+      return "data:image/png;base64,iVBORw0KGgo=";
+    };
+    const res = await runTool("screenshot", { tabId: 2, format: "png" });
+    expect(res.ok).toBe(true);
+    expect(res.mime).toBe("image/png");
+    expect(capturedOptions).toEqual({ format: "png" });
+    // Tab 1 (previously active) was restored after capturing tab 2.
+    expect(state.tabs.get(1)?.active).toBe(true);
+    expect(state.tabs.get(2)?.active).toBe(false);
+  });
+
+  test("click under CDP rejects obscured targets, aims at non-obscured line rect, and skips CDP on background tabs", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://a.example/click-test" });
+    win.document.body.innerHTML = `
+      <button id="covered">Covered</button>
+      <div id="overlay">Overlay</div>
+      <a id="wrapped" href="/dest">Wrapped link</a>
+    `;
+    const covered = win.document.querySelector("#covered") as unknown as HTMLElement;
+    const overlay = win.document.querySelector("#overlay") as unknown as HTMLElement;
+    const wrapped = win.document.querySelector("#wrapped") as unknown as HTMLElement;
+    (covered as unknown as { scrollIntoView: () => void }).scrollIntoView = () => {};
+    (wrapped as unknown as { scrollIntoView: () => void }).scrollIntoView = () => {};
+    (covered as unknown as { getClientRects: () => unknown[] }).getClientRects = () => [
+      { x: 10, y: 10, width: 100, height: 30 },
+    ];
+    (wrapped as unknown as { getClientRects: () => unknown[] }).getClientRects = () => [
+      { x: 10, y: 50, width: 80, height: 20 },
+      { x: 10, y: 74, width: 80, height: 20 },
+    ];
+    (
+      win.document as unknown as { elementFromPoint: (x: number, y: number) => Element | null }
+    ).elementFromPoint = (x, y) => {
+      if (y < 45) return overlay;
+      if (y === 60 && x === 50) return overlay;
+      if (y === 84 && x === 50) return wrapped;
+      return null;
+    };
+
+    const origDocument = globalThis.document;
+    const origLocation = globalThis.location;
+    const origDebugger = (chrome as { debugger?: unknown }).debugger;
+    const mouseCalls: Array<{ kind: string; x: number; y: number }> = [];
+    try {
+      Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: win.location, configurable: true });
+      (chrome as { debugger?: unknown }).debugger = { attach: async () => {} };
+      state.store.settings = {
+        ...(state.store.settings as Record<string, unknown>),
+        cdpMode: "always",
+      };
+      state.executeScript = (details) => {
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+      const storageLayer = makeMemoryStorageLayer(state.store);
+      const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
+      const cdpLayer = Layer.succeed(CdpTools, {
+        runCdpTool: () => Effect.succeed({ ok: true }),
+        dispatchMouse: (_tabId, kind, x, y) => {
+          mouseCalls.push({ kind, x, y });
+          return Effect.void;
+        },
+        dispatchKey: () => Effect.void,
+        getOpenDialog: () => undefined,
+        detachAll: () => Effect.void,
+        detachTab: () => Effect.void,
+        hasAttachedTab: () => true,
+      });
+      const layer = BrowserToolsLive.pipe(
+        Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)),
+      );
+      const runWithCdp = (tool: string, args: Record<string, unknown>) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const tools = yield* BrowserTools;
+            return yield* tools.runBrowserTool(tool, args);
+          }).pipe(Effect.provide(layer)),
+        );
+
+      // Foreground tab: obscured button fails honestly instead of clicking the overlay.
+      state.tabs.set(1, {
+        id: 1,
+        groupId: 11,
+        windowId: 1,
+        url: "https://a.example/click-test",
+        active: true,
+      });
+      const obscuredRes = await runWithCdp("click", { tabId: 1, selector: "#covered" });
+      expect(obscuredRes.ok).toBe(false);
+      expect(String(obscuredRes.error)).toMatch(/obscured.*div#overlay/i);
+      expect(mouseCalls).toHaveLength(0);
+
+      // Foreground tab: multi-line link skips obscured first rect and clicks second rect at (50, 84).
+      const wrappedRes = await runWithCdp("click", { tabId: 1, selector: "#wrapped" });
+      expect(wrappedRes.ok).toBe(true);
+      expect(mouseCalls).toEqual([{ kind: "click", x: 50, y: 84 }]);
+
+      // Background tab (active: false): skips CDP dispatch completely and uses DOM click.
+      mouseCalls.length = 0;
+      let domClicks = 0;
+      wrapped.addEventListener("click", () => {
+        domClicks += 1;
+      });
+      state.tabs.set(2, {
+        id: 2,
+        groupId: 11,
+        windowId: 1,
+        url: "https://a.example/click-test",
+        active: false,
+      });
+      const bgRes = await runWithCdp("click", { tabId: 2, selector: "#wrapped" });
+      expect(bgRes.ok).toBe(true);
+      expect(mouseCalls).toHaveLength(0);
+      expect(domClicks).toBe(1);
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
+      (chrome as { debugger?: unknown }).debugger = origDebugger;
+      await win.happyDOM.close();
+    }
+  });
 });
