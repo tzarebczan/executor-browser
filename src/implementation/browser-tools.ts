@@ -948,7 +948,13 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
-        const checkLandedUrl = (targetTabId: number | undefined, fallbackUrl: string) =>
+        // A blocked landing must not leave the tab sitting on the Executor page: close a tab
+        // this call created, and send a tab that already existed to about:blank.
+        const checkLandedUrl = (
+          targetTabId: number | undefined,
+          fallbackUrl: string,
+          disposal: "close" | "blank",
+        ) =>
           Effect.gen(function* () {
             const tab =
               targetTabId != null
@@ -972,6 +978,13 @@ export const BrowserToolsLive = Layer.effect(
             if (targetTabId != null) {
               yield* cdpTools.detachTab(targetTabId).pipe(Effect.ignore);
               clearSnapshotHandle(targetTabId);
+              yield* Effect.tryPromise({
+                try: async () => {
+                  if (disposal === "close") await chrome.tabs.remove(targetTabId);
+                  else await chrome.tabs.update(targetTabId, { url: "about:blank" });
+                },
+                catch: () => undefined,
+              }).pipe(Effect.ignore);
             }
             return {
               ok: false as const,
@@ -999,7 +1012,7 @@ export const BrowserToolsLive = Layer.effect(
               }),
             );
             const finalUrl = navigated ? yield* settledUrl(sole.id, targetUrl) : targetUrl;
-            const blocked = yield* checkLandedUrl(sole.id, finalUrl);
+            const blocked = yield* checkLandedUrl(sole.id, finalUrl, "blank");
             if (blocked) return blocked;
             return {
               ok: true as const,
@@ -1024,7 +1037,7 @@ export const BrowserToolsLive = Layer.effect(
             yield* settleTab(created.id);
           }
           const finalUrl = created.id != null ? yield* settledUrl(created.id, url) : url;
-          const blocked = yield* checkLandedUrl(created.id, finalUrl);
+          const blocked = yield* checkLandedUrl(created.id, finalUrl, "close");
           if (blocked) return blocked;
           return {
             ok: true,
@@ -1049,7 +1062,7 @@ export const BrowserToolsLive = Layer.effect(
             yield* settleTab(created.id);
           }
           const finalUrl = created.id != null ? yield* settledUrl(created.id, url) : url;
-          const blocked = yield* checkLandedUrl(created.id, finalUrl);
+          const blocked = yield* checkLandedUrl(created.id, finalUrl, "close");
           if (blocked) return blocked;
           return {
             ok: true,
@@ -1069,7 +1082,7 @@ export const BrowserToolsLive = Layer.effect(
           }),
         );
         const finalUrl = navigated ? yield* settledUrl(tab.id, url) : url;
-        const blocked = yield* checkLandedUrl(tab.id, finalUrl);
+        const blocked = yield* checkLandedUrl(tab.id, finalUrl, "blank");
         if (blocked) return blocked;
         return {
           ok: true,

@@ -287,7 +287,8 @@ const rememberProtectedOrigins = (origins: readonly string[] | undefined, replac
     const cleaned = origins.map((item) => originOf(item)).filter((item) => item.length > 0);
     if (cleaned.length === 0) return;
     const next = Array.from(
-      new Set(replace ? cleaned : [...settings.protectedExecutorOrigins, ...cleaned]),
+      // Newest first, like rememberExecutorUrl, so the cap drops the oldest origins.
+      new Set(replace ? cleaned : [...cleaned, ...settings.protectedExecutorOrigins]),
     ).slice(0, 16);
     if (
       next.length === settings.protectedExecutorOrigins.length &&

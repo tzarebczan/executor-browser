@@ -1,6 +1,7 @@
 import { Effect, Fiber, Layer } from "effect";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { JOB_ID_HEADER } from "../src/contracts/protocol.ts";
+import { WebSocketConnector, type BridgeSocketHandlers } from "../src/contracts/services.ts";
 import { BrowserTools } from "../src/implementation/browser-tools.ts";
 import {
   BrowserChannel,
@@ -10,17 +11,75 @@ import {
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeFetchLayer, makeMemoryStorageLayer, makeRuntimeLayer } from "./helpers.ts";
 
+interface FakeSocket {
+  readonly url: string;
+  readonly handlers: BridgeSocketHandlers;
+  readonly sent: string[];
+  closed: { readonly code: number | undefined; readonly reason: string | undefined } | null;
+}
+
+function makeFakeConnector(onConnect: (socket: FakeSocket) => void) {
+  const sockets: FakeSocket[] = [];
+  const layer = Layer.succeed(WebSocketConnector, {
+    connect: (url, handlers) => {
+      const socket: FakeSocket = { url, handlers, sent: [], closed: null };
+      sockets.push(socket);
+      queueMicrotask(() => onConnect(socket));
+      return {
+        send: (data) => {
+          socket.sent.push(data);
+        },
+        close: (code, reason) => {
+          socket.closed ??= { code, reason };
+        },
+      };
+    },
+  });
+  return { sockets, layer };
+}
+
+const wsSessionResponse = (sessionId: string) =>
+  new Response(
+    JSON.stringify({
+      sessionId,
+      connection: "desktop",
+      wsPath: `/api/browser-bridge/session/${sessionId}/ws`,
+      wsTicket: "tk+1/=",
+      wsMaxAgeMs: 1_800_000,
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+
+const neverSettles = (init: RequestInit) =>
+  new Promise<Response>((_resolve, reject) => {
+    const abort = () => reject(new Error("aborted"));
+    if (init.signal?.aborted) abort();
+    else init.signal?.addEventListener("abort", abort, { once: true });
+  });
+
 function makeChannelLayer(
   store: Record<string, unknown>,
   fetchHandler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+  options?: {
+    readonly connector?: Layer.Layer<WebSocketConnector>;
+    readonly onDetachAll?: () => void;
+  },
 ) {
   const storageLayer = makeMemoryStorageLayer(store);
-  const base = Layer.mergeAll(storageLayer, makeRuntimeLayer(), makeFetchLayer(fetchHandler));
+  const base = Layer.mergeAll(
+    storageLayer,
+    makeRuntimeLayer(),
+    makeFetchLayer(fetchHandler),
+    ...(options?.connector ? [options.connector] : []),
+  );
   const settings = SettingsStoreLive.pipe(Layer.provideMerge(base));
   const tools = Layer.succeed(BrowserTools, {
     listAgentTabs: () => Effect.succeed([]),
     ensureAgentTabGroup: () => Effect.succeed(null),
-    detachAll: () => Effect.void,
+    detachAll: () =>
+      Effect.sync(() => {
+        options?.onDetachAll?.();
+      }),
     detachTab: () => Effect.void,
     clearSnapshots: () => Effect.void,
     hasAttachedTab: () => false,
@@ -31,6 +90,179 @@ function makeChannelLayer(
 }
 
 describe("channel", () => {
+  const wsSettings = () => ({
+    settings: {
+      executorUrl: "https://exec.example:4400",
+      executorApiKey: "exp_test",
+      cdpMode: "off",
+      accessMode: "limited",
+    },
+  });
+
+  test("runs jobs pushed over the WebSocket the server offers", async () => {
+    vi.useFakeTimers();
+    try {
+      const store: Record<string, unknown> = wsSettings();
+      const posted: Array<{ jobId: string; header: string | null }> = [];
+      let polled = false;
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        store,
+        (url, init = {}) => {
+          const method = init.method || "GET";
+          if (method === "POST" && url.endsWith("/session")) return wsSessionResponse("bbs_ws");
+          if (url.includes("/jobs")) {
+            polled = true;
+            return neverSettles(init);
+          }
+          if (method === "POST" && url.endsWith("/result")) {
+            const body = JSON.parse(String(init.body)) as { jobId: string };
+            posted.push({
+              jobId: body.jobId,
+              header: new Headers(init.headers).get(JOB_ID_HEADER),
+            });
+            return new Response("{}", { status: 200 });
+          }
+          if (method === "PATCH") return new Response("{}", { status: 200 });
+          return new Response("missing", { status: 404 });
+        },
+        { connector: connector.layer },
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          yield* channel.start();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(10));
+          const socket = connector.sockets[0];
+          expect(socket?.url).toBe(
+            "wss://exec.example:4400/api/browser-bridge/session/bbs_ws/ws?ticket=tk%2B1%2F%3D",
+          );
+          expect((yield* channel.getStatus()).mode).toBe("reverse");
+
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(20_000));
+          expect(socket?.sent).toContain("ping");
+          socket?.handlers.onMessage("pong");
+
+          socket?.handlers.onMessage(
+            JSON.stringify({ type: "job", job: { id: "job_ws_1", tool: "ping", args: {} } }),
+          );
+          for (let step = 0; step < 50 && posted.length === 0; step += 1) {
+            yield* Effect.promise(() => vi.advanceTimersByTimeAsync(10));
+          }
+          expect(posted).toEqual([{ jobId: "job_ws_1", header: "job_ws_1" }]);
+          expect(polled).toBe(false);
+
+          yield* channel.stop();
+          expect(socket?.closed?.code).toBe(1000);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a 4100 WebSocket close records the dashboard disconnect and stops reconnecting", async () => {
+    vi.useFakeTimers();
+    try {
+      const store: Record<string, unknown> = wsSettings();
+      let sessionOpens = 0;
+      let detached = 0;
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        store,
+        (url, init = {}) => {
+          const method = init.method || "GET";
+          if (method === "POST" && url.endsWith("/session")) {
+            sessionOpens += 1;
+            return wsSessionResponse(`bbs_ws_${sessionOpens}`);
+          }
+          if (url.includes("/jobs")) return neverSettles(init);
+          if (method === "PATCH") return new Response("{}", { status: 200 });
+          return new Response("missing", { status: 404 });
+        },
+        {
+          connector: connector.layer,
+          onDetachAll: () => {
+            detached += 1;
+          },
+        },
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          const settingsStore = yield* SettingsStore;
+          yield* channel.start();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(10));
+          connector.sockets[0]?.handlers.onClose(4100, "session_disconnected");
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(120_000));
+
+          const status = yield* channel.getStatus();
+          expect(status.running).toBe(false);
+          expect(status.authRejected).toBe(true);
+          const settings = yield* settingsStore.getSettings();
+          expect(settings.disconnectReason).toBe("Disconnected from Executor dashboard.");
+          expect(detached).toBeGreaterThan(0);
+          expect(sessionOpens).toBe(1);
+          expect(connector.sockets).toHaveLength(1);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("falls back to long-poll when the WebSocket handshake fails", async () => {
+    const store: Record<string, unknown> = wsSettings();
+    const posted: string[] = [];
+    let jobsServed = false;
+    const connector = makeFakeConnector((socket) => {
+      socket.handlers.onError();
+      socket.handlers.onClose(1006, "");
+    });
+    const layer = makeChannelLayer(
+      store,
+      (url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "POST" && url.endsWith("/session")) return wsSessionResponse("bbs_fb");
+        if (url.includes("/jobs")) {
+          expect(url).toContain("/session/bbs_fb/jobs");
+          if (!jobsServed) {
+            jobsServed = true;
+            return new Response(
+              JSON.stringify({ jobs: [{ id: "job_poll_1", tool: "ping", args: {} }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return neverSettles(init);
+        }
+        if (method === "POST" && url.endsWith("/result")) {
+          posted.push((JSON.parse(String(init.body)) as { jobId: string }).jobId);
+          return new Response("{}", { status: 200 });
+        }
+        if (method === "PATCH") return new Response("{}", { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+      { connector: connector.layer },
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        const deadline = Date.now() + 2000;
+        while (!posted.includes("job_poll_1") && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 10)));
+        }
+        expect(connector.sockets).toHaveLength(1);
+        expect(posted).toEqual(["job_poll_1"]);
+        expect((yield* channel.getStatus()).running).toBe(true);
+        yield* channel.stop();
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   test("a result the host already finished does not drop the rest of the batch", async () => {
     const store: Record<string, unknown> = {
       settings: {

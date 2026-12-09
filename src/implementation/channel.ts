@@ -1,4 +1,15 @@
-import { Clock, Context, Duration, Effect, Fiber, Layer, Option, Ref, Semaphore } from "effect";
+import {
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  Fiber,
+  Layer,
+  Option,
+  Queue,
+  Ref,
+  Semaphore,
+} from "effect";
 import type { ActiveUse, ActivityEntry } from "../contracts/activity.ts";
 import { TOOL_CODES } from "../contracts/errors.ts";
 import {
@@ -10,7 +21,13 @@ import {
   type ChannelStatus,
   type WireJob,
 } from "../contracts/protocol.ts";
-import { ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
+import {
+  ChromeRuntime,
+  ChromeStorage,
+  HttpFetch,
+  WebSocketConnector,
+  type BridgeSocket,
+} from "../contracts/services.ts";
 import {
   activeAuthMethod,
   activeBearerToken,
@@ -34,6 +51,114 @@ const TOKEN_REFRESH_LEAD_MS = 60_000;
 const REFRESH_BACKOFF_INITIAL_MS = 2_000;
 const REFRESH_BACKOFF_MAX_MS = 60_000;
 const MAX_CONSECUTIVE_404_RECONNECTS = 3;
+const WS_OPEN_TIMEOUT_MS = 10_000;
+const WS_PING_INTERVAL_MS = 20_000;
+const WS_IDLE_TIMEOUT_MS = 65_000;
+const WS_DEFAULT_MAX_AGE_MS = 30 * 60_000;
+const WS_REFRESH_LEAD_MS = 60_000;
+const WS_RETRY_INITIAL_MS = 1_000;
+const WS_RETRY_MAX_MS = 30_000;
+const MAX_CONSECUTIVE_WS_RETRIES = 5;
+/** The dashboard disconnected this browser (parity with HTTP 410 session_disconnected). */
+const WS_CLOSE_DISCONNECTED = 4100;
+/** The server wants a fresh session (re-authenticated) after the socket's maximum age. */
+const WS_CLOSE_REFRESH_REQUIRED = 4001;
+
+interface WebSocketOffer {
+  readonly path: string;
+  readonly ticket: string;
+  readonly maxAgeMs: number;
+}
+
+type OpenedSession = {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly ws: WebSocketOffer | null;
+};
+
+type WsEvent =
+  | { readonly type: "open" }
+  | { readonly type: "message"; readonly data: string }
+  | { readonly type: "close"; readonly code: number; readonly reason: string }
+  | { readonly type: "error" }
+  | { readonly type: "refresh" };
+
+type WsOutcome = "fallback" | "reopen" | "retry" | "stop";
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "[::1]" ||
+    /^127(?:\.\d{1,3}){3}$/.test(host)
+  );
+}
+
+function decodeWebSocketOffer(payload: Record<string, unknown>): WebSocketOffer | null {
+  const path = payload.wsPath;
+  const ticket = payload.wsTicket;
+  if (typeof path !== "string" || typeof ticket !== "string" || ticket.length === 0) return null;
+  if (
+    !path.startsWith("/api/browser-bridge/") ||
+    path.includes("//") ||
+    path.includes("..") ||
+    path.includes("?") ||
+    path.includes("#") ||
+    path.includes("\\")
+  ) {
+    return null;
+  }
+  const maxAge = payload.wsMaxAgeMs;
+  return {
+    path,
+    ticket,
+    maxAgeMs:
+      typeof maxAge === "number" && Number.isFinite(maxAge) && maxAge > 0
+        ? maxAge
+        : WS_DEFAULT_MAX_AGE_MS,
+  };
+}
+
+/** Build the socket URL on the bound origin: wss for https, ws only for loopback http. */
+export function webSocketUrl(
+  base: string,
+  offer: Pick<WebSocketOffer, "path" | "ticket">,
+): string | null {
+  let url: URL;
+  let origin: URL;
+  try {
+    origin = new URL(base);
+    url = new URL(offer.path, origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== origin.origin) return null;
+  if (url.protocol === "https:") url.protocol = "wss:";
+  else if (url.protocol === "http:" && isLoopbackHost(url.hostname)) url.protocol = "ws:";
+  else return null;
+  url.search = `?ticket=${encodeURIComponent(offer.ticket)}`;
+  url.hash = "";
+  return url.toString();
+}
+
+const nativeWebSocketConnector: Context.Service.Shape<typeof WebSocketConnector> = {
+  connect: (url, handlers) => {
+    const socket = new WebSocket(url);
+    socket.addEventListener("open", () => handlers.onOpen());
+    socket.addEventListener("message", (event: MessageEvent) =>
+      handlers.onMessage(typeof event.data === "string" ? event.data : ""),
+    );
+    socket.addEventListener("close", (event: CloseEvent) =>
+      handlers.onClose(event.code, event.reason),
+    );
+    socket.addEventListener("error", () => handlers.onError());
+    return {
+      send: (data) => socket.send(data),
+      close: (code, reason) => socket.close(code, reason),
+    };
+  },
+};
 
 const CDP_TOOL_NAMES = new Set([
   "evaluate",
@@ -244,6 +369,10 @@ export const BrowserChannelLive = Layer.effect(
     const http = yield* HttpFetch;
     const settingsStore = yield* SettingsStore;
     const browserTools = yield* BrowserTools;
+    const connector = Option.getOrElse(
+      yield* Effect.serviceOption(WebSocketConnector),
+      () => nativeWebSocketConnector,
+    );
     const stateRef = yield* Ref.make<ChannelState>(initialState);
     const refreshLock = yield* Semaphore.make(1);
 
@@ -519,10 +648,7 @@ export const BrowserChannelLive = Layer.effect(
       boundOrigin: string,
       boundCredentialGen: number,
       reason: "auto" | "manual" = "manual",
-    ): Effect.Effect<
-      | { readonly ok: true; readonly sessionId: string }
-      | { readonly ok: false; readonly retryable: boolean }
-    > =>
+    ): Effect.Effect<OpenedSession | { readonly ok: false; readonly retryable: boolean }> =>
       Effect.gen(function* () {
         let settings = initialSettings;
         const base = baseUrl(settings);
@@ -765,9 +891,9 @@ export const BrowserChannelLive = Layer.effect(
           declaredProtected.length > 0
             ? Array.from(
                 new Set([
-                  ...settings.protectedExecutorOrigins,
                   ...declaredProtected,
                   ...(boundOrigin ? [boundOrigin] : []),
+                  ...settings.protectedExecutorOrigins,
                 ]),
               ).slice(0, 16)
             : settings.protectedExecutorOrigins;
@@ -815,7 +941,7 @@ export const BrowserChannelLive = Layer.effect(
         yield* settingsStore
           .pushActivity({ kind: "bridge", message: "Agent control connected" })
           .pipe(Effect.ignore);
-        return { ok: true as const, sessionId };
+        return { ok: true as const, sessionId, ws: decodeWebSocketOffer(payload) };
       }).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
@@ -838,6 +964,85 @@ export const BrowserChannelLive = Layer.effect(
               .pipe(Effect.ignore);
             return { ok: false as const, retryable: true };
           }),
+        ),
+      );
+
+    // One job at a time, shared by long-poll and WebSocket delivery: run the tool, post the
+    // result (with the job id header and 413 handling), and record activity.
+    const executeAndPostResult = (
+      generation: number,
+      boundOrigin: string,
+      boundCredentialGen: number,
+      sessionId: string,
+      job: WireJob,
+      onUseState?: UseStateListener,
+    ) =>
+      Effect.gen(function* () {
+        const id = job.id ?? job.jobId ?? "";
+        const tool = job.tool ?? job.name ?? job.method ?? "";
+        const args = job.args ?? {};
+        const startedAt = yield* Clock.currentTimeMillis;
+        const activeUse = buildActiveUse(job.caller, tool, startedAt);
+
+        yield* Ref.update(stateRef, (state) =>
+          state.generation === generation ? { ...state, activeUse } : state,
+        );
+        if (onUseState) {
+          yield* onUseState({ active: true, activeUse }).pipe(Effect.ignore);
+        }
+
+        const toolTimeoutMs = toolExecutionTimeoutMs(tool, args);
+        const maybeResult = yield* browserTools
+          .runBrowserTool(tool, args)
+          .pipe(Effect.timeoutOption(Duration.millis(toolTimeoutMs)));
+        let result: Record<string, unknown>;
+        if (Option.isNone(maybeResult)) {
+          if (isCdpToolCall(tool, args)) {
+            const targetTabId = typeof args.tabId === "number" ? args.tabId : undefined;
+            if (targetTabId !== undefined) {
+              yield* browserTools.detachTab(targetTabId).pipe(Effect.ignore);
+            } else {
+              yield* browserTools.detachAll().pipe(Effect.ignore);
+            }
+          }
+          result = {
+            ok: false,
+            code: TOOL_CODES.timeout,
+            error: `${tool || "browser tool"} timed out after ${Math.round(toolTimeoutMs / 1000)}s.`,
+          };
+        } else {
+          result = maybeResult.value;
+        }
+        const delivery = yield* postResult(
+          boundOrigin,
+          boundCredentialGen,
+          sessionId,
+          id,
+          result,
+        ).pipe(
+          Effect.as<Error | null>(null),
+          Effect.catch((error) => Effect.succeed(error)),
+        );
+        if (delivery !== null) {
+          result = { ok: false, error: `Could not return result: ${delivery.message}` };
+        }
+
+        const endedAt = yield* Clock.currentTimeMillis;
+        const entry = browserActivityEntry(job, result, startedAt, endedAt);
+        yield* Ref.update(stateRef, (state) =>
+          state.generation === generation
+            ? { ...state, lastUse: entry, activeUse: null, lastProgressAt: endedAt }
+            : state,
+        );
+        yield* settingsStore.pushActivity(entry).pipe(Effect.ignore);
+        if (onUseState) {
+          yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
+        }
+      }).pipe(
+        Effect.catch(() =>
+          Ref.update(stateRef, (state) =>
+            state.generation === generation ? { ...state, activeUse: null } : state,
+          ),
         ),
       );
 
@@ -1094,73 +1299,13 @@ export const BrowserChannelLive = Layer.effect(
                 const loopState = yield* Ref.get(stateRef);
                 if (!loopState.running || loopState.generation !== generation) break;
 
-                yield* Effect.gen(function* () {
-                  const id = job.id ?? job.jobId ?? "";
-                  const tool = job.tool ?? job.name ?? job.method ?? "";
-                  const args = job.args ?? {};
-                  const startedAt = yield* Clock.currentTimeMillis;
-                  const activeUse = buildActiveUse(job.caller, tool, startedAt);
-
-                  yield* Ref.update(stateRef, (state) =>
-                    state.generation === generation ? { ...state, activeUse } : state,
-                  );
-                  if (onUseState) {
-                    yield* onUseState({ active: true, activeUse }).pipe(Effect.ignore);
-                  }
-
-                  const toolTimeoutMs = toolExecutionTimeoutMs(tool, args);
-                  const maybeResult = yield* browserTools
-                    .runBrowserTool(tool, args)
-                    .pipe(Effect.timeoutOption(Duration.millis(toolTimeoutMs)));
-                  let result: Record<string, unknown>;
-                  if (Option.isNone(maybeResult)) {
-                    if (isCdpToolCall(tool, args)) {
-                      const targetTabId = typeof args.tabId === "number" ? args.tabId : undefined;
-                      if (targetTabId !== undefined) {
-                        yield* browserTools.detachTab(targetTabId).pipe(Effect.ignore);
-                      } else {
-                        yield* browserTools.detachAll().pipe(Effect.ignore);
-                      }
-                    }
-                    result = {
-                      ok: false,
-                      code: TOOL_CODES.timeout,
-                      error: `${tool || "browser tool"} timed out after ${Math.round(toolTimeoutMs / 1000)}s.`,
-                    };
-                  } else {
-                    result = maybeResult.value;
-                  }
-                  const delivery = yield* postResult(
-                    boundOrigin,
-                    boundCredentialGen,
-                    pollSessionId,
-                    id,
-                    result,
-                  ).pipe(
-                    Effect.as<Error | null>(null),
-                    Effect.catch((error) => Effect.succeed(error)),
-                  );
-                  if (delivery !== null) {
-                    result = { ok: false, error: `Could not return result: ${delivery.message}` };
-                  }
-
-                  const endedAt = yield* Clock.currentTimeMillis;
-                  const entry = browserActivityEntry(job, result, startedAt, endedAt);
-                  yield* Ref.update(stateRef, (state) =>
-                    state.generation === generation
-                      ? { ...state, lastUse: entry, activeUse: null, lastProgressAt: endedAt }
-                      : state,
-                  );
-                  yield* settingsStore.pushActivity(entry).pipe(Effect.ignore);
-                  if (onUseState) {
-                    yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
-                  }
-                }).pipe(
-                  Effect.catch(() =>
-                    Ref.update(stateRef, (state) =>
-                      state.generation === generation ? { ...state, activeUse: null } : state,
-                    ),
-                  ),
+                yield* executeAndPostResult(
+                  generation,
+                  boundOrigin,
+                  boundCredentialGen,
+                  pollSessionId,
+                  job,
+                  onUseState,
                 );
               }
               return "continue" as const;
@@ -1203,6 +1348,312 @@ export const BrowserChannelLive = Layer.effect(
                   running: false,
                   activeUse: null,
                   mode: state.mode === "reverse" ? "idle" : state.mode,
+                  pollFiber: null,
+                }
+              : state,
+          ),
+        ),
+      );
+
+    const markDashboardDisconnect = (
+      generation: number,
+      boundCredentialGen: number,
+      message: string,
+    ) =>
+      Effect.gen(function* () {
+        yield* markAuthRejected(boundCredentialGen, message);
+        yield* browserTools.detachAll().pipe(Effect.ignore);
+        yield* Ref.update(stateRef, (state): ChannelState =>
+          state.generation === generation
+            ? { ...state, sessionId: null, mode: "idle", authRejected: true, lastError: message }
+            : state,
+        );
+        yield* settingsStore.pushActivity({ kind: "bridge", message }).pipe(Effect.ignore);
+      });
+
+    // Jobs arrive pushed over one WebSocket and run one at a time; results still go to
+    // POST /result. "fallback" means the socket never opened, so long-poll this session.
+    const runWebSocketLoop = (
+      generation: number,
+      sessionId: string,
+      offer: WebSocketOffer,
+      settings: ExtensionSettings,
+      boundOrigin: string,
+      boundCredentialGen: number,
+      onUseState?: UseStateListener,
+    ): Effect.Effect<{ readonly outcome: WsOutcome; readonly healthy: boolean }> =>
+      Effect.gen(function* () {
+        const url = webSocketUrl(baseUrl(settings), offer);
+        if (url === null) return { outcome: "fallback" as const, healthy: false };
+        const events = yield* Queue.unbounded<WsEvent>();
+        const offerEvent = (event: WsEvent) => {
+          Queue.offerUnsafe(events, event);
+        };
+        const socket = yield* Effect.sync((): BridgeSocket | null => {
+          try {
+            return connector.connect(url, {
+              onOpen: () => offerEvent({ type: "open" }),
+              onMessage: (data) => offerEvent({ type: "message", data }),
+              onClose: (code, reason) => offerEvent({ type: "close", code, reason }),
+              onError: () => offerEvent({ type: "error" }),
+            });
+          } catch {
+            return null;
+          }
+        });
+        if (socket === null) return { outcome: "fallback" as const, healthy: false };
+        let closed = false;
+        const closeSocket = (code: number, reason: string) =>
+          Effect.sync(() => {
+            if (closed) return;
+            closed = true;
+            try {
+              socket.close(code, reason);
+            } catch {
+              void 0;
+            }
+          });
+        const send = (data: string) =>
+          Effect.sync(() => {
+            if (closed) return;
+            try {
+              socket.send(data);
+            } catch {
+              void 0;
+            }
+          });
+
+        return yield* Effect.gen(function* () {
+          const first = yield* Queue.take(events).pipe(
+            Effect.timeoutOption(Duration.millis(WS_OPEN_TIMEOUT_MS)),
+          );
+          if (Option.isNone(first) || first.value.type !== "open") {
+            yield* closeSocket(1000, "fallback");
+            yield* settingsStore
+              .pushActivity({
+                kind: "bridge",
+                message: "WebSocket unavailable; using long-poll",
+              })
+              .pipe(Effect.ignore);
+            return { outcome: "fallback" as const, healthy: false };
+          }
+
+          const openedAt = yield* Clock.currentTimeMillis;
+          yield* Ref.update(stateRef, (state): ChannelState =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  mode: "reverse",
+                  lastError: null,
+                  lastOkAt: openedAt,
+                  lastProgressAt: openedAt,
+                }
+              : state,
+          );
+          yield* Effect.forkScoped(
+            Effect.forever(
+              Effect.sleep(Duration.millis(WS_PING_INTERVAL_MS)).pipe(Effect.andThen(send("ping"))),
+            ),
+          );
+          yield* Effect.forkScoped(
+            Effect.sleep(
+              Duration.millis(Math.max(WS_REFRESH_LEAD_MS, offer.maxAgeMs - WS_REFRESH_LEAD_MS)),
+            ).pipe(Effect.andThen(Effect.sync(() => offerEvent({ type: "refresh" })))),
+          );
+
+          let healthy = false;
+          while (true) {
+            const loopState = yield* Ref.get(stateRef);
+            if (!loopState.running || loopState.generation !== generation) {
+              return { outcome: "stop" as const, healthy };
+            }
+            const maybeEvent = yield* Queue.take(events).pipe(
+              Effect.timeoutOption(Duration.millis(WS_IDLE_TIMEOUT_MS)),
+            );
+            if (Option.isNone(maybeEvent)) {
+              yield* closeSocket(1000, "timeout");
+              return { outcome: "retry" as const, healthy };
+            }
+            const event = maybeEvent.value;
+            if (event.type === "refresh") {
+              yield* closeSocket(1000, "refresh");
+              return { outcome: "reopen" as const, healthy: true };
+            }
+            if (event.type === "error") {
+              yield* closeSocket(1000, "error");
+              return { outcome: "retry" as const, healthy };
+            }
+            if (event.type === "close") {
+              closed = true;
+              if (event.code === WS_CLOSE_DISCONNECTED) {
+                yield* markDashboardDisconnect(
+                  generation,
+                  boundCredentialGen,
+                  "Disconnected from Executor dashboard.",
+                );
+                return { outcome: "stop" as const, healthy };
+              }
+              if (event.code === WS_CLOSE_REFRESH_REQUIRED) {
+                return { outcome: "reopen" as const, healthy: true };
+              }
+              return { outcome: "retry" as const, healthy };
+            }
+            if (event.type !== "message") continue;
+            const now = yield* Clock.currentTimeMillis;
+            if (event.data === "pong") {
+              healthy = true;
+              yield* Ref.update(stateRef, (state) =>
+                state.generation === generation
+                  ? { ...state, lastOkAt: now, lastProgressAt: now }
+                  : state,
+              );
+              continue;
+            }
+            let frame: Record<string, unknown> = {};
+            try {
+              const parsed: unknown = JSON.parse(event.data);
+              if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                frame = parsed as Record<string, unknown>;
+              }
+            } catch {
+              continue;
+            }
+            if (frame.type !== "job") continue;
+            const [job] = decodeWireJobs({ jobs: [frame.job] });
+            if (job === undefined) continue;
+            healthy = true;
+            yield* Ref.update(stateRef, (state) =>
+              state.generation === generation
+                ? { ...state, lastError: null, lastOkAt: now, lastProgressAt: now }
+                : state,
+            );
+            const refreshFiber = yield* Effect.forkChild(reconcileAdvertisedAccess);
+            yield* executeAndPostResult(
+              generation,
+              boundOrigin,
+              boundCredentialGen,
+              sessionId,
+              job,
+              onUseState,
+            ).pipe(Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)));
+            yield* Fiber.await(refreshFiber).pipe(
+              Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)),
+              Effect.ignore,
+            );
+          }
+        }).pipe(Effect.ensuring(closeSocket(1000, "closed")), Effect.scoped);
+      });
+
+    // Prefer the WebSocket the server offered; fall back to long-poll when it cannot open.
+    const runSession = (
+      generation: number,
+      opened: OpenedSession,
+      boundOrigin: string,
+      boundCredentialGen: number,
+      onUseState?: UseStateListener,
+    ) =>
+      Effect.gen(function* () {
+        let session = opened;
+        let retries = 0;
+        let retryBackoffMs = WS_RETRY_INITIAL_MS;
+        while (true) {
+          const current = yield* Ref.get(stateRef);
+          if (!current.running || current.generation !== generation) return;
+          const offer = session.ws;
+          if (offer === null) {
+            return yield* runPollLoop(
+              generation,
+              session.sessionId,
+              boundOrigin,
+              boundCredentialGen,
+              onUseState,
+            );
+          }
+          const fresh = yield* ensureFreshSettings(false);
+          const settings = fresh.settings;
+          if (
+            !fresh.ok ||
+            settings.credentialGeneration !== boundCredentialGen ||
+            originOf(settings.executorUrl) !== boundOrigin ||
+            !activeBearerToken(settings)
+          ) {
+            return yield* runPollLoop(
+              generation,
+              session.sessionId,
+              boundOrigin,
+              boundCredentialGen,
+              onUseState,
+            );
+          }
+          const { outcome, healthy } = yield* runWebSocketLoop(
+            generation,
+            session.sessionId,
+            offer,
+            settings,
+            boundOrigin,
+            boundCredentialGen,
+            onUseState,
+          );
+          if (outcome === "stop") return;
+          if (outcome === "fallback") {
+            return yield* runPollLoop(
+              generation,
+              session.sessionId,
+              boundOrigin,
+              boundCredentialGen,
+              onUseState,
+            );
+          }
+          if (healthy) {
+            retries = 0;
+            retryBackoffMs = WS_RETRY_INITIAL_MS;
+          }
+          if (outcome === "retry") {
+            retries += 1;
+            if (retries > MAX_CONSECUTIVE_WS_RETRIES) {
+              yield* Ref.update(stateRef, (state): ChannelState =>
+                state.generation === generation
+                  ? { ...state, mode: "error", lastError: "Connection to Executor lost; retrying" }
+                  : state,
+              );
+              return;
+            }
+            yield* Ref.update(stateRef, (state): ChannelState =>
+              state.generation === generation
+                ? { ...state, sessionId: null, mode: "polling", lastError: "Reconnecting" }
+                : state,
+            );
+            yield* Effect.sleep(Duration.millis(retryBackoffMs));
+            retryBackoffMs = Math.min(retryBackoffMs * 2, WS_RETRY_MAX_MS);
+          }
+          const latest = yield* ensureFreshSettings(false);
+          if (
+            !latest.ok ||
+            latest.settings.credentialGeneration !== boundCredentialGen ||
+            originOf(latest.settings.executorUrl) !== boundOrigin ||
+            !activeBearerToken(latest.settings)
+          ) {
+            return;
+          }
+          const reopened = yield* openRemoteSession(
+            generation,
+            latest.settings,
+            boundOrigin,
+            boundCredentialGen,
+            "auto",
+          );
+          if (!reopened.ok) return;
+          session = reopened;
+        }
+      }).pipe(
+        Effect.ensuring(
+          Ref.update(stateRef, (state) =>
+            state.generation === generation
+              ? {
+                  ...state,
+                  running: false,
+                  activeUse: null,
+                  mode: state.mode === "reverse" || state.mode === "polling" ? "idle" : state.mode,
                   pollFiber: null,
                 }
               : state,
@@ -1300,7 +1751,7 @@ export const BrowserChannelLive = Layer.effect(
         );
         if (opened.ok) {
           const fiber = yield* Effect.forkDetach(
-            runPollLoop(generation, opened.sessionId, boundOrigin, boundCredentialGen, onUseState),
+            runSession(generation, opened, boundOrigin, boundCredentialGen, onUseState),
           );
           yield* Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, pollFiber: fiber } : state,

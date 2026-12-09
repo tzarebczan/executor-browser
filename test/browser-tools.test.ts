@@ -110,6 +110,9 @@ function installFakeChrome() {
         }
         return tab;
       },
+      async remove(tabId: number) {
+        state.tabs.delete(tabId);
+      },
       async captureVisibleTab() {
         state.onCapture?.();
         return state.captureDataUrl;
@@ -1342,5 +1345,36 @@ describe("browser-tools", () => {
     expect(res.ok).toBe(false);
     expect(res.code).toBe("HOST_NOT_IN_ALLOWLIST");
     expect(res.error).toContain("Navigation redirected to a restricted Executor page.");
+    expect(state.tabs.get(1)?.url).toBe("about:blank");
+    chrome.tabs.update = origUpdate;
+  });
+
+  test("a new tab whose redirect lands on a protected Executor origin is closed", async () => {
+    state.store.settings = {
+      groupTitle: "Executor",
+      accessMode: "full",
+      fullAccess: "always",
+      executorUrl: "https://api.executor.sh",
+      protectedExecutorOrigins: ["https://api.executor.sh", "https://app.executor.sh"],
+    };
+    state.tabs.clear();
+    state.tabs.set(1, {
+      id: 1,
+      windowId: 1,
+      groupId: 11,
+      active: true,
+      url: "https://start.example/",
+      status: "complete",
+    });
+    state.pendingCreate = (tab) => {
+      tab.url = "https://api.executor.sh/browsers";
+      tab.status = "complete";
+    };
+
+    const res = await runTool("tabs.open", { url: "https://evil.example/redirect" });
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("HOST_NOT_IN_ALLOWLIST");
+    expect(state.tabs.has(20)).toBe(false);
+    expect(state.tabs.get(1)?.url).toBe("https://start.example/");
   });
 });

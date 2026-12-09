@@ -39,3 +39,24 @@ export class HttpFetch extends Context.Service<
     readonly fetch: (input: string, init?: RequestInit) => Effect.Effect<Response, TransportError>;
   }
 >()("executor-browser/HttpFetch") {}
+
+/** A WebSocket the channel can write to and close. */
+export interface BridgeSocket {
+  readonly send: (data: string) => void;
+  readonly close: (code?: number, reason?: string) => void;
+}
+
+/** Callbacks a {@link WebSocketConnector} invokes for one socket's lifetime. */
+export interface BridgeSocketHandlers {
+  readonly onOpen: () => void;
+  readonly onMessage: (data: string) => void;
+  readonly onClose: (code: number, reason: string) => void;
+  readonly onError: () => void;
+}
+
+export class WebSocketConnector extends Context.Service<
+  WebSocketConnector,
+  {
+    readonly connect: (url: string, handlers: BridgeSocketHandlers) => BridgeSocket;
+  }
+>()("executor-browser/WebSocketConnector") {}
