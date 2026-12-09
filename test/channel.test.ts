@@ -263,6 +263,120 @@ describe("channel", () => {
     );
   });
 
+  test("discards a queued WebSocket job when close 4100 arrives during an active job upload", async () => {
+    const store: Record<string, unknown> = wsSettings();
+    const executed: string[] = [];
+    let releaseFirstResult: (() => void) | null = null;
+    const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+    const storageLayer = makeMemoryStorageLayer(store);
+    const base = Layer.mergeAll(
+      storageLayer,
+      makeRuntimeLayer(),
+      makeFetchLayer((url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "POST" && url.endsWith("/session")) return wsSessionResponse("bbs_ws_race");
+        if (method === "POST" && url.endsWith("/result")) {
+          const body = JSON.parse(String(init.body)) as { jobId: string };
+          if (body.jobId === "job_1") {
+            return new Promise<Response>((resolve) => {
+              releaseFirstResult = () => resolve(new Response("{}", { status: 200 }));
+            });
+          }
+          return new Response("{}", { status: 200 });
+        }
+        if (method === "PATCH") return new Response("{}", { status: 200 });
+        return new Response("missing", { status: 404 });
+      }),
+      connector.layer,
+    );
+    const settings = SettingsStoreLive.pipe(Layer.provideMerge(base));
+    const tools = Layer.succeed(BrowserTools, {
+      listAgentTabs: () => Effect.succeed([]),
+      ensureAgentTabGroup: () => Effect.succeed(null),
+      detachAll: () => Effect.void,
+      detachTab: () => Effect.void,
+      clearSnapshots: () => Effect.void,
+      hasAttachedTab: () => false,
+      checkTabScope: () => Effect.succeed(true),
+      runBrowserTool: (tool) => {
+        executed.push(tool);
+        return Effect.succeed({ ok: true, tool });
+      },
+    });
+    const layer = BrowserChannelLive.pipe(Layer.provideMerge(Layer.mergeAll(settings, tools)));
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
+        const socket = connector.sockets[0]!;
+        socket.handlers.onMessage(
+          JSON.stringify({ type: "job", job: { id: "job_1", tool: "first_tool", args: {} } }),
+        );
+        const waitDeadline = Date.now() + 2000;
+        while (releaseFirstResult === null && Date.now() < waitDeadline) {
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
+        }
+        // Queue a second job and immediately deliver dashboard disconnect 4100 before job_1 upload returns.
+        socket.handlers.onMessage(
+          JSON.stringify({ type: "job", job: { id: "job_2", tool: "second_tool", args: {} } }),
+        );
+        socket.handlers.onClose(4100, "session_disconnected");
+        releaseFirstResult?.();
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 50)));
+
+        expect(executed).toEqual(["first_tool"]);
+        const status = yield* channel.getStatus();
+        expect(status.running).toBe(false);
+        expect(status.authRejected).toBe(true);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
+  test("stops the WebSocket session and marks authRejected when POST /result returns 401", async () => {
+    const store: Record<string, unknown> = wsSettings();
+    let detached = 0;
+    const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+    const layer = makeChannelLayer(
+      store,
+      (url, init = {}) => {
+        const method = init.method || "GET";
+        if (method === "POST" && url.endsWith("/session")) return wsSessionResponse("bbs_ws_401");
+        if (method === "POST" && url.endsWith("/result")) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+        }
+        if (method === "PATCH") return new Response("{}", { status: 200 });
+        return new Response("missing", { status: 404 });
+      },
+      {
+        connector: connector.layer,
+        onDetachAll: () => {
+          detached += 1;
+        },
+      },
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const channel = yield* BrowserChannel;
+        yield* channel.start();
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
+        connector.sockets[0]?.handlers.onMessage(
+          JSON.stringify({ type: "job", job: { id: "job_401", tool: "ping", args: {} } }),
+        );
+        const deadline = Date.now() + 2000;
+        while ((yield* channel.getStatus()).running && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
+        }
+        const status = yield* channel.getStatus();
+        expect(status.running).toBe(false);
+        expect(status.authRejected).toBe(true);
+        expect(detached).toBeGreaterThan(0);
+      }).pipe(Effect.provide(layer)),
+    );
+  });
+
   test("a result the host already finished does not drop the rest of the batch", async () => {
     const store: Record<string, unknown> = {
       settings: {

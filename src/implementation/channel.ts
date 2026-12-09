@@ -55,7 +55,7 @@ const WS_OPEN_TIMEOUT_MS = 10_000;
 const WS_PING_INTERVAL_MS = 20_000;
 const WS_IDLE_TIMEOUT_MS = 65_000;
 const WS_DEFAULT_MAX_AGE_MS = 30 * 60_000;
-const WS_REFRESH_LEAD_MS = 60_000;
+const WS_REFRESH_LEAD_MS = 180_000;
 const WS_RETRY_INITIAL_MS = 1_000;
 const WS_RETRY_MAX_MS = 30_000;
 const MAX_CONSECUTIVE_WS_RETRIES = 5;
@@ -63,6 +63,8 @@ const MAX_CONSECUTIVE_WS_RETRIES = 5;
 const WS_CLOSE_DISCONNECTED = 4100;
 /** The server wants a fresh session (re-authenticated) after the socket's maximum age. */
 const WS_CLOSE_REFRESH_REQUIRED = 4001;
+/** The credential authorizing this browser session was revoked. */
+const WS_CLOSE_CREDENTIAL_REVOKED = 4003;
 
 interface WebSocketOffer {
   readonly path: string;
@@ -76,12 +78,22 @@ type OpenedSession = {
   readonly ws: WebSocketOffer | null;
 };
 
-type WsEvent =
-  | { readonly type: "open" }
-  | { readonly type: "message"; readonly data: string }
+type WsTerminalEvent =
   | { readonly type: "close"; readonly code: number; readonly reason: string }
   | { readonly type: "error" }
-  | { readonly type: "refresh" };
+  | { readonly type: "timeout" }
+  | { readonly type: "refresh" }
+  | { readonly type: "stop" }
+  | { readonly type: "auth_rejected"; readonly error: string };
+
+type PostResultOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly authRejected: boolean;
+      readonly status?: number;
+    };
 
 type WsOutcome = "fallback" | "reopen" | "retry" | "stop";
 
@@ -550,7 +562,13 @@ export const BrowserChannelLive = Layer.effect(
       result: Record<string, unknown>,
     ) =>
       Effect.gen(function* () {
-        if (!sessionId || !jobId) return;
+        if (!sessionId || !jobId) {
+          return {
+            ok: false as const,
+            error: "Missing session or job id",
+            authRejected: false,
+          } satisfies PostResultOutcome;
+        }
         const payload = { ...result };
         let refreshedOnce = false;
         let lastError = "Could not return browser tool result";
@@ -615,7 +633,15 @@ export const BrowserChannelLive = Layer.effect(
           }
 
           if (outcome.ok) {
-            if (outcome.response.ok || outcome.response.status === 404) return;
+            if (outcome.response.ok) return { ok: true as const } satisfies PostResultOutcome;
+            if (outcome.response.status === 404) {
+              return {
+                ok: false as const,
+                error: "Result dropped (session ended)",
+                authRejected: false,
+                status: 404,
+              } satisfies PostResultOutcome;
+            }
             if (outcome.response.status === 413) {
               yield* sendOnce(settings, {
                 jobId,
@@ -625,11 +651,22 @@ export const BrowserChannelLive = Layer.effect(
                   code: "result_too_large",
                 },
               }).pipe(Effect.ignore);
-              return;
+              return { ok: true as const } satisfies PostResultOutcome;
             }
             if (outcome.response.status === 401 || outcome.response.status === 403) {
-              lastError = `result ${outcome.response.status}`;
-              break;
+              const message =
+                outcome.response.status === 403
+                  ? "Your Executor credential no longer has access to browser control."
+                  : activeAuthMethod(settings) === "oauth"
+                    ? "Your Executor sign-in was rejected. Sign in again."
+                    : "Invalid API key.";
+              yield* Ref.update(stateRef, (state) => ({ ...state, lastError: message }));
+              return {
+                ok: false as const,
+                error: message,
+                authRejected: true,
+                status: outcome.response.status,
+              } satisfies PostResultOutcome;
             }
             lastError = `result ${outcome.response.status}`;
           } else {
@@ -639,7 +676,11 @@ export const BrowserChannelLive = Layer.effect(
           yield* Ref.update(stateRef, (state) => ({ ...state, lastError }));
           if (attempt === 0) yield* Effect.sleep(Duration.millis(500));
         }
-        return yield* Effect.fail(new Error(lastError));
+        return {
+          ok: false as const,
+          error: lastError,
+          authRejected: false,
+        } satisfies PostResultOutcome;
       });
 
     const openRemoteSession = (
@@ -1013,18 +1054,9 @@ export const BrowserChannelLive = Layer.effect(
         } else {
           result = maybeResult.value;
         }
-        const delivery = yield* postResult(
-          boundOrigin,
-          boundCredentialGen,
-          sessionId,
-          id,
-          result,
-        ).pipe(
-          Effect.as<Error | null>(null),
-          Effect.catch((error) => Effect.succeed(error)),
-        );
-        if (delivery !== null) {
-          result = { ok: false, error: `Could not return result: ${delivery.message}` };
+        const delivery = yield* postResult(boundOrigin, boundCredentialGen, sessionId, id, result);
+        if (!delivery.ok) {
+          result = { ok: false, error: `Could not return result: ${delivery.error}` };
         }
 
         const endedAt = yield* Clock.currentTimeMillis;
@@ -1038,11 +1070,15 @@ export const BrowserChannelLive = Layer.effect(
         if (onUseState) {
           yield* onUseState({ active: false, entry }).pipe(Effect.ignore);
         }
+        return {
+          authRejected: !delivery.ok && delivery.authRejected,
+          error: delivery.ok ? "" : delivery.error,
+        };
       }).pipe(
         Effect.catch(() =>
           Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, activeUse: null } : state,
-          ),
+          ).pipe(Effect.as({ authRejected: false, error: "" })),
         ),
       );
 
@@ -1299,7 +1335,7 @@ export const BrowserChannelLive = Layer.effect(
                 const loopState = yield* Ref.get(stateRef);
                 if (!loopState.running || loopState.generation !== generation) break;
 
-                yield* executeAndPostResult(
+                const execOutcome = yield* executeAndPostResult(
                   generation,
                   boundOrigin,
                   boundCredentialGen,
@@ -1307,6 +1343,14 @@ export const BrowserChannelLive = Layer.effect(
                   job,
                   onUseState,
                 );
+                if (execOutcome.authRejected) {
+                  yield* markCredentialRejected(
+                    generation,
+                    boundCredentialGen,
+                    execOutcome.error || "Your Executor credential was rejected.",
+                  );
+                  return "break" as const;
+                }
               }
               return "continue" as const;
             }).pipe(
@@ -1371,8 +1415,24 @@ export const BrowserChannelLive = Layer.effect(
         yield* settingsStore.pushActivity({ kind: "bridge", message }).pipe(Effect.ignore);
       });
 
-    // Jobs arrive pushed over one WebSocket and run one at a time; results still go to
-    // POST /result. "fallback" means the socket never opened, so long-poll this session.
+    const markCredentialRejected = (
+      generation: number,
+      boundCredentialGen: number,
+      message: string,
+    ) =>
+      Effect.gen(function* () {
+        yield* markAuthRejected(boundCredentialGen, message);
+        yield* browserTools.detachAll().pipe(Effect.ignore);
+        yield* Ref.update(stateRef, (state): ChannelState =>
+          state.generation === generation
+            ? { ...state, sessionId: null, mode: "error", authRejected: true, lastError: message }
+            : state,
+        );
+        yield* settingsStore.pushActivity({ kind: "bridge", message }).pipe(Effect.ignore);
+      });
+
+    // Jobs arrive pushed over one WebSocket and run one at a time; terminal events (close, error,
+    // idle timeout, auth rejection) bypass the job queue so disconnect stops work immediately.
     const runWebSocketLoop = (
       generation: number,
       sessionId: string,
@@ -1385,24 +1445,67 @@ export const BrowserChannelLive = Layer.effect(
       Effect.gen(function* () {
         const url = webSocketUrl(baseUrl(settings), offer);
         if (url === null) return { outcome: "fallback" as const, healthy: false };
-        const events = yield* Queue.unbounded<WsEvent>();
-        const offerEvent = (event: WsEvent) => {
-          Queue.offerUnsafe(events, event);
+        const opened = yield* Queue.bounded<boolean>(1);
+        const terminal = yield* Queue.bounded<WsTerminalEvent>(1);
+        const jobQueue = yield* Queue.unbounded<WireJob>();
+        let isOpen = false;
+        let closed = false;
+        let terminated = false;
+        let healthy = false;
+        let busy = false;
+        let refreshRequested = false;
+        let lastReceivedAt = yield* Clock.currentTimeMillis;
+
+        const signalTerminal = (event: WsTerminalEvent) => {
+          terminated = true;
+          Queue.offerUnsafe(terminal, event);
         };
+
         const socket = yield* Effect.sync((): BridgeSocket | null => {
           try {
             return connector.connect(url, {
-              onOpen: () => offerEvent({ type: "open" }),
-              onMessage: (data) => offerEvent({ type: "message", data }),
-              onClose: (code, reason) => offerEvent({ type: "close", code, reason }),
-              onError: () => offerEvent({ type: "error" }),
+              onOpen: () => {
+                isOpen = true;
+                lastReceivedAt = Date.now();
+                Queue.offerUnsafe(opened, true);
+              },
+              onMessage: (data) => {
+                lastReceivedAt = Date.now();
+                if (terminated) return;
+                if (data === "pong") {
+                  healthy = true;
+                  return;
+                }
+                let frame: Record<string, unknown> = {};
+                try {
+                  const parsed: unknown = JSON.parse(data);
+                  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+                    frame = parsed as Record<string, unknown>;
+                  }
+                } catch {
+                  return;
+                }
+                if (frame.type !== "job") return;
+                const [job] = decodeWireJobs({ jobs: [frame.job] });
+                if (job === undefined) return;
+                healthy = true;
+                Queue.offerUnsafe(jobQueue, job);
+              },
+              onClose: (code, reason) => {
+                closed = true;
+                if (!isOpen) Queue.offerUnsafe(opened, false);
+                signalTerminal({ type: "close", code, reason });
+              },
+              onError: () => {
+                if (!isOpen) Queue.offerUnsafe(opened, false);
+                signalTerminal({ type: "error" });
+              },
             });
           } catch {
             return null;
           }
         });
         if (socket === null) return { outcome: "fallback" as const, healthy: false };
-        let closed = false;
         const closeSocket = (code: number, reason: string) =>
           Effect.sync(() => {
             if (closed) return;
@@ -1415,19 +1518,19 @@ export const BrowserChannelLive = Layer.effect(
           });
         const send = (data: string) =>
           Effect.sync(() => {
-            if (closed) return;
+            if (closed || terminated) return;
             try {
               socket.send(data);
             } catch {
-              void 0;
+              signalTerminal({ type: "error" });
             }
           });
 
         return yield* Effect.gen(function* () {
-          const first = yield* Queue.take(events).pipe(
+          const openOutcome = yield* Queue.take(opened).pipe(
             Effect.timeoutOption(Duration.millis(WS_OPEN_TIMEOUT_MS)),
           );
-          if (Option.isNone(first) || first.value.type !== "open") {
+          if (Option.isNone(openOutcome) || !openOutcome.value) {
             yield* closeSocket(1000, "fallback");
             yield* settingsStore
               .pushActivity({
@@ -1439,6 +1542,7 @@ export const BrowserChannelLive = Layer.effect(
           }
 
           const openedAt = yield* Clock.currentTimeMillis;
+          lastReceivedAt = openedAt;
           yield* Ref.update(stateRef, (state): ChannelState =>
             state.generation === generation
               ? {
@@ -1450,97 +1554,168 @@ export const BrowserChannelLive = Layer.effect(
                 }
               : state,
           );
-          yield* Effect.forkScoped(
-            Effect.forever(
-              Effect.sleep(Duration.millis(WS_PING_INTERVAL_MS)).pipe(Effect.andThen(send("ping"))),
-            ),
-          );
-          yield* Effect.forkScoped(
-            Effect.sleep(
-              Duration.millis(Math.max(WS_REFRESH_LEAD_MS, offer.maxAgeMs - WS_REFRESH_LEAD_MS)),
-            ).pipe(Effect.andThen(Effect.sync(() => offerEvent({ type: "refresh" })))),
+
+          const workerFiber = yield* Effect.forkScoped(
+            Effect.gen(function* () {
+              while (!terminated) {
+                const job = yield* Queue.take(jobQueue);
+                if (terminated) break;
+                const loopState = yield* Ref.get(stateRef);
+                if (!loopState.running || loopState.generation !== generation) {
+                  signalTerminal({ type: "stop" });
+                  break;
+                }
+                busy = true;
+                const execOutcome = yield* Effect.gen(function* () {
+                  const now = yield* Clock.currentTimeMillis;
+                  yield* Ref.update(stateRef, (state) =>
+                    state.generation === generation
+                      ? { ...state, lastError: null, lastOkAt: now, lastProgressAt: now }
+                      : state,
+                  );
+                  const refreshFiber = yield* Effect.forkChild(reconcileAdvertisedAccess);
+                  const outcome = yield* executeAndPostResult(
+                    generation,
+                    boundOrigin,
+                    boundCredentialGen,
+                    sessionId,
+                    job,
+                    onUseState,
+                  ).pipe(Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)));
+                  yield* Fiber.await(refreshFiber).pipe(
+                    Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)),
+                    Effect.ignore,
+                  );
+                  return outcome;
+                }).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      busy = false;
+                    }),
+                  ),
+                );
+                if (execOutcome.authRejected) {
+                  signalTerminal({ type: "auth_rejected", error: execOutcome.error });
+                  break;
+                }
+                if (refreshRequested && !terminated) {
+                  signalTerminal({ type: "refresh" });
+                  break;
+                }
+              }
+            }),
           );
 
-          let healthy = false;
-          while (true) {
-            const loopState = yield* Ref.get(stateRef);
-            if (!loopState.running || loopState.generation !== generation) {
+          yield* Effect.forkScoped(
+            Effect.forever(
+              Effect.sleep(Duration.millis(WS_PING_INTERVAL_MS)).pipe(
+                Effect.andThen(
+                  Effect.gen(function* () {
+                    const loopState = yield* Ref.get(stateRef);
+                    if (!loopState.running || loopState.generation !== generation) {
+                      signalTerminal({ type: "stop" });
+                      return;
+                    }
+                    const now = yield* Clock.currentTimeMillis;
+                    const seenAt = lastReceivedAt;
+                    if (seenAt > loopState.lastProgressAt) {
+                      yield* Ref.update(stateRef, (state) =>
+                        state.generation === generation
+                          ? { ...state, lastOkAt: seenAt, lastProgressAt: seenAt }
+                          : state,
+                      );
+                    }
+                    if (now - seenAt > WS_IDLE_TIMEOUT_MS) {
+                      signalTerminal({ type: "timeout" });
+                      return;
+                    }
+                    yield* send("ping");
+                  }),
+                ),
+              ),
+            ),
+          );
+
+          const refreshDelayMs = Math.max(1_000, offer.maxAgeMs - WS_REFRESH_LEAD_MS);
+          yield* Effect.forkScoped(
+            Effect.sleep(Duration.millis(refreshDelayMs)).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  refreshRequested = true;
+                  if (!busy && !terminated) {
+                    signalTerminal({ type: "refresh" });
+                  }
+                }),
+              ),
+            ),
+          );
+
+          const event = yield* Queue.take(terminal);
+          terminated = true;
+          yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
+
+          if (event.type === "stop") {
+            yield* closeSocket(1000, "stopped");
+            return { outcome: "stop" as const, healthy };
+          }
+          if (event.type === "refresh") {
+            yield* closeSocket(1000, "refresh");
+            return { outcome: "reopen" as const, healthy: true };
+          }
+          if (event.type === "auth_rejected") {
+            yield* closeSocket(1000, "auth_rejected");
+            yield* markCredentialRejected(
+              generation,
+              boundCredentialGen,
+              event.error || "Your Executor credential was rejected.",
+            );
+            return { outcome: "stop" as const, healthy };
+          }
+          if (event.type === "timeout" || event.type === "error") {
+            yield* closeSocket(1000, event.type);
+            return { outcome: "retry" as const, healthy };
+          }
+          if (event.code === WS_CLOSE_DISCONNECTED) {
+            yield* markDashboardDisconnect(
+              generation,
+              boundCredentialGen,
+              "Disconnected from Executor dashboard.",
+            );
+            return { outcome: "stop" as const, healthy };
+          }
+          if (event.code === WS_CLOSE_CREDENTIAL_REVOKED) {
+            const refreshed = yield* ensureFreshSettings(true).pipe(
+              Effect.catch(() =>
+                Effect.succeed({
+                  ok: false as const,
+                  invalid: false,
+                  error: "Your Executor credential was revoked.",
+                  settings,
+                }),
+              ),
+            );
+            if (!refreshed.ok && refreshed.invalid) {
+              yield* markCredentialRejected(
+                generation,
+                boundCredentialGen,
+                refreshed.error || "Your Executor credential was revoked.",
+              );
               return { outcome: "stop" as const, healthy };
             }
-            const maybeEvent = yield* Queue.take(events).pipe(
-              Effect.timeoutOption(Duration.millis(WS_IDLE_TIMEOUT_MS)),
-            );
-            if (Option.isNone(maybeEvent)) {
-              yield* closeSocket(1000, "timeout");
-              return { outcome: "retry" as const, healthy };
-            }
-            const event = maybeEvent.value;
-            if (event.type === "refresh") {
-              yield* closeSocket(1000, "refresh");
-              return { outcome: "reopen" as const, healthy: true };
-            }
-            if (event.type === "error") {
-              yield* closeSocket(1000, "error");
-              return { outcome: "retry" as const, healthy };
-            }
-            if (event.type === "close") {
-              closed = true;
-              if (event.code === WS_CLOSE_DISCONNECTED) {
-                yield* markDashboardDisconnect(
-                  generation,
-                  boundCredentialGen,
-                  "Disconnected from Executor dashboard.",
-                );
-                return { outcome: "stop" as const, healthy };
-              }
-              if (event.code === WS_CLOSE_REFRESH_REQUIRED) {
-                return { outcome: "reopen" as const, healthy: true };
-              }
-              return { outcome: "retry" as const, healthy };
-            }
-            if (event.type !== "message") continue;
-            const now = yield* Clock.currentTimeMillis;
-            if (event.data === "pong") {
-              healthy = true;
-              yield* Ref.update(stateRef, (state) =>
-                state.generation === generation
-                  ? { ...state, lastOkAt: now, lastProgressAt: now }
-                  : state,
+            if (activeAuthMethod(refreshed.settings) !== "oauth") {
+              yield* markCredentialRejected(
+                generation,
+                boundCredentialGen,
+                "Your Executor API key was revoked.",
               );
-              continue;
+              return { outcome: "stop" as const, healthy };
             }
-            let frame: Record<string, unknown> = {};
-            try {
-              const parsed: unknown = JSON.parse(event.data);
-              if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-                frame = parsed as Record<string, unknown>;
-              }
-            } catch {
-              continue;
-            }
-            if (frame.type !== "job") continue;
-            const [job] = decodeWireJobs({ jobs: [frame.job] });
-            if (job === undefined) continue;
-            healthy = true;
-            yield* Ref.update(stateRef, (state) =>
-              state.generation === generation
-                ? { ...state, lastError: null, lastOkAt: now, lastProgressAt: now }
-                : state,
-            );
-            const refreshFiber = yield* Effect.forkChild(reconcileAdvertisedAccess);
-            yield* executeAndPostResult(
-              generation,
-              boundOrigin,
-              boundCredentialGen,
-              sessionId,
-              job,
-              onUseState,
-            ).pipe(Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)));
-            yield* Fiber.await(refreshFiber).pipe(
-              Effect.onInterrupt(() => Fiber.interrupt(refreshFiber)),
-              Effect.ignore,
-            );
+            return { outcome: "reopen" as const, healthy: true };
           }
+          if (event.code === WS_CLOSE_REFRESH_REQUIRED) {
+            return { outcome: "reopen" as const, healthy: true };
+          }
+          return { outcome: "retry" as const, healthy };
         }).pipe(Effect.ensuring(closeSocket(1000, "closed")), Effect.scoped);
       });
 
