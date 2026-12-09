@@ -2,6 +2,68 @@ import { Context, Effect, Layer } from "effect";
 import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_EVENTS = 500;
+const MAX_EVAL_STRING_CHARS = 512_000;
+const VALID_CONSOLE_LEVELS = new Set([
+  "all",
+  "log",
+  "info",
+  "warn",
+  "warning",
+  "error",
+  "debug",
+  "assert",
+  "trace",
+  "verbose",
+]);
+
+export function base64ByteLength(data: string): number {
+  const comma = data.indexOf(",");
+  const b64 = comma >= 0 ? data.slice(comma + 1) : data;
+  if (b64.length === 0) return 0;
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+function isExtensionUrl(url: unknown): boolean {
+  return typeof url === "string" && url.startsWith("chrome-extension://");
+}
+
+function cdpModifierBits(modifiers: readonly string[]): number {
+  let bits = 0;
+  for (const mod of modifiers) {
+    if (mod === "Alt") bits |= 1;
+    else if (mod === "Control") bits |= 2;
+    else if (mod === "Meta") bits |= 4;
+    else if (mod === "Shift") bits |= 8;
+  }
+  return bits;
+}
+
+const NAMED_KEYS: Record<
+  string,
+  { readonly code: string; readonly keyCode: number; readonly text?: string }
+> = {
+  Enter: { code: "Enter", keyCode: 13, text: "\r" },
+  Backspace: { code: "Backspace", keyCode: 8 },
+  Tab: { code: "Tab", keyCode: 9 },
+  Escape: { code: "Escape", keyCode: 27 },
+  Delete: { code: "Delete", keyCode: 46 },
+  ArrowUp: { code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { code: "ArrowRight", keyCode: 39 },
+  Home: { code: "Home", keyCode: 36 },
+  End: { code: "End", keyCode: 35 },
+  PageUp: { code: "PageUp", keyCode: 33 },
+  PageDown: { code: "PageDown", keyCode: 34 },
+  Space: { code: "Space", keyCode: 32, text: " " },
+  " ": { code: "Space", keyCode: 32, text: " " },
+};
+
+export interface OpenDialogInfo {
+  readonly type: string | undefined;
+  readonly message: string;
+}
 
 interface ConsoleRecord {
   readonly level: string | undefined;
@@ -55,6 +117,20 @@ export class CdpTools extends Context.Service<
       args?: Record<string, unknown>,
       scope?: CdpAccessScope,
     ) => Effect.Effect<Record<string, unknown>, Error>;
+    readonly dispatchMouse: (
+      tabId: number,
+      kind: "click" | "dblclick" | "hover",
+      x: number,
+      y: number,
+      scope?: CdpAccessScope,
+    ) => Effect.Effect<void, Error>;
+    readonly dispatchKey: (
+      tabId: number,
+      key: string,
+      modifiers?: readonly string[],
+      scope?: CdpAccessScope,
+    ) => Effect.Effect<void, Error>;
+    readonly getOpenDialog: (tabId: number) => OpenDialogInfo | undefined;
     readonly detachAll: () => Effect.Effect<void>;
     readonly detachTab: (tabId: number) => Effect.Effect<void>;
     readonly hasAttachedTab: (tabId: number) => boolean;
@@ -111,7 +187,23 @@ export const CdpToolsLive = Layer.effect(
           const frame = (params.frame ?? {}) as { parentId?: unknown; url?: unknown };
           if (!frame.parentId) {
             tabNavEpoch.set(tabId, (tabNavEpoch.get(tabId) ?? 0) + 1);
+            const targetUrl =
+              typeof frame.url === "string" && frame.url ? redactUrl(frame.url) : "";
+            const prevNetwork = networkByTab.get(tabId) ?? [];
+            const now = Date.now();
+            // Keep the main Document request that initiated this top-frame navigation.
+            const keptDocument = targetUrl
+              ? prevNetwork.filter(
+                  (item) =>
+                    item.resourceType === "Document" &&
+                    item.url === targetUrl &&
+                    (item.timestamp == null || now - item.timestamp < 15_000),
+                )
+              : [];
             clearBuffers(tabId);
+            if (keptDocument.length > 0) {
+              networkByTab.set(tabId, keptDocument.slice(-2));
+            }
             if (typeof frame.url === "string" && frame.url) {
               try {
                 const nextOrigin = new URL(frame.url).origin;
@@ -126,6 +218,8 @@ export const CdpToolsLive = Layer.effect(
           return;
         }
         if (method === "Runtime.consoleAPICalled") {
+          const stack = (params.stackTrace ?? {}) as { callFrames?: Array<{ url?: unknown }> };
+          if (isExtensionUrl(stack.callFrames?.[0]?.url)) return;
           const args = Array.isArray(params.args)
             ? (params.args as Array<{ value?: unknown; description?: unknown; type?: unknown }>)
             : [];
@@ -134,14 +228,16 @@ export const CdpToolsLive = Layer.effect(
             text: redactText(
               args.map((arg) => arg.value ?? arg.description ?? arg.type ?? "").join(" "),
             ),
-            timestamp: typeof params.timestamp === "number" ? params.timestamp : undefined,
+            timestamp: typeof params.timestamp === "number" ? params.timestamp : Date.now(),
             tabId,
           });
         } else if (method === "Runtime.exceptionThrown") {
           const details = (params.exceptionDetails ?? {}) as {
+            url?: unknown;
             text?: unknown;
             exception?: { description?: unknown; value?: unknown };
           };
+          if (isExtensionUrl(details.url)) return;
           const text =
             details.exception?.description ??
             details.exception?.value ??
@@ -150,29 +246,34 @@ export const CdpToolsLive = Layer.effect(
           append(consoleByTab, tabId, {
             level: "error",
             text: redactText(text),
-            timestamp: typeof params.timestamp === "number" ? params.timestamp : undefined,
+            timestamp: typeof params.timestamp === "number" ? params.timestamp : Date.now(),
             tabId,
           });
         } else if (method === "Log.entryAdded") {
           const entry = (params.entry ?? {}) as {
+            url?: unknown;
             level?: unknown;
             text?: unknown;
             timestamp?: unknown;
           };
+          if (isExtensionUrl(entry.url)) return;
           append(consoleByTab, tabId, {
             level: typeof entry.level === "string" ? entry.level : undefined,
             text: redactText(entry.text),
-            timestamp: typeof entry.timestamp === "number" ? entry.timestamp : undefined,
+            timestamp: typeof entry.timestamp === "number" ? entry.timestamp : Date.now(),
             tabId,
           });
         } else if (method === "Network.requestWillBeSent") {
           const req = (params.request ?? {}) as { method?: unknown; url?: unknown };
+          if (isExtensionUrl(req.url)) return;
+          const wallTime =
+            typeof params.wallTime === "number" ? Math.round(params.wallTime * 1000) : undefined;
           append(networkByTab, tabId, {
             requestId: typeof params.requestId === "string" ? params.requestId : undefined,
             method: typeof req.method === "string" ? req.method : undefined,
             url: redactUrl(req.url),
             resourceType: typeof params.type === "string" ? params.type : undefined,
-            timestamp: typeof params.timestamp === "number" ? params.timestamp : undefined,
+            timestamp: wallTime ?? Date.now(),
             tabId,
           });
         } else if (method === "Network.responseReceived") {
@@ -278,8 +379,22 @@ export const CdpToolsLive = Layer.effect(
       await ensureDebugger(tabId, scope);
       if (tool === "console.list") {
         let messages = consoleByTab.get(tabId) ?? [];
-        if (typeof args.level === "string" && args.level !== "all") {
-          messages = messages.filter((item) => item.level === args.level);
+        if (typeof args.level === "string" && args.level.length > 0) {
+          const rawLevel = args.level.toLowerCase();
+          if (!VALID_CONSOLE_LEVELS.has(rawLevel)) {
+            return {
+              ok: false,
+              error: `Invalid console level "${args.level}". Expected one of: all, log, info, warn, warning, error, debug, assert, trace, verbose.`,
+            };
+          }
+          const normalized = rawLevel === "warn" ? "warning" : rawLevel;
+          if (normalized !== "all") {
+            messages = messages.filter((item) => item.level === normalized);
+          }
+        }
+        if (args.limit !== undefined) {
+          const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit))));
+          if (Number.isFinite(limit)) messages = messages.slice(-limit);
         }
         if (args.clear) consoleByTab.set(tabId, []);
         return { ok: true, messages };
@@ -290,19 +405,27 @@ export const CdpToolsLive = Layer.effect(
           const filter = args.filter;
           requests = requests.filter((item) => item.url.includes(filter));
         }
-        const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit) || 100)));
+        const rawLimit = args.limit === undefined ? 100 : Number(args.limit);
+        const limit = Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
+          : 100;
         requests = requests.slice(-limit);
         if (args.clear) networkByTab.set(tabId, []);
         return { ok: true, requests };
       }
       if (tool === "dialog.handle") {
+        const currentDialog = dialogByTab.get(tabId);
         try {
           await sendCdp(tabId, "Page.handleJavaScriptDialog", {
             accept: Boolean(args.accept),
             ...(typeof args.promptText === "string" ? { promptText: args.promptText } : {}),
           });
           dialogByTab.delete(tabId);
-          return { ok: true, handled: true };
+          return {
+            ok: true,
+            handled: true,
+            ...(currentDialog ? { dialog: currentDialog } : {}),
+          };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return {
@@ -312,10 +435,11 @@ export const CdpToolsLive = Layer.effect(
         }
       }
       if (tool === "evaluate") {
-        if (dialogByTab.has(tabId)) {
+        const openDialog = dialogByTab.get(tabId);
+        if (openDialog) {
           return {
             ok: false,
-            error: "A JavaScript dialog is open; call dialog.handle first.",
+            error: `A JavaScript ${openDialog.type ? `${openDialog.type} ` : ""}dialog is open${openDialog.message ? ` ("${openDialog.message}")` : ""}; call dialog.handle first.`,
           };
         }
         const checkGuard = beginCaptureGuard(tabId, scope);
@@ -324,9 +448,13 @@ export const CdpToolsLive = Layer.effect(
           awaitPromise: args.awaitPromise !== false,
           returnByValue: true,
           userGesture: true,
+          replMode: true,
           timeout: 40_000,
         })) as {
-          exceptionDetails?: { text?: string; exception?: { description?: string } };
+          exceptionDetails?: {
+            text?: string;
+            exception?: { description?: string; value?: unknown };
+          };
           result?: { value?: unknown; type?: string };
         };
         const guardState = checkGuard();
@@ -338,15 +466,26 @@ export const CdpToolsLive = Layer.effect(
           };
         }
         if (result?.exceptionDetails) {
-          return {
-            ok: false,
-            error:
-              result.exceptionDetails.exception?.description ||
-              result.exceptionDetails.text ||
-              "Evaluation failed",
-          };
+          const exc = result.exceptionDetails.exception;
+          const desc =
+            exc?.description ||
+            (exc?.value !== undefined ? String(exc.value) : "") ||
+            result.exceptionDetails.text ||
+            "Evaluation failed";
+          return { ok: false, error: desc };
         }
-        return { ok: true, value: result?.result?.value, type: result?.result?.type };
+        let value = result?.result?.value;
+        let truncated = false;
+        if (typeof value === "string" && value.length > MAX_EVAL_STRING_CHARS) {
+          value = value.slice(0, MAX_EVAL_STRING_CHARS);
+          truncated = true;
+        }
+        return {
+          ok: true,
+          value,
+          type: result?.result?.type,
+          ...(truncated ? { truncated: true } : {}),
+        };
       }
       if (tool === "pdf") {
         const checkGuard = beginCaptureGuard(tabId, scope);
@@ -364,7 +503,7 @@ export const CdpToolsLive = Layer.effect(
         return {
           ok: true,
           dataBase64: data,
-          bytes: Math.floor(data.length * 0.75),
+          bytes: base64ByteLength(data),
           mime: "application/pdf",
         };
       }
@@ -375,32 +514,66 @@ export const CdpToolsLive = Layer.effect(
           await sendCdp(tabId, "Emulation.clearDeviceMetricsOverride");
           return { ok: true, reset: true };
         }
-        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+        if (
+          !Number.isFinite(width) ||
+          width < 1 ||
+          width > 8192 ||
+          !Number.isFinite(height) ||
+          height < 1 ||
+          height > 8192
+        ) {
           return {
             ok: false,
-            error: "viewport.set requires positive width and height, or reset: true",
+            error: "viewport.set requires width and height between 1 and 8192, or reset: true",
           };
         }
-        const deviceScaleFactor = Number(args.deviceScaleFactor) || 1;
+        const rawDpr = args.deviceScaleFactor === undefined ? 1 : Number(args.deviceScaleFactor);
+        if (!Number.isFinite(rawDpr) || rawDpr < 0.25 || rawDpr > 8) {
+          return {
+            ok: false,
+            error: "viewport.set deviceScaleFactor must be between 0.25 and 8",
+          };
+        }
+        const mobile = Boolean(args.mobile);
         await sendCdp(tabId, "Emulation.setDeviceMetricsOverride", {
-          width,
-          height,
-          deviceScaleFactor,
-          mobile: false,
+          width: Math.round(width),
+          height: Math.round(height),
+          deviceScaleFactor: rawDpr,
+          mobile,
         });
-        return { ok: true, width, height, deviceScaleFactor };
+        return {
+          ok: true,
+          width: Math.round(width),
+          height: Math.round(height),
+          deviceScaleFactor: rawDpr,
+          ...(mobile ? { mobile: true } : {}),
+        };
       }
       if (tool === "screenshot" && args.fullPage) {
+        if (args.format !== undefined && args.format !== "png" && args.format !== "jpeg") {
+          return {
+            ok: false,
+            error: `Unsupported screenshot format "${String(args.format)}". Use "png" or "jpeg".`,
+          };
+        }
+        const format = args.format === "jpeg" ? "jpeg" : "png";
+        let quality: number | undefined;
+        if (format === "jpeg") {
+          const rawQuality = args.quality === undefined ? 80 : Number(args.quality);
+          if (!Number.isFinite(rawQuality) || rawQuality < 1 || rawQuality > 100) {
+            return { ok: false, error: "screenshot quality must be between 1 and 100" };
+          }
+          quality = Math.round(rawQuality);
+        }
         const checkGuard = beginCaptureGuard(tabId, scope);
         const metrics = (await sendCdp(tabId, "Page.getLayoutMetrics")) as {
           cssContentSize?: { width: number; height: number };
           contentSize?: { width: number; height: number };
         };
         const size = metrics.cssContentSize ?? metrics.contentSize ?? { width: 1280, height: 800 };
-        const format = args.format === "jpeg" ? "jpeg" : "png";
         const result = (await sendCdp(tabId, "Page.captureScreenshot", {
           format,
-          ...(format === "jpeg" ? { quality: Number(args.quality) || 80 } : {}),
+          ...(quality !== undefined ? { quality } : {}),
           captureBeyondViewport: true,
           clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 },
         })) as { data?: string };
@@ -415,8 +588,10 @@ export const CdpToolsLive = Layer.effect(
         return {
           ok: true,
           dataUrl: `data:${mime};base64,${data}`,
-          bytes: Math.floor(data.length * 0.75),
+          bytes: base64ByteLength(data),
           mime,
+          width: Math.round(size.width),
+          height: Math.round(size.height),
         };
       }
       return { ok: false, error: `Unsupported Advanced tool: ${tool}` };
@@ -451,12 +626,114 @@ export const CdpToolsLive = Layer.effect(
       }
     });
 
+    const dispatchMouseImpl = async (
+      tabId: number,
+      kind: "click" | "dblclick" | "hover",
+      x: number,
+      y: number,
+      scope: CdpAccessScope = {},
+    ): Promise<void> => {
+      await ensureDebugger(tabId, scope);
+      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x,
+        y,
+        button: "none",
+      });
+      if (kind === "hover") return;
+      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x,
+        y,
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+      });
+      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x,
+        y,
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+      });
+      if (kind === "dblclick") {
+        await sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          buttons: 1,
+          clickCount: 2,
+        });
+        await sendCdp(tabId, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          buttons: 0,
+          clickCount: 2,
+        });
+      }
+    };
+
+    const dispatchKeyImpl = async (
+      tabId: number,
+      key: string,
+      modifiers: readonly string[] = [],
+      scope: CdpAccessScope = {},
+    ): Promise<void> => {
+      await ensureDebugger(tabId, scope);
+      const modBits = cdpModifierBits(modifiers);
+      const named = NAMED_KEYS[key];
+      const hasCommandMod = (modBits & (1 | 2 | 4)) !== 0;
+      const isPrintable = !named && key.length === 1;
+      const code =
+        named?.code ?? (isPrintable && /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : key);
+      const windowsVirtualKeyCode =
+        named?.keyCode ?? (isPrintable ? key.toUpperCase().charCodeAt(0) : 0);
+      const text = hasCommandMod ? undefined : (named?.text ?? (isPrintable ? key : undefined));
+      const commands = hasCommandMod && key.toLowerCase() === "a" ? ["selectAll"] : undefined;
+
+      await sendCdp(tabId, "Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        key,
+        code,
+        modifiers: modBits,
+        ...(windowsVirtualKeyCode > 0
+          ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
+          : {}),
+        ...(text !== undefined ? { text, unmodifiedText: text } : {}),
+        ...(commands ? { commands } : {}),
+      });
+      await sendCdp(tabId, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key,
+        code,
+        modifiers: modBits,
+        ...(windowsVirtualKeyCode > 0
+          ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
+          : {}),
+      });
+    };
+
     return {
       runCdpTool: (tool, tabId, args, scope) =>
         Effect.tryPromise({
           try: () => execute(tool, tabId, args, scope),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
+      dispatchMouse: (tabId, kind, x, y, scope) =>
+        Effect.tryPromise({
+          try: () => dispatchMouseImpl(tabId, kind, x, y, scope),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      dispatchKey: (tabId, key, modifiers, scope) =>
+        Effect.tryPromise({
+          try: () => dispatchKeyImpl(tabId, key, modifiers, scope),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      getOpenDialog: (tabId) => dialogByTab.get(tabId),
       detachAll: () => detachAll,
       detachTab,
       hasAttachedTab: (tabId) => attachedTabs.has(tabId),

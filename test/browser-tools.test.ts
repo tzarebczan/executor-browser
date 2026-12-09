@@ -144,6 +144,9 @@ function makeToolsLayer() {
   const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
   const cdpLayer = Layer.succeed(CdpTools, {
     runCdpTool: () => Effect.succeed({ ok: true }),
+    dispatchMouse: () => Effect.void,
+    dispatchKey: () => Effect.void,
+    getOpenDialog: () => undefined,
     detachAll: () => Effect.void,
     detachTab: () => Effect.void,
     hasAttachedTab: () => false,
@@ -1434,7 +1437,7 @@ describe("browser-tools", () => {
           type?: string;
         }>;
       };
-      expect(snap.truncated).toBeUndefined();
+      expect(snap.truncated).toBe(false);
       // Layout wrappers (body, div, table, tbody, tr, td, form, wrapping labels) should not bloat nodes
       expect(snap.nodes.map((n) => n.tag)).toEqual(["h1", "input", "input", "input", "button"]);
       const textInput = snap.nodes[1];
@@ -1444,18 +1447,145 @@ describe("browser-tools", () => {
       expect(textInput?.value).toBe("Tom");
       expect(pwInput?.name).toBe("Secret");
       expect(pwInput?.value).toBeUndefined();
+      expect((pwInput as { hasValue?: boolean })?.hasValue).toBe(true);
       expect(cbInput?.name).toBe("Extra Cheese");
       expect(cbInput?.checked).toBe(true);
 
       const truncRes = await runTool("snapshot", { tabId: 1, maxNodes: 2 });
-      const truncSnap = truncRes.snapshot as { truncated?: boolean; nodes: unknown[] };
+      const truncSnap = truncRes.snapshot as {
+        truncated?: boolean;
+        totalNodes?: number;
+        nodes: unknown[];
+      };
       expect(truncSnap.nodes).toHaveLength(2);
       expect(truncSnap.truncated).toBe(true);
+      expect(truncSnap.totalNodes).toBe(5);
     } finally {
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
       Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
       Object.defineProperty(globalThis, "Element", { value: origElement, configurable: true });
       Object.defineProperty(globalThis, "CSS", { value: origCss, configurable: true });
+      await win.happyDOM.close();
+    }
+  });
+
+  test("tabs.close requires explicit tabId and wait requires a condition", async () => {
+    const closeRes = await runTool("tabs.close", {});
+    expect(closeRes.ok).toBe(false);
+    expect(String(closeRes.error)).toMatch(/tabId/i);
+
+    const waitRes = await runTool("wait", {});
+    expect(waitRes.ok).toBe(false);
+    expect(String(waitRes.error)).toMatch(/condition/i);
+
+    const clickRes = await runTool("click", { tabId: 1 });
+    expect(clickRes.ok).toBe(false);
+    expect(String(clickRes.error)).toMatch(/selector|nodeIndex/i);
+  });
+
+  test("DOM tools fail fast when a JavaScript dialog is open", async () => {
+    const storageLayer = makeMemoryStorageLayer(state.store);
+    const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
+    const cdpLayer = Layer.succeed(CdpTools, {
+      runCdpTool: () => Effect.succeed({ ok: true }),
+      dispatchMouse: () => Effect.void,
+      dispatchKey: () => Effect.void,
+      getOpenDialog: (id) => (id === 1 ? { type: "prompt", message: "Enter code" } : undefined),
+      detachAll: () => Effect.void,
+      detachTab: () => Effect.void,
+      hasAttachedTab: () => true,
+    });
+    const layer = BrowserToolsLive.pipe(
+      Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)),
+    );
+    const result = await Effect.runPromise(
+      Effect.gen(function* () {
+        const tools = yield* BrowserTools;
+        return yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+      }).pipe(Effect.provide(layer)),
+    );
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("Enter code");
+    expect(String(result.error)).toContain("dialog.handle");
+  });
+
+  test("select validates values/labels/disabled options and check refuses unchecking radios", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://form.example/controls" });
+    win.document.body.innerHTML = `
+      <select id="single">
+        <option value="" disabled>Pick one</option>
+        <option value="alpha">Alpha</option>
+        <option value="beta" selected>Beta</option>
+      </select>
+      <select id="multi" multiple>
+        <option value="a">Apple</option>
+        <option value="b">Banana</option>
+        <option value="c">Cherry</option>
+      </select>
+      <input id="rad" type="radio" name="size" value="medium" checked />
+    `;
+    const origDocument = globalThis.document;
+    const origLocation = globalThis.location;
+    const origSelect = globalThis.HTMLSelectElement;
+    const origInput = globalThis.HTMLInputElement;
+    const origEvent = globalThis.Event;
+    try {
+      Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: win.location, configurable: true });
+      Object.defineProperty(globalThis, "HTMLSelectElement", {
+        value: win.HTMLSelectElement,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: win.HTMLInputElement,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: win.Event, configurable: true });
+      state.tabs.set(1, {
+        id: 1,
+        groupId: 11,
+        windowId: 1,
+        url: "https://form.example/controls",
+        active: true,
+      });
+      state.executeScript = (details) => {
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+
+      const singleEl = win.document.querySelector("#single") as unknown as HTMLSelectElement;
+      singleEl.value = "beta";
+      const bad = await runTool("select", { tabId: 1, selector: "#single", values: ["missing"] });
+      expect(bad.ok).toBe(false);
+      expect(singleEl.value).toBe("beta");
+
+      const disabledOpt = await runTool("select", { tabId: 1, selector: "#single", values: [""] });
+      expect(disabledOpt.ok).toBe(false);
+
+      const multi = await runTool("select", {
+        tabId: 1,
+        selector: "#multi",
+        values: ["Apple", "c"],
+      });
+      expect(multi.ok).toBe(true);
+      expect(multi.values).toEqual(["a", "c"]);
+
+      const radioUncheck = await runTool("check", { tabId: 1, selector: "#rad", checked: false });
+      expect(radioUncheck.ok).toBe(false);
+      expect(radioUncheck.checked).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
+      Object.defineProperty(globalThis, "HTMLSelectElement", {
+        value: origSelect,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: origInput,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: origEvent, configurable: true });
       await win.happyDOM.close();
     }
   });

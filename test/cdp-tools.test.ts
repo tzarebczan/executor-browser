@@ -438,4 +438,80 @@ describe("cdp-tools buffer isolation", () => {
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });
+
+  test("filters chrome-extension traffic, preserves Document request across navigation, and accepts console level warn", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.runCdpTool("network.list", 31, {}, scope);
+
+        emitEvent(31, "Network.requestWillBeSent", {
+          requestId: "ext-1",
+          type: "Script",
+          wallTime: 1700000000,
+          request: { method: "GET", url: "chrome-extension://wallet/inpage.js" },
+        });
+        emitEvent(31, "Network.requestWillBeSent", {
+          requestId: "doc-1",
+          type: "Document",
+          wallTime: Date.now() / 1000,
+          request: { method: "GET", url: "https://b.example/page?secret=1" },
+        });
+        emitEvent(31, "Network.responseReceived", {
+          requestId: "doc-1",
+          response: { status: 200, mimeType: "text/html" },
+        });
+        emitEvent(31, "Page.frameNavigated", {
+          frame: { id: "main", url: "https://b.example/page?secret=1" },
+        });
+        emitEvent(31, "Runtime.consoleAPICalled", {
+          type: "warning",
+          args: [{ value: "page warning" }],
+          timestamp: Date.now(),
+          stackTrace: { callFrames: [{ url: "https://b.example/app.js" }] },
+        });
+        emitEvent(31, "Runtime.consoleAPICalled", {
+          type: "warning",
+          args: [{ value: "wallet noise" }],
+          timestamp: Date.now(),
+          stackTrace: { callFrames: [{ url: "chrome-extension://wallet/inpage.js" }] },
+        });
+
+        const net = yield* cdp.runCdpTool(
+          "network.list",
+          31,
+          {},
+          { ...scope, origin: "https://b.example" },
+        );
+        const requests = net.requests as Array<{
+          url: string;
+          resourceType?: string;
+          status?: number;
+        }>;
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.url).toBe("https://b.example/page");
+        expect(requests[0]?.resourceType).toBe("Document");
+        expect(requests[0]?.status).toBe(200);
+
+        const warnLogs = yield* cdp.runCdpTool(
+          "console.list",
+          31,
+          { level: "warn" },
+          { ...scope, origin: "https://b.example" },
+        );
+        const messages = warnLogs.messages as Array<{ text: string }>;
+        expect(messages).toHaveLength(1);
+        expect(messages[0]?.text).toBe("page warning");
+
+        const bogusLevel = yield* cdp.runCdpTool(
+          "console.list",
+          31,
+          { level: "bogus" },
+          { ...scope, origin: "https://b.example" },
+        );
+        expect(bogusLevel.ok).toBe(false);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
 });
