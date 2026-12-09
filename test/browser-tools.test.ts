@@ -144,8 +144,14 @@ function makeToolsLayer() {
   const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
   const cdpLayer = Layer.succeed(CdpTools, {
     runCdpTool: () => Effect.succeed({ ok: true }),
-    dispatchMouse: () => Effect.void,
-    dispatchKey: () => Effect.void,
+    dispatchMouse: () => Effect.succeed({}),
+    dispatchKey: () => Effect.succeed({}),
+    ensureAttached: () => Effect.void,
+    raceDialog: (_id, run) =>
+      Effect.tryPromise({
+        try: async () => ({ kind: "value" as const, value: await run() }),
+        catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+      }),
     getOpenDialog: () => undefined,
     detachAll: () => Effect.void,
     detachTab: () => Effect.void,
@@ -1488,8 +1494,14 @@ describe("browser-tools", () => {
     const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
     const cdpLayer = Layer.succeed(CdpTools, {
       runCdpTool: () => Effect.succeed({ ok: true }),
-      dispatchMouse: () => Effect.void,
-      dispatchKey: () => Effect.void,
+      dispatchMouse: () => Effect.succeed({}),
+      dispatchKey: () => Effect.succeed({}),
+      ensureAttached: () => Effect.void,
+      raceDialog: (_id, run) =>
+        Effect.tryPromise({
+          try: async () => ({ kind: "value" as const, value: await run() }),
+          catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+        }),
       getOpenDialog: (id) => (id === 1 ? { type: "prompt", message: "Enter code" } : undefined),
       detachAll: () => Effect.void,
       detachTab: () => Effect.void,
@@ -1803,9 +1815,15 @@ describe("browser-tools", () => {
         runCdpTool: () => Effect.succeed({ ok: true }),
         dispatchMouse: (_tabId, kind, x, y) => {
           mouseCalls.push({ kind, x, y });
-          return Effect.void;
+          return Effect.succeed({});
         },
-        dispatchKey: () => Effect.void,
+        dispatchKey: () => Effect.succeed({}),
+        ensureAttached: () => Effect.void,
+        raceDialog: (_id, run) =>
+          Effect.tryPromise({
+            try: async () => ({ kind: "value" as const, value: await run() }),
+            catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+          }),
         getOpenDialog: () => undefined,
         detachAll: () => Effect.void,
         detachTab: () => Effect.void,
@@ -1861,6 +1879,170 @@ describe("browser-tools", () => {
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
       Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
       (chrome as { debugger?: unknown }).debugger = origDebugger;
+      await win.happyDOM.close();
+    }
+  });
+
+  test("Pass 3: press fails honestly on background tab, stale nodeIndex rejects replaced DOM element, contenteditable append preserves HTML, scroll({selector}) scrolls into view, upload rejects path traversal, and wait retries transient frame removal", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://a.example/pass3" });
+    win.document.body.innerHTML = `
+      <section id="stable"><button id="orig">Original</button></section>
+      <div id="ed" contenteditable="true">first <strong>bold</strong></div>
+      <input id="f1" type="file" />
+      <div id="target-el">scroll me</div>
+    `;
+    const rect = () => ({ x: 10, y: 10, width: 80, height: 30, top: 10, left: 10 });
+    for (const el of win.document.querySelectorAll("*")) {
+      (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = rect;
+    }
+    let scrolledIntoView = false;
+    const targetEl = win.document.querySelector("#target-el") as unknown as HTMLElement;
+    (targetEl as unknown as { scrollIntoView: () => void }).scrollIntoView = () => {
+      scrolledIntoView = true;
+    };
+
+    const origDocument = globalThis.document;
+    const origLocation = globalThis.location;
+    const origElement = globalThis.Element;
+    const origInput = globalThis.HTMLInputElement;
+    const origEvent = globalThis.Event;
+    const origDataTransfer = (globalThis as { DataTransfer?: unknown }).DataTransfer;
+    const origFile = (globalThis as { File?: unknown }).File;
+    const origSnapshots = (globalThis as { __executorSnapshots?: unknown }).__executorSnapshots;
+    try {
+      Object.defineProperty(globalThis, "document", { value: win.document, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: win.location, configurable: true });
+      Object.defineProperty(globalThis, "Element", { value: win.Element, configurable: true });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: win.HTMLInputElement,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: win.Event, configurable: true });
+      Object.defineProperty(globalThis, "DataTransfer", {
+        value: win.DataTransfer,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "File", { value: win.File, configurable: true });
+      state.executeScript = (details) => {
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+
+      // 1. press on background tab fails honestly
+      state.tabs.set(2, {
+        id: 2,
+        groupId: 11,
+        windowId: 1,
+        url: "https://a.example/pass3",
+        active: false,
+      });
+      const bgPress = await runTool("press", { tabId: 2, key: "Backspace" });
+      expect(bgPress.ok).toBe(false);
+      expect(String(bgPress.error)).toMatch(/active/i);
+
+      // 2. Stale nodeIndex rejects replaced DOM element on same URL
+      state.tabs.set(1, {
+        id: 1,
+        groupId: 11,
+        windowId: 1,
+        url: "https://a.example/pass3",
+        active: true,
+      });
+      const storageLayer = makeMemoryStorageLayer(state.store);
+      const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
+      const cdpLayer = Layer.succeed(CdpTools, {
+        runCdpTool: () => Effect.succeed({ ok: true }),
+        dispatchMouse: () => Effect.succeed({}),
+        dispatchKey: () => Effect.succeed({}),
+        ensureAttached: () => Effect.void,
+        raceDialog: (_id, run) =>
+          Effect.tryPromise({
+            try: async () => ({ kind: "value" as const, value: await run() }),
+            catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+          }),
+        getOpenDialog: () => undefined,
+        detachAll: () => Effect.void,
+        detachTab: () => Effect.void,
+        hasAttachedTab: () => false,
+      });
+      const layer = BrowserToolsLive.pipe(
+        Layer.provideMerge(Layer.mergeAll(settingsLayer, cdpLayer)),
+      );
+      const staleClick = await Effect.runPromise(
+        Effect.gen(function* () {
+          const tools = yield* BrowserTools;
+          const snap = yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+          const snapNodes = (snap.snapshot as { nodes: Array<{ index: number; tag: string }> })
+            .nodes;
+          const btnIdx = snapNodes.find((n) => n.tag === "button")?.index;
+          expect(btnIdx).toBeDefined();
+
+          // Replace the button in-place with a new button using the same selector/position
+          const section = win.document.querySelector("#stable")!;
+          section.innerHTML = '<button id="orig">Replacement</button>';
+          return yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: btnIdx });
+        }).pipe(Effect.provide(layer)),
+      );
+      expect(staleClick.ok).toBe(false);
+      expect(String(staleClick.error)).toMatch(/removed from the DOM/i);
+
+      // 3. contenteditable append preserves existing <strong> formatting
+      const edEl = win.document.querySelector("#ed") as unknown as HTMLElement;
+      Object.defineProperty(edEl, "isContentEditable", { value: true, configurable: true });
+      const typeRes = await runTool("type", {
+        tabId: 1,
+        selector: "#ed",
+        text: " + appended",
+        append: true,
+      });
+      expect(typeRes.ok).toBe(true);
+      expect(edEl.innerHTML).toBe("first <strong>bold</strong> + appended");
+
+      // 4. scroll({ selector }) with no offsets scrolls target into view
+      const scrollViewRes = await runTool("scroll", { tabId: 1, selector: "#target-el" });
+      expect(scrollViewRes.ok).toBe(true);
+      expect(scrolledIntoView).toBe(true);
+
+      // 5. upload rejects path traversal filenames
+      const traversalRes = await runTool("upload", {
+        tabId: 1,
+        selector: "#f1",
+        files: [{ name: "../../etc/passwd", dataBase64: btoa("x") }],
+      });
+      expect(traversalRes.ok).toBe(false);
+      expect(String(traversalRes.error)).toMatch(/path separators/i);
+
+      // 6. wait retries transient Frame with ID 0 was removed error during navigation
+      let calls = 0;
+      state.executeScript = (details) => {
+        calls += 1;
+        if (calls === 1) throw new Error("Frame with ID 0 was removed.");
+        const fn = details.func as (...args: unknown[]) => unknown;
+        return [{ frameId: 0, result: fn(...(details.args ?? [])) }];
+      };
+      const waitRes = await runTool("wait", {
+        tabId: 1,
+        selector: "#target-el",
+        timeoutMs: 2000,
+      });
+      expect(waitRes.ok).toBe(true);
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
+      Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
+      Object.defineProperty(globalThis, "Element", { value: origElement, configurable: true });
+      Object.defineProperty(globalThis, "HTMLInputElement", {
+        value: origInput,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "Event", { value: origEvent, configurable: true });
+      Object.defineProperty(globalThis, "DataTransfer", {
+        value: origDataTransfer,
+        configurable: true,
+      });
+      Object.defineProperty(globalThis, "File", { value: origFile, configurable: true });
+      (globalThis as { __executorSnapshots?: unknown }).__executorSnapshots = origSnapshots;
       await win.happyDOM.close();
     }
   });

@@ -136,13 +136,22 @@ export class CdpTools extends Context.Service<
       x: number,
       y: number,
       scope?: CdpAccessScope,
-    ) => Effect.Effect<void, Error>;
+    ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
     readonly dispatchKey: (
       tabId: number,
       key: string,
       modifiers?: readonly string[],
       scope?: CdpAccessScope,
-    ) => Effect.Effect<void, Error>;
+    ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
+    readonly ensureAttached: (tabId: number, scope?: CdpAccessScope) => Effect.Effect<void, Error>;
+    readonly raceDialog: <T>(
+      tabId: number,
+      run: () => Promise<T>,
+    ) => Effect.Effect<
+      | { readonly kind: "value"; readonly value: T }
+      | { readonly kind: "dialog"; readonly dialog: OpenDialogInfo },
+      Error
+    >;
     readonly getOpenDialog: (tabId: number) => OpenDialogInfo | undefined;
     readonly detachAll: () => Effect.Effect<void>;
     readonly detachTab: (tabId: number) => Effect.Effect<void>;
@@ -449,10 +458,14 @@ export const CdpToolsLive = Layer.effect(
           const filter = args.filter.toLowerCase();
           requests = requests.filter((item) => item.url.toLowerCase().includes(filter));
         }
-        const rawLimit = args.limit === undefined ? 100 : Number(args.limit);
-        const limit = Number.isFinite(rawLimit)
-          ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
-          : 100;
+        let limit = 100;
+        if (args.limit !== undefined) {
+          const rawLimit = Number(args.limit);
+          if (!Number.isFinite(rawLimit) || rawLimit < 1) {
+            return { ok: false, error: "network.list limit must be a positive integer" };
+          }
+          limit = Math.min(500, Math.floor(rawLimit));
+        }
         requests = requests.slice(-limit);
         if (args.clear) networkByTab.set(tabId, []);
         return { ok: true, requests };
@@ -695,10 +708,11 @@ export const CdpToolsLive = Layer.effect(
           deviceScaleFactor: rawDpr,
           mobile,
         });
-        await sendCdp(tabId, "Emulation.setTouchEmulationEnabled", {
-          enabled: mobile,
-          maxTouchPoints: mobile ? 5 : 0,
-        }).catch(() => {});
+        await sendCdp(
+          tabId,
+          "Emulation.setTouchEmulationEnabled",
+          mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false },
+        ).catch(() => {});
         return {
           ok: true,
           width: Math.round(width),
@@ -788,22 +802,63 @@ export const CdpToolsLive = Layer.effect(
       }
     });
 
+    const raceDialogPromise = async <T>(
+      tabId: number,
+      work: Promise<T>,
+    ): Promise<
+      | { readonly kind: "value"; readonly value: T }
+      | { readonly kind: "dialog"; readonly dialog: DialogRecord }
+    > => {
+      const existing = dialogByTab.get(tabId);
+      if (existing) {
+        work.catch(() => {});
+        return { kind: "dialog", dialog: existing };
+      }
+      let notifyDialog: ((dialog: DialogRecord) => void) | undefined;
+      const dialogRace = new Promise<{ readonly kind: "dialog"; readonly dialog: DialogRecord }>(
+        (resolve) => {
+          notifyDialog = (dialog) => resolve({ kind: "dialog", dialog });
+          const set = dialogWaiters.get(tabId) ?? new Set();
+          set.add(notifyDialog);
+          dialogWaiters.set(tabId, set);
+        },
+      );
+      const settled = work.then((value) => ({ kind: "value" as const, value }));
+      settled.catch(() => {});
+      try {
+        return await Promise.race([settled, dialogRace]);
+      } finally {
+        if (notifyDialog) {
+          const set = dialogWaiters.get(tabId);
+          if (set) {
+            set.delete(notifyDialog);
+            if (set.size === 0) dialogWaiters.delete(tabId);
+          }
+        }
+      }
+    };
+
     const dispatchMouseImpl = async (
       tabId: number,
       kind: "click" | "dblclick" | "hover",
       x: number,
       y: number,
       scope: CdpAccessScope = {},
-    ): Promise<void> => {
+    ): Promise<{ readonly dialog?: OpenDialogInfo | undefined }> => {
       await ensureDebugger(tabId, scope);
-      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+      const sendRaced = (params: Record<string, unknown>) =>
+        raceDialogPromise(tabId, sendCdp(tabId, "Input.dispatchMouseEvent", params));
+
+      const moved = await sendRaced({
         type: "mouseMoved",
         x,
         y,
         button: "none",
       });
-      if (kind === "hover") return;
-      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+      if (moved.kind === "dialog") return { dialog: moved.dialog };
+      if (kind === "hover") return {};
+
+      const pressed = await sendRaced({
         type: "mousePressed",
         x,
         y,
@@ -811,7 +866,9 @@ export const CdpToolsLive = Layer.effect(
         buttons: 1,
         clickCount: 1,
       });
-      await sendCdp(tabId, "Input.dispatchMouseEvent", {
+      if (pressed.kind === "dialog") return { dialog: pressed.dialog };
+
+      const released = await sendRaced({
         type: "mouseReleased",
         x,
         y,
@@ -819,8 +876,10 @@ export const CdpToolsLive = Layer.effect(
         buttons: 0,
         clickCount: 1,
       });
+      if (released.kind === "dialog") return { dialog: released.dialog };
+
       if (kind === "dblclick") {
-        await sendCdp(tabId, "Input.dispatchMouseEvent", {
+        const pressed2 = await sendRaced({
           type: "mousePressed",
           x,
           y,
@@ -828,7 +887,8 @@ export const CdpToolsLive = Layer.effect(
           buttons: 1,
           clickCount: 2,
         });
-        await sendCdp(tabId, "Input.dispatchMouseEvent", {
+        if (pressed2.kind === "dialog") return { dialog: pressed2.dialog };
+        const released2 = await sendRaced({
           type: "mouseReleased",
           x,
           y,
@@ -836,7 +896,9 @@ export const CdpToolsLive = Layer.effect(
           buttons: 0,
           clickCount: 2,
         });
+        if (released2.kind === "dialog") return { dialog: released2.dialog };
       }
+      return {};
     };
 
     const dispatchKeyImpl = async (
@@ -844,7 +906,7 @@ export const CdpToolsLive = Layer.effect(
       key: string,
       modifiers: readonly string[] = [],
       scope: CdpAccessScope = {},
-    ): Promise<void> => {
+    ): Promise<{ readonly dialog?: OpenDialogInfo | undefined }> => {
       await ensureDebugger(tabId, scope);
       const modBits = cdpModifierBits(modifiers);
       const named = NAMED_KEYS[key];
@@ -857,26 +919,36 @@ export const CdpToolsLive = Layer.effect(
       const text = hasCommandMod ? undefined : (named?.text ?? (isPrintable ? key : undefined));
       const commands = hasCommandMod && key.toLowerCase() === "a" ? ["selectAll"] : undefined;
 
-      await sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: text ? "keyDown" : "rawKeyDown",
-        key,
-        code,
-        modifiers: modBits,
-        ...(windowsVirtualKeyCode > 0
-          ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
-          : {}),
-        ...(text !== undefined ? { text, unmodifiedText: text } : {}),
-        ...(commands ? { commands } : {}),
-      });
-      await sendCdp(tabId, "Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key,
-        code,
-        modifiers: modBits,
-        ...(windowsVirtualKeyCode > 0
-          ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
-          : {}),
-      });
+      const down = await raceDialogPromise(
+        tabId,
+        sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: text ? "keyDown" : "rawKeyDown",
+          key,
+          code,
+          modifiers: modBits,
+          ...(windowsVirtualKeyCode > 0
+            ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
+            : {}),
+          ...(text !== undefined ? { text, unmodifiedText: text } : {}),
+          ...(commands ? { commands } : {}),
+        }),
+      );
+      if (down.kind === "dialog") return { dialog: down.dialog };
+
+      const up = await raceDialogPromise(
+        tabId,
+        sendCdp(tabId, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key,
+          code,
+          modifiers: modBits,
+          ...(windowsVirtualKeyCode > 0
+            ? { windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode }
+            : {}),
+        }),
+      );
+      if (up.kind === "dialog") return { dialog: up.dialog };
+      return {};
     };
 
     return {
@@ -893,6 +965,16 @@ export const CdpToolsLive = Layer.effect(
       dispatchKey: (tabId, key, modifiers, scope) =>
         Effect.tryPromise({
           try: () => dispatchKeyImpl(tabId, key, modifiers, scope),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      ensureAttached: (tabId, scope) =>
+        Effect.tryPromise({
+          try: () => ensureDebugger(tabId, scope),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      raceDialog: (tabId, run) =>
+        Effect.tryPromise({
+          try: () => raceDialogPromise(tabId, run()),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
       getOpenDialog: (tabId) => dialogByTab.get(tabId),

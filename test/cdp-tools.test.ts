@@ -384,7 +384,10 @@ describe("cdp-tools buffer isolation", () => {
         expect(messages[0]?.level).toBe("error");
         expect(messages[0]?.text).toContain("ReferenceError: x is not defined");
 
-        const net = yield* cdp.runCdpTool("network.list", 24, { limit: -5 }, scope);
+        const badNet = yield* cdp.runCdpTool("network.list", 24, { limit: -5 }, scope);
+        expect(badNet.ok).toBe(false);
+
+        const net = yield* cdp.runCdpTool("network.list", 24, { limit: 1 }, scope);
         const requests = net.requests as Array<{
           url: string;
           failed?: boolean;
@@ -705,12 +708,65 @@ describe("cdp-tools buffer isolation", () => {
         ).toBe(true);
 
         sentMethods.length = 0;
+        yield* cdp.runCdpTool("viewport.set", 34, { width: 1280, height: 800 }, scope);
+        expect(
+          sentMethods.some(
+            (m) =>
+              m.method === "Emulation.setTouchEmulationEnabled" &&
+              m.params.enabled === false &&
+              m.params.maxTouchPoints === undefined,
+          ),
+        ).toBe(true);
+
+        sentMethods.length = 0;
         yield* cdp.runCdpTool("viewport.set", 34, { reset: true }, scope);
         expect(
           sentMethods.some(
             (m) => m.method === "Emulation.setTouchEmulationEnabled" && m.params.enabled === false,
           ),
         ).toBe(true);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+
+  test("dispatchMouse and dispatchKey race synchronous JS dialogs and return dialog info immediately", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+        yield* cdp.ensureAttached(35, scope);
+
+        state.sendCommand = (method, params) => {
+          if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
+            setTimeout(() => {
+              emitEvent(35, "Page.javascriptDialogOpening", {
+                type: "confirm",
+                message: "Confirm click?",
+              });
+            }, 5);
+            return new Promise(() => {});
+          }
+          return {};
+        };
+        const mouseRes = yield* cdp.dispatchMouse(35, "click", 50, 50, scope);
+        expect(mouseRes.dialog).toEqual({ type: "confirm", message: "Confirm click?" });
+        emitEvent(35, "Page.javascriptDialogClosed", {});
+
+        state.sendCommand = (method, params) => {
+          if (method === "Input.dispatchKeyEvent" && params?.type === "keyDown") {
+            setTimeout(() => {
+              emitEvent(35, "Page.javascriptDialogOpening", {
+                type: "alert",
+                message: "Enter alert!",
+              });
+            }, 5);
+            return new Promise(() => {});
+          }
+          return {};
+        };
+        const keyRes = yield* cdp.dispatchKey(35, "Enter", [], scope);
+        expect(keyRes.dialog).toEqual({ type: "alert", message: "Enter alert!" });
+        emitEvent(35, "Page.javascriptDialogClosed", {});
       }).pipe(Effect.provide(CdpToolsLive)),
     );
   });

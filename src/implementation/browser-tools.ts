@@ -56,7 +56,8 @@ interface SnapshotNode {
 
 interface SnapshotCacheEntry {
   readonly url: string;
-  readonly nodes: readonly SnapshotNode[];
+  readonly snapshotId: number;
+  readonly nodes: readonly (SnapshotNode & { readonly frameNodeIndex?: number | undefined })[];
 }
 
 function isRestrictedUrl(url = ""): boolean {
@@ -90,6 +91,7 @@ export const BrowserToolsLive = Layer.effect(
     const cdpTools = yield* CdpTools;
     const storageLayer = Layer.succeed(ChromeStorage, storage);
     const snapshotHandles = new Map<number, SnapshotCacheEntry>();
+    let nextSnapshotId = 1;
     let lastToolCaptureAt = 0;
 
     const normalizeScriptResult = (raw: unknown): Record<string, unknown> => {
@@ -127,7 +129,7 @@ export const BrowserToolsLive = Layer.effect(
           error: `Snapshot nodeIndex ${nodeIndex} is out of range (snapshot has ${cached.nodes.length} nodes)`,
         };
       }
-      return { ok: true as const, handle: cached.nodes[nodeIndex]! };
+      return { ok: true as const, handle: cached.nodes[nodeIndex]!, snapshotId: cached.snapshotId };
     };
 
     const openDialogFailure = (tabId: number | null | undefined) => {
@@ -136,9 +138,21 @@ export const BrowserToolsLive = Layer.effect(
       if (!dialog) return null;
       return {
         ok: false as const,
+        dialogOpen: true as const,
+        dialog,
         error: `A JavaScript ${dialog.type ? `${dialog.type} ` : ""}dialog is open${dialog.message ? ` ("${dialog.message}")` : ""}; call dialog.handle first.`,
       };
     };
+
+    const dialogOpenedResult = (
+      action: string,
+      dialog: { readonly type?: string | undefined; readonly message: string },
+    ) => ({
+      ok: true as const,
+      dialogOpen: true as const,
+      dialog,
+      note: `${action} opened a JavaScript ${dialog.type ? `${dialog.type} ` : ""}dialog${dialog.message ? ` ("${dialog.message}")` : ""}; call dialog.handle next.`,
+    });
 
     const tryCdpScope = (tab: chrome.tabs.Tab, tool: string) =>
       Effect.gen(function* () {
@@ -380,6 +394,13 @@ export const BrowserToolsLive = Layer.effect(
         ({ tracker }) =>
           Effect.gen(function* () {
             const value = yield* action;
+            if (
+              value &&
+              typeof value === "object" &&
+              (value as { dialogOpen?: unknown }).dialogOpen === true
+            ) {
+              return { value, navigated: false };
+            }
             const commitBy = (yield* Clock.currentTimeMillis) + NAV_COMMIT_MS;
             while (!tracker.started && (yield* Clock.currentTimeMillis) < commitBy) {
               yield* delay(20);
@@ -441,6 +462,7 @@ export const BrowserToolsLive = Layer.effect(
           accessState.settings.knownExecutorUrls,
         );
         const maxNodes = Math.min(1000, Math.max(1, Number(options.maxNodes) || 200));
+        const snapshotId = options.remember === false ? 0 : nextSnapshotId++;
         const frames = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
@@ -449,6 +471,7 @@ export const BrowserToolsLive = Layer.effect(
                 {
                   max: maxNodes,
                   includeHidden: Boolean(options.includeHidden),
+                  snapshotId,
                   blocked,
                   allowedHosts: frameAllowedHosts,
                 },
@@ -456,6 +479,7 @@ export const BrowserToolsLive = Layer.effect(
               func: (opts: {
                 max: number;
                 includeHidden: boolean;
+                snapshotId: number;
                 blocked: readonly BlockedOriginDescriptor[];
                 allowedHosts: readonly string[];
               }) => {
@@ -498,6 +522,7 @@ export const BrowserToolsLive = Layer.effect(
                 }
                 const max = opts.max;
                 const nodes: SnapshotNode[] = [];
+                const capturedRefs: Array<WeakRef<Element> | Element> = [];
                 let truncated = false;
                 const SKIP_TAGS = new Set([
                   "script",
@@ -819,6 +844,9 @@ export const BrowserToolsLive = Layer.effect(
                           x: Math.round(r.x + r.width / 2),
                           y: Math.round(r.y + r.height / 2),
                         });
+                        if (opts.snapshotId > 0) {
+                          capturedRefs.push(typeof WeakRef === "function" ? new WeakRef(el) : el);
+                        }
                       }
                     }
                   }
@@ -828,6 +856,19 @@ export const BrowserToolsLive = Layer.effect(
                   }
                 };
                 walk(document.body, 0);
+                if (opts.snapshotId > 0) {
+                  const g = globalThis as unknown as {
+                    __executorSnapshots?: Map<number, Array<WeakRef<Element> | Element>>;
+                  };
+                  const store = g.__executorSnapshots ?? new Map();
+                  store.set(opts.snapshotId, capturedRefs);
+                  while (store.size > 8) {
+                    const oldest = store.keys().next().value;
+                    if (oldest === undefined) break;
+                    store.delete(oldest);
+                  }
+                  g.__executorSnapshots = store;
+                }
                 return {
                   url: location.href,
                   title: document.title,
@@ -851,29 +892,33 @@ export const BrowserToolsLive = Layer.effect(
           | undefined;
         let truncated = false;
         let totalNodes = 0;
-        const allNodes: SnapshotNode[] = frames.flatMap((frame) => {
-          const frameResult = frame.result as
-            | { nodes?: SnapshotNode[]; totalNodes?: number; truncated?: boolean }
-            | undefined;
-          if (frameResult?.truncated) truncated = true;
-          const frameNodes = frameResult?.nodes ?? [];
-          totalNodes +=
-            typeof frameResult?.totalNodes === "number"
-              ? frameResult.totalNodes
-              : frameNodes.length;
-          return frameNodes.map((node) => ({
-            ...node,
-            i: 0,
-            index: 0,
-            frameId: frame.frameId,
-          }));
-        });
+        const allNodes: Array<SnapshotNode & { frameNodeIndex?: number }> = frames.flatMap(
+          (frame) => {
+            const frameResult = frame.result as
+              | { nodes?: SnapshotNode[]; totalNodes?: number; truncated?: boolean }
+              | undefined;
+            if (frameResult?.truncated) truncated = true;
+            const frameNodes = frameResult?.nodes ?? [];
+            totalNodes +=
+              typeof frameResult?.totalNodes === "number"
+                ? frameResult.totalNodes
+                : frameNodes.length;
+            return frameNodes.map((node, frameNodeIndex) => ({
+              ...node,
+              i: 0,
+              index: 0,
+              frameId: frame.frameId,
+              frameNodeIndex,
+            }));
+          },
+        );
         if (allNodes.length > maxNodes) truncated = true;
-        const nodes: SnapshotNode[] = allNodes.slice(0, maxNodes);
-        nodes.forEach((node, index) => {
+        const sliced = allNodes.slice(0, maxNodes);
+        sliced.forEach((node, index) => {
           node.i = index;
           node.index = index;
         });
+        const nodes: SnapshotNode[] = sliced.map(({ frameNodeIndex: _fni, ...pub }) => pub);
         const result = {
           url: top?.url || tab.url || "",
           title: top?.title || tab.title || "",
@@ -882,7 +927,7 @@ export const BrowserToolsLive = Layer.effect(
           truncated,
         };
         if (result.url && options.remember !== false) {
-          rememberSnapshot(tab.id, { url: result.url, nodes: result.nodes });
+          rememberSnapshot(tab.id, { url: result.url, snapshotId, nodes: sliced });
         }
         return {
           ok: true,
@@ -904,6 +949,8 @@ export const BrowserToolsLive = Layer.effect(
         let x = typeof args.x === "number" ? args.x : undefined;
         let y = typeof args.y === "number" ? args.y : undefined;
         let frameId = typeof args.frameId === "number" ? args.frameId : undefined;
+        let snapshotId: number | undefined;
+        let frameNodeIndex: number | undefined;
         const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
 
         if ((x != null) !== (y != null)) {
@@ -920,6 +967,8 @@ export const BrowserToolsLive = Layer.effect(
           x = resolved.handle.x;
           y = resolved.handle.y;
           frameId = resolved.handle.frameId;
+          snapshotId = resolved.snapshotId;
+          frameNodeIndex = resolved.handle.frameNodeIndex;
         }
 
         const clickAccess = yield* getAccessState;
@@ -932,219 +981,254 @@ export const BrowserToolsLive = Layer.effect(
           clickAccess.settings.executorUrl,
           clickAccess.settings.knownExecutorUrls,
         );
+        const clickCdpScope = yield* tryCdpScope(tab, "click");
         const cdpScope =
-          tab.active !== false && (frameId == null || frameId === 0)
-            ? yield* tryCdpScope(tab, "click")
-            : null;
+          tab.active !== false && (frameId == null || frameId === 0) ? clickCdpScope : null;
+        if (clickCdpScope !== null && cdpScope === null) {
+          yield* cdpTools.ensureAttached(tab.id, clickCdpScope).pipe(Effect.ignore);
+        }
         const runClick = Effect.gen(function* () {
-          const execResults = yield* Effect.tryPromise({
-            try: () =>
-              chrome.scripting.executeScript({
-                target:
-                  frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
-                args: [
-                  {
-                    x,
-                    y,
-                    selector,
-                    useCdp: cdpScope !== null,
-                    blocked: clickBlocked,
-                    allowedHosts: clickAllowedHosts,
-                  },
-                ],
-                func: (opts: {
-                  x?: number | undefined;
-                  y?: number | undefined;
-                  selector?: string | undefined;
-                  useCdp: boolean;
-                  blocked: readonly BlockedOriginDescriptor[];
-                  allowedHosts: readonly string[];
-                }) => {
-                  try {
-                    const parsed = new URL(location.href);
-                    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          const raced = yield* cdpTools.raceDialog(tab.id!, () =>
+            chrome.scripting.executeScript({
+              target:
+                frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
+              args: [
+                {
+                  x,
+                  y,
+                  selector,
+                  snapshotId,
+                  frameNodeIndex,
+                  useCdp: cdpScope !== null,
+                  blocked: clickBlocked,
+                  allowedHosts: clickAllowedHosts,
+                },
+              ],
+              func: (opts: {
+                x?: number | undefined;
+                y?: number | undefined;
+                selector?: string | undefined;
+                snapshotId?: number | undefined;
+                frameNodeIndex?: number | undefined;
+                useCdp: boolean;
+                blocked: readonly BlockedOriginDescriptor[];
+                allowedHosts: readonly string[];
+              }) => {
+                try {
+                  const parsed = new URL(location.href);
+                  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                    return {
+                      ok: false,
+                      error: "Cannot run browser tools in a restricted frame.",
+                    };
+                  }
+                  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  if (
+                    host === "chromewebstore.google.com" ||
+                    (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                  ) {
+                    return {
+                      ok: false,
+                      error: "Cannot run browser tools in a restricted frame.",
+                    };
+                  }
+                  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                  const loopback =
+                    host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host === "0.0.0.0" ||
+                    host === "::1" ||
+                    host === "[::1]" ||
+                    host === "::ffff:127.0.0.1" ||
+                    host === "[::ffff:127.0.0.1]" ||
+                    host === "::ffff:7f00:1" ||
+                    host === "[::ffff:7f00:1]" ||
+                    /^127(?:\.\d{1,3}){3}$/.test(host);
+                  for (const item of opts.blocked) {
+                    if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                    if (host === item.host || (loopback && item.loopback)) {
                       return {
                         ok: false,
                         error: "Cannot run browser tools in a restricted frame.",
                       };
                     }
-                    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-                    if (
-                      host === "chromewebstore.google.com" ||
-                      (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
-                    ) {
-                      return {
-                        ok: false,
-                        error: "Cannot run browser tools in a restricted frame.",
-                      };
-                    }
-                    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-                    const loopback =
-                      host === "localhost" ||
-                      host.endsWith(".localhost") ||
-                      host === "0.0.0.0" ||
-                      host === "::1" ||
-                      host === "[::1]" ||
-                      host === "::ffff:127.0.0.1" ||
-                      host === "[::ffff:127.0.0.1]" ||
-                      host === "::ffff:7f00:1" ||
-                      host === "[::ffff:7f00:1]" ||
-                      /^127(?:\.\d{1,3}){3}$/.test(host);
-                    for (const item of opts.blocked) {
-                      if (parsed.protocol !== item.protocol || port !== item.port) continue;
-                      if (host === item.host || (loopback && item.loopback)) {
+                  }
+                  if (
+                    opts.allowedHosts.length > 0 &&
+                    !opts.allowedHosts.some(
+                      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                    )
+                  ) {
+                    return {
+                      ok: false,
+                      error: "Frame host is outside the configured allowlist.",
+                    };
+                  }
+                } catch {
+                  return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                }
+                try {
+                  let el: Element | null = null;
+                  if (opts.snapshotId != null && opts.frameNodeIndex != null) {
+                    const store = (
+                      globalThis as unknown as {
+                        __executorSnapshots?: Map<number, Array<WeakRef<Element> | Element>>;
+                      }
+                    ).__executorSnapshots;
+                    const list = store?.get(opts.snapshotId);
+                    if (list) {
+                      const raw = list[opts.frameNodeIndex];
+                      const refEl =
+                        raw && typeof (raw as WeakRef<Element>).deref === "function"
+                          ? (raw as WeakRef<Element>).deref()
+                          : (raw as Element | undefined);
+                      if (!refEl || !refEl.isConnected) {
                         return {
                           ok: false,
-                          error: "Cannot run browser tools in a restricted frame.",
+                          error: "Snapshot element was removed from the DOM; take a new snapshot",
+                        };
+                      }
+                      el = refEl;
+                    }
+                  }
+                  if (!el && opts.selector) el = document.querySelector(opts.selector);
+                  if (!el && opts.x != null && opts.y != null) {
+                    el = document.elementFromPoint(opts.x, opts.y);
+                  }
+                  if (!el) return { ok: false, error: "Element not found" };
+                  const htmlEl = el as HTMLElement;
+                  htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                  const clientRects =
+                    typeof el.getClientRects === "function"
+                      ? Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
+                      : [];
+                  const boundingRect =
+                    typeof el.getBoundingClientRect === "function"
+                      ? el.getBoundingClientRect()
+                      : null;
+                  const rects =
+                    clientRects.length > 0
+                      ? clientRects
+                      : boundingRect && boundingRect.width > 0 && boundingRect.height > 0
+                        ? [boundingRect]
+                        : [];
+                  let cx =
+                    !opts.selector && opts.x != null
+                      ? opts.x
+                      : rects[0]
+                        ? Math.round(rects[0].x + rects[0].width / 2)
+                        : (opts.x ?? 0);
+                  let cy =
+                    !opts.selector && opts.y != null
+                      ? opts.y
+                      : rects[0]
+                        ? Math.round(rects[0].y + rects[0].height / 2)
+                        : (opts.y ?? 0);
+                  if (opts.selector && typeof document.elementFromPoint === "function") {
+                    const hitsTarget = (hit: Element | null): boolean => {
+                      if (!hit) return false;
+                      if (hit === el || el.contains(hit)) return true;
+                      const hitLabel = hit as HTMLLabelElement;
+                      if (hitLabel.control === el) return true;
+                      const elLabel = el as HTMLLabelElement;
+                      if (elLabel.control === hit) return true;
+                      return false;
+                    };
+                    let matchedPoint: { readonly x: number; readonly y: number } | null = null;
+                    let obscurer: Element | null = null;
+                    for (const r of rects) {
+                      const px = Math.round(r.x + r.width / 2);
+                      const py = Math.round(r.y + r.height / 2);
+                      const hit = document.elementFromPoint(px, py);
+                      if (hitsTarget(hit)) {
+                        matchedPoint = { x: px, y: py };
+                        break;
+                      }
+                      if (hit && !obscurer) obscurer = hit;
+                    }
+                    if (matchedPoint) {
+                      cx = matchedPoint.x;
+                      cy = matchedPoint.y;
+                    } else if (opts.useCdp) {
+                      if (rects.length === 0) {
+                        return {
+                          ok: false,
+                          error: "Element is not visible (zero bounding box)",
+                        };
+                      }
+                      if (obscurer) {
+                        const obsTag = obscurer.tagName.toLowerCase();
+                        const obsId = obscurer.id ? `#${obscurer.id}` : "";
+                        return {
+                          ok: false,
+                          error: `Element is obscured at click point by <${obsTag}${obsId}>`,
                         };
                       }
                     }
-                    if (
-                      opts.allowedHosts.length > 0 &&
-                      !opts.allowedHosts.some(
-                        (allowed) => host === allowed || host.endsWith(`.${allowed}`),
-                      )
-                    ) {
-                      return {
-                        ok: false,
-                        error: "Frame host is outside the configured allowlist.",
-                      };
-                    }
-                  } catch {
-                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
                   }
-                  try {
-                    let el: Element | null = null;
-                    if (opts.selector) el = document.querySelector(opts.selector);
-                    if (!el && opts.x != null && opts.y != null) {
-                      el = document.elementFromPoint(opts.x, opts.y);
-                    }
-                    if (!el) return { ok: false, error: "Element not found" };
-                    const htmlEl = el as HTMLElement;
-                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                    const clientRects =
-                      typeof el.getClientRects === "function"
-                        ? Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
-                        : [];
-                    const boundingRect =
-                      typeof el.getBoundingClientRect === "function"
-                        ? el.getBoundingClientRect()
-                        : null;
-                    const rects =
-                      clientRects.length > 0
-                        ? clientRects
-                        : boundingRect && boundingRect.width > 0 && boundingRect.height > 0
-                          ? [boundingRect]
-                          : [];
-                    let cx =
-                      !opts.selector && opts.x != null
-                        ? opts.x
-                        : rects[0]
-                          ? Math.round(rects[0].x + rects[0].width / 2)
-                          : (opts.x ?? 0);
-                    let cy =
-                      !opts.selector && opts.y != null
-                        ? opts.y
-                        : rects[0]
-                          ? Math.round(rects[0].y + rects[0].height / 2)
-                          : (opts.y ?? 0);
-                    if (opts.selector && typeof document.elementFromPoint === "function") {
-                      const hitsTarget = (hit: Element | null): boolean => {
-                        if (!hit) return false;
-                        if (hit === el || el.contains(hit)) return true;
-                        const hitLabel = hit as HTMLLabelElement;
-                        if (hitLabel.control === el) return true;
-                        const elLabel = el as HTMLLabelElement;
-                        if (elLabel.control === hit) return true;
-                        return false;
-                      };
-                      let matchedPoint: { readonly x: number; readonly y: number } | null = null;
-                      let obscurer: Element | null = null;
-                      for (const r of rects) {
-                        const px = Math.round(r.x + r.width / 2);
-                        const py = Math.round(r.y + r.height / 2);
-                        const hit = document.elementFromPoint(px, py);
-                        if (hitsTarget(hit)) {
-                          matchedPoint = { x: px, y: py };
-                          break;
-                        }
-                        if (hit && !obscurer) obscurer = hit;
-                      }
-                      if (matchedPoint) {
-                        cx = matchedPoint.x;
-                        cy = matchedPoint.y;
-                      } else if (opts.useCdp) {
-                        if (rects.length === 0) {
-                          return {
-                            ok: false,
-                            error: "Element is not visible (zero bounding box)",
-                          };
-                        }
-                        if (obscurer) {
-                          const obsTag = obscurer.tagName.toLowerCase();
-                          const obsId = obscurer.id ? `#${obscurer.id}` : "";
-                          return {
-                            ok: false,
-                            error: `Element is obscured at click point by <${obsTag}${obsId}>`,
-                          };
-                        }
-                      }
-                    }
-                    if (opts.useCdp) {
-                      return {
-                        ok: true,
-                        tag: el.tagName.toLowerCase(),
-                        text: (htmlEl.innerText || "").trim().slice(0, 80),
-                        cx,
-                        cy,
-                      };
-                    }
-                    htmlEl.focus?.();
-                    if (typeof htmlEl.dispatchEvent === "function") {
-                      const eventInit = {
-                        bubbles: true,
-                        cancelable: true,
-                        clientX: cx,
-                        clientY: cy,
-                      };
-                      if (typeof PointerEvent === "function") {
-                        htmlEl.dispatchEvent(new PointerEvent("pointerdown", eventInit));
-                      }
-                      if (typeof MouseEvent === "function") {
-                        htmlEl.dispatchEvent(new MouseEvent("mousedown", eventInit));
-                      }
-                      if (typeof PointerEvent === "function") {
-                        htmlEl.dispatchEvent(new PointerEvent("pointerup", eventInit));
-                      }
-                      if (typeof MouseEvent === "function") {
-                        htmlEl.dispatchEvent(new MouseEvent("mouseup", eventInit));
-                      }
-                    }
-                    htmlEl.click();
+                  if (opts.useCdp) {
                     return {
                       ok: true,
                       tag: el.tagName.toLowerCase(),
                       text: (htmlEl.innerText || "").trim().slice(0, 80),
-                    };
-                  } catch (error) {
-                    return {
-                      ok: false,
-                      error: error instanceof Error ? error.message : String(error),
+                      cx,
+                      cy,
                     };
                   }
-                },
-              }),
-            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-          });
-          const scriptResult = normalizeScriptResult(execResults[0]?.result);
+                  htmlEl.focus?.();
+                  if (typeof htmlEl.dispatchEvent === "function") {
+                    const eventInit = {
+                      bubbles: true,
+                      cancelable: true,
+                      clientX: cx,
+                      clientY: cy,
+                    };
+                    if (typeof PointerEvent === "function") {
+                      htmlEl.dispatchEvent(new PointerEvent("pointerdown", eventInit));
+                    }
+                    if (typeof MouseEvent === "function") {
+                      htmlEl.dispatchEvent(new MouseEvent("mousedown", eventInit));
+                    }
+                    if (typeof PointerEvent === "function") {
+                      htmlEl.dispatchEvent(new PointerEvent("pointerup", eventInit));
+                    }
+                    if (typeof MouseEvent === "function") {
+                      htmlEl.dispatchEvent(new MouseEvent("mouseup", eventInit));
+                    }
+                  }
+                  htmlEl.click();
+                  return {
+                    ok: true,
+                    tag: el.tagName.toLowerCase(),
+                    text: (htmlEl.innerText || "").trim().slice(0, 80),
+                  };
+                } catch (error) {
+                  return {
+                    ok: false,
+                    error: error instanceof Error ? error.message : String(error),
+                  };
+                }
+              },
+            }),
+          );
+          if (raced.kind === "dialog") {
+            return dialogOpenedResult("click", raced.dialog);
+          }
+          const scriptResult = normalizeScriptResult(raced.value[0]?.result);
           if (cdpScope !== null && scriptResult.ok === true) {
             const cx = Number(scriptResult.cx);
             const cy = Number(scriptResult.cy);
+            let openedDialog:
+              | { readonly type?: string | undefined; readonly message: string }
+              | undefined;
             if (Number.isFinite(cx) && Number.isFinite(cy)) {
-              yield* cdpTools.dispatchMouse(tab.id!, "click", cx, cy, cdpScope);
+              const mouseRes = yield* cdpTools.dispatchMouse(tab.id!, "click", cx, cy, cdpScope);
+              openedDialog = mouseRes.dialog;
             }
             const { cx: _cx, cy: _cy, ...clean } = scriptResult;
-            return clean;
+            return openedDialog
+              ? { ...clean, ...dialogOpenedResult("click", openedDialog) }
+              : clean;
           }
           return scriptResult;
         });
@@ -1169,12 +1253,16 @@ export const BrowserToolsLive = Layer.effect(
 
         let selector = typeof args.selector === "string" ? args.selector : undefined;
         let frameId = typeof args.frameId === "number" ? args.frameId : undefined;
+        let snapshotId: number | undefined;
+        let frameNodeIndex: number | undefined;
         const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
         if (!selector && nodeIndex != null) {
           const resolved = resolveSnapshotHandle(tab, nodeIndex);
           if (!resolved.ok) return resolved;
           selector = resolved.handle.selector;
           frameId = resolved.handle.frameId;
+          snapshotId = resolved.snapshotId;
+          frameNodeIndex = resolved.handle.frameNodeIndex;
         }
 
         const typeAccess = yield* getAccessState;
@@ -1189,8 +1277,14 @@ export const BrowserToolsLive = Layer.effect(
         );
 
         const shouldWatchNav = Boolean(args.submit);
-        const runTypeScript = Effect.tryPromise({
-          try: () =>
+        if (shouldWatchNav) {
+          const submitScope = yield* tryCdpScope(tab, "type");
+          if (submitScope !== null) {
+            yield* cdpTools.ensureAttached(tab.id, submitScope).pipe(Effect.ignore);
+          }
+        }
+        const runTypeScript = Effect.gen(function* () {
+          const raced = yield* cdpTools.raceDialog(tab.id!, () =>
             chrome.scripting.executeScript({
               target:
                 frameId == null ? { tabId: tab.id! } : { tabId: tab.id!, frameIds: [frameId] },
@@ -1198,6 +1292,8 @@ export const BrowserToolsLive = Layer.effect(
                 {
                   text: String(args.text),
                   selector,
+                  snapshotId,
+                  frameNodeIndex,
                   submit: Boolean(args.submit),
                   append: Boolean(args.append),
                   blocked: typeBlocked,
@@ -1207,6 +1303,8 @@ export const BrowserToolsLive = Layer.effect(
               func: (opts: {
                 text: string;
                 selector?: string | undefined;
+                snapshotId?: number | undefined;
+                frameNodeIndex?: number | undefined;
                 submit: boolean;
                 append: boolean;
                 blocked: readonly BlockedOriginDescriptor[];
@@ -1310,10 +1408,32 @@ export const BrowserToolsLive = Layer.effect(
                       (node as HTMLElement).isContentEditable === true,
                     );
                   let el: Element | null = null;
-                  if (opts.selector) {
+                  if (opts.snapshotId != null && opts.frameNodeIndex != null) {
+                    const store = (
+                      globalThis as unknown as {
+                        __executorSnapshots?: Map<number, Array<WeakRef<Element> | Element>>;
+                      }
+                    ).__executorSnapshots;
+                    const list = store?.get(opts.snapshotId);
+                    if (list) {
+                      const raw = list[opts.frameNodeIndex];
+                      const refEl =
+                        raw && typeof (raw as WeakRef<Element>).deref === "function"
+                          ? (raw as WeakRef<Element>).deref()
+                          : (raw as Element | undefined);
+                      if (!refEl || !refEl.isConnected) {
+                        return {
+                          ok: false,
+                          error: "Snapshot element was removed from the DOM; take a new snapshot",
+                        };
+                      }
+                      el = refEl;
+                    }
+                  }
+                  if (!el && opts.selector) {
                     el = document.querySelector(opts.selector);
                     if (!el) return { ok: false, error: `Element not found: ${opts.selector}` };
-                  } else {
+                  } else if (!el) {
                     const active = document.activeElement;
                     el = isEditable(active)
                       ? active
@@ -1333,9 +1453,17 @@ export const BrowserToolsLive = Layer.effect(
                     htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
                     htmlEl.dispatchEvent(new Event("change", { bubbles: true }));
                   } else {
-                    htmlEl.textContent = opts.append
-                      ? `${htmlEl.textContent ?? ""}${opts.text}`
-                      : opts.text;
+                    if (
+                      opts.append &&
+                      typeof htmlEl.appendChild === "function" &&
+                      typeof document.createTextNode === "function"
+                    ) {
+                      htmlEl.appendChild(document.createTextNode(opts.text));
+                    } else {
+                      htmlEl.textContent = opts.append
+                        ? `${htmlEl.textContent ?? ""}${opts.text}`
+                        : opts.text;
+                    }
                     htmlEl.dispatchEvent(new Event("input", { bubbles: true }));
                   }
                   if (opts.submit) {
@@ -1358,13 +1486,16 @@ export const BrowserToolsLive = Layer.effect(
                 }
               },
             }),
-          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+          );
+          if (raced.kind === "dialog") {
+            return dialogOpenedResult("type", raced.dialog);
+          }
+          return normalizeScriptResult(raced.value[0]?.result);
         });
-        const { value: execResults, navigated } = shouldWatchNav
+        const { value: scriptResult, navigated } = shouldWatchNav
           ? yield* withNavigationWatch(tab.id, runTypeScript)
           : { value: yield* runTypeScript, navigated: false };
         if (navigated) clearSnapshotHandle(tab.id);
-        const scriptResult = normalizeScriptResult(execResults[0]?.result);
         return {
           ...scriptResult,
           tabId: tab.id,
@@ -1425,6 +1556,13 @@ export const BrowserToolsLive = Layer.effect(
                     catch: () => null,
                   }).pipe(Effect.catch(() => Effect.succeed(null)))
                 : null;
+            if (typeof tab?.url === "string" && tab.url.startsWith("chrome-error://")) {
+              return {
+                ok: false as const,
+                error: `Navigation failed to load ${fallbackUrl} (browser error page)`,
+                code: TOOL_CODES.failed,
+              };
+            }
             const rawCandidates = [tab?.url, tab?.pendingUrl, fallbackUrl].filter(
               (candidate): candidate is string =>
                 typeof candidate === "string" && candidate.length > 0,
@@ -1691,6 +1829,13 @@ export const BrowserToolsLive = Layer.effect(
         if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
 
         if (action === "press") {
+          if (tab.active === false) {
+            return {
+              ok: false,
+              error:
+                "press requires the tab to be active; call tabs.activate first, or use type to edit a field in the background.",
+            };
+          }
           if (typeof args.key !== "string" || args.key.length === 0) {
             return { ok: false, error: "press requires a non-empty key" };
           }
@@ -1734,12 +1879,17 @@ export const BrowserToolsLive = Layer.effect(
         }
         if (
           action === "scroll" &&
+          args.selector == null &&
+          args.nodeIndex == null &&
           args.x == null &&
           args.y == null &&
           args.deltaX == null &&
           args.deltaY == null
         ) {
-          return { ok: false, error: "scroll requires x, y, deltaX, or deltaY" };
+          return {
+            ok: false,
+            error: "scroll requires selector, nodeIndex, x, y, deltaX, or deltaY",
+          };
         }
         if (
           (action === "hover" || action === "dblclick") &&
@@ -1755,6 +1905,8 @@ export const BrowserToolsLive = Layer.effect(
           target = {
             ...args,
             selector: resolved.handle.selector,
+            __snapshotId: resolved.snapshotId,
+            __frameNodeIndex: resolved.handle.frameNodeIndex,
             ...(action === "scroll" ? {} : { x: resolved.handle.x, y: resolved.handle.y }),
             ...(resolved.handle.frameId != null ? { frameId: resolved.handle.frameId } : {}),
           };
@@ -1795,382 +1947,433 @@ export const BrowserToolsLive = Layer.effect(
             : null;
         const shouldWatchNav = action === "press" || action === "dblclick";
         const runScript = Effect.gen(function* () {
-          const execResults = yield* Effect.tryPromise({
-            try: () =>
-              chrome.scripting.executeScript({
-                target: scriptTarget,
-                args: [
-                  action,
-                  { ...target, __useCdp: cdpScope !== null },
-                  actionBlocked,
-                  actionAllowedHosts,
-                ],
-                func: (
-                  kind: string,
-                  opts: Record<string, unknown>,
-                  blocked: readonly BlockedOriginDescriptor[],
-                  allowedHosts: readonly string[],
-                ) => {
-                  try {
-                    const parsed = new URL(location.href);
-                    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-                      return {
-                        ok: false,
-                        error: "Cannot run browser tools in a restricted frame.",
-                      };
-                    }
-                    const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-                    if (
-                      host === "chromewebstore.google.com" ||
-                      (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
-                    ) {
-                      return {
-                        ok: false,
-                        error: "Cannot run browser tools in a restricted frame.",
-                      };
-                    }
-                    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-                    const loopback =
-                      host === "localhost" ||
-                      host.endsWith(".localhost") ||
-                      host === "0.0.0.0" ||
-                      host === "::1" ||
-                      host === "[::1]" ||
-                      host === "::ffff:127.0.0.1" ||
-                      host === "[::ffff:127.0.0.1]" ||
-                      host === "::ffff:7f00:1" ||
-                      host === "[::ffff:7f00:1]" ||
-                      /^127(?:\.\d{1,3}){3}$/.test(host);
-                    for (const item of blocked) {
-                      if (parsed.protocol !== item.protocol || port !== item.port) continue;
-                      if (host === item.host || (loopback && item.loopback)) {
-                        return {
-                          ok: false,
-                          error: "Cannot run browser tools in a restricted frame.",
-                        };
-                      }
-                    }
-                    if (
-                      allowedHosts.length > 0 &&
-                      !allowedHosts.some(
-                        (allowed) => host === allowed || host.endsWith(`.${allowed}`),
-                      )
-                    ) {
-                      return {
-                        ok: false,
-                        error: "Frame host is outside the configured allowlist.",
-                      };
-                    }
-                  } catch {
-                    return { ok: false, error: "Cannot run browser tools in a restricted frame." };
-                  }
-                  try {
-                    const useCdp = opts.__useCdp === true;
-                    const hasExplicitSelector =
-                      typeof opts.selector === "string" && opts.selector.trim().length > 0;
-                    let el: Element | null = hasExplicitSelector
-                      ? document.querySelector(opts.selector as string)
-                      : null;
-                    if (hasExplicitSelector && !el) {
-                      return { ok: false, error: "Element not found" };
-                    }
-                    if (
-                      !el &&
-                      kind !== "scroll" &&
-                      typeof opts.x === "number" &&
-                      typeof opts.y === "number"
-                    ) {
-                      el = document.elementFromPoint(opts.x, opts.y);
-                    }
-                    if (!el && !["press", "scroll"].includes(kind)) {
-                      return { ok: false, error: "Element not found" };
-                    }
-                    const htmlEl = el as HTMLElement | null;
-                    if (kind === "focus") htmlEl?.focus();
-                    if (kind === "hover" && htmlEl) {
-                      htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                      const rect =
-                        typeof htmlEl.getBoundingClientRect === "function"
-                          ? htmlEl.getBoundingClientRect()
-                          : null;
-                      const cx =
-                        rect && rect.width > 0
-                          ? Math.round(rect.x + rect.width / 2)
-                          : Number(opts.x) || 0;
-                      const cy =
-                        rect && rect.height > 0
-                          ? Math.round(rect.y + rect.height / 2)
-                          : Number(opts.y) || 0;
-                      if (useCdp) return { ok: true, tag: htmlEl.tagName.toLowerCase(), cx, cy };
-                      for (const type of [
-                        "pointerover",
-                        "mouseover",
-                        "pointerenter",
-                        "mouseenter",
-                      ]) {
-                        htmlEl.dispatchEvent(
-                          new MouseEvent(type, {
-                            bubbles: true,
-                            clientX: cx,
-                            clientY: cy,
-                          }),
-                        );
-                      }
-                    }
-                    if (kind === "dblclick" && htmlEl) {
-                      htmlEl.scrollIntoView({ block: "center", inline: "center" });
-                      const rect =
-                        typeof htmlEl.getBoundingClientRect === "function"
-                          ? htmlEl.getBoundingClientRect()
-                          : null;
-                      const cx =
-                        rect && rect.width > 0
-                          ? Math.round(rect.x + rect.width / 2)
-                          : Number(opts.x) || 0;
-                      const cy =
-                        rect && rect.height > 0
-                          ? Math.round(rect.y + rect.height / 2)
-                          : Number(opts.y) || 0;
-                      if (useCdp) return { ok: true, tag: htmlEl.tagName.toLowerCase(), cx, cy };
-                      htmlEl.dispatchEvent(
-                        new MouseEvent("dblclick", { bubbles: true, detail: 2 }),
-                      );
-                    }
-                    if (kind === "press") {
-                      if (useCdp) {
-                        if (htmlEl) {
-                          const wasFocused = document.activeElement === htmlEl;
-                          htmlEl.focus?.();
-                          if (
-                            !wasFocused &&
-                            (htmlEl instanceof HTMLInputElement ||
-                              htmlEl instanceof HTMLTextAreaElement) &&
-                            typeof htmlEl.setSelectionRange === "function"
-                          ) {
-                            try {
-                              const end = htmlEl.value.length;
-                              htmlEl.setSelectionRange(end, end);
-                            } catch {
-                              /* non-text input types do not support setSelectionRange */
-                            }
-                          }
-                        }
-                        return {
-                          ok: true,
-                          tag: (
-                            htmlEl ?? (document.activeElement as HTMLElement | null)
-                          )?.tagName?.toLowerCase(),
-                        };
-                      }
-                      const keyTarget =
-                        htmlEl ?? (document.activeElement as HTMLElement | null) ?? document.body;
-                      const modifiers = Array.isArray(opts.modifiers)
-                        ? (opts.modifiers as string[])
-                        : [];
-                      const key = String(opts.key ?? "");
-                      const init: KeyboardEventInit = {
-                        key,
-                        code: key,
-                        bubbles: true,
-                        cancelable: true,
-                        altKey: modifiers.includes("Alt"),
-                        ctrlKey: modifiers.includes("Control"),
-                        metaKey: modifiers.includes("Meta"),
-                        shiftKey: modifiers.includes("Shift"),
-                      };
-                      const allowed = keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
-                      keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
-                      if (
-                        key === "Enter" &&
-                        allowed !== false &&
-                        String(keyTarget.tagName || "").toUpperCase() !== "TEXTAREA"
-                      ) {
-                        keyTarget.closest?.("form")?.requestSubmit?.();
-                      }
-                    }
-                    if (kind === "select") {
-                      if (!(el instanceof HTMLSelectElement)) {
-                        return { ok: false, error: "Target is not a select" };
-                      }
-                      const requested = Array.isArray(opts.values)
-                        ? (opts.values as unknown[]).map((v) => String(v))
-                        : [];
-                      if (requested.length === 0 && !el.multiple) {
-                        return { ok: false, error: "select requires at least one value" };
-                      }
-                      if (!el.multiple && requested.length > 1) {
-                        return {
-                          ok: false,
-                          error: "Single-select only accepts one value",
-                        };
-                      }
-                      const options = Array.from(el.options);
-                      const matched = new Set<HTMLOptionElement>();
-                      for (const want of requested) {
-                        const found =
-                          options.find((opt) => opt.value === want) ??
-                          options.find((opt) => (opt.textContent || "").trim() === want);
-                        if (!found) {
-                          return { ok: false, error: `Option not found: ${want}` };
-                        }
-                        let isDisabled = found.disabled;
-                        if (!isDisabled && typeof found.closest === "function") {
-                          isDisabled = Boolean(found.closest("optgroup[disabled]"));
-                        }
-                        if (!isDisabled && typeof found.matches === "function") {
-                          try {
-                            isDisabled = found.matches(":disabled");
-                          } catch {
-                            /* ignore selector mock errors */
-                          }
-                        }
-                        if (isDisabled) {
-                          return { ok: false, error: `Option is disabled: ${want}` };
-                        }
-                        matched.add(found);
-                      }
-                      for (const option of options) option.selected = matched.has(option);
-                      el.dispatchEvent(new Event("input", { bubbles: true }));
-                      el.dispatchEvent(new Event("change", { bubbles: true }));
-                      return {
-                        ok: true,
-                        tag: el.tagName.toLowerCase(),
-                        values: Array.from(el.selectedOptions, (opt) => opt.value),
-                      };
-                    }
-                    if (kind === "check") {
-                      if (
-                        !(el instanceof HTMLInputElement) ||
-                        !["checkbox", "radio"].includes(el.type)
-                      ) {
-                        return { ok: false, error: "Target is not a checkbox or radio" };
-                      }
-                      const desired = opts.checked === undefined ? true : Boolean(opts.checked);
-                      if (el.type === "radio" && !desired && el.checked) {
-                        return {
-                          ok: false,
-                          error:
-                            "Radio buttons cannot be unchecked directly; select a different radio option instead.",
-                          checked: true,
-                        };
-                      }
-                      if (el.checked !== desired) el.click();
-                      return {
-                        ok: true,
-                        tag: el.tagName.toLowerCase(),
-                        checked: Boolean(el.checked),
-                      };
-                    }
-                    if (kind === "scroll") {
-                      const scroller = el ?? document.scrollingElement;
-                      if (scroller) {
-                        if (opts.x != null || opts.y != null) {
-                          scroller.scrollTo({
-                            left: opts.x != null ? Number(opts.x) || 0 : scroller.scrollLeft || 0,
-                            top: opts.y != null ? Number(opts.y) || 0 : scroller.scrollTop || 0,
-                            behavior: "instant",
-                          });
-                        } else {
-                          scroller.scrollBy({
-                            left: Number(opts.deltaX) || 0,
-                            top: Number(opts.deltaY) || 0,
-                            behavior: "instant",
-                          });
-                        }
-                      }
-                      return {
-                        ok: true,
-                        tag: scroller?.tagName?.toLowerCase(),
-                        scrollLeft: scroller?.scrollLeft ?? 0,
-                        scrollTop: scroller?.scrollTop ?? 0,
-                        scrollWidth: scroller?.scrollWidth ?? 0,
-                        scrollHeight: scroller?.scrollHeight ?? 0,
-                      };
-                    }
-                    if (kind === "upload") {
-                      if (!(el instanceof HTMLInputElement) || el.type !== "file") {
-                        return { ok: false, error: "Target is not a file input" };
-                      }
-                      const files = Array.isArray(opts.files)
-                        ? (opts.files as Array<{
-                            name: string;
-                            dataBase64: string;
-                            mimeType?: string;
-                          }>)
-                        : [];
-                      if (!el.multiple && files.length > 1) {
-                        return {
-                          ok: false,
-                          error: "File input does not accept multiple files",
-                        };
-                      }
-                      const inferMime = (filename: string): string => {
-                        const ext = filename.toLowerCase().split(".").pop() ?? "";
-                        const byExt: Record<string, string> = {
-                          txt: "text/plain",
-                          html: "text/html",
-                          htm: "text/html",
-                          css: "text/css",
-                          js: "text/javascript",
-                          mjs: "text/javascript",
-                          json: "application/json",
-                          csv: "text/csv",
-                          xml: "application/xml",
-                          pdf: "application/pdf",
-                          png: "image/png",
-                          jpg: "image/jpeg",
-                          jpeg: "image/jpeg",
-                          gif: "image/gif",
-                          webp: "image/webp",
-                          svg: "image/svg+xml",
-                          zip: "application/zip",
-                        };
-                        return byExt[ext] ?? "application/octet-stream";
-                      };
-                      const transfer = new DataTransfer();
-                      for (const item of files) {
-                        if (typeof item.name !== "string" || item.name.trim().length === 0) {
-                          return { ok: false, error: "Upload file requires a non-empty name" };
-                        }
-                        const raw = atob(item.dataBase64);
-                        const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
-                        transfer.items.add(
-                          new File([bytes], item.name, {
-                            type: item.mimeType?.trim() || inferMime(item.name),
-                          }),
-                        );
-                      }
-                      el.files = transfer.files;
-                      el.dispatchEvent(new Event("input", { bubbles: true }));
-                      el.dispatchEvent(new Event("change", { bubbles: true }));
-                    }
-                    return { ok: true, tag: el?.tagName?.toLowerCase() };
-                  } catch (error) {
+          const raced = yield* cdpTools.raceDialog(tab.id!, () =>
+            chrome.scripting.executeScript({
+              target: scriptTarget,
+              args: [
+                action,
+                { ...target, __useCdp: cdpScope !== null },
+                actionBlocked,
+                actionAllowedHosts,
+              ],
+              func: (
+                kind: string,
+                opts: Record<string, unknown>,
+                blocked: readonly BlockedOriginDescriptor[],
+                allowedHosts: readonly string[],
+              ) => {
+                try {
+                  const parsed = new URL(location.href);
+                  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
                     return {
                       ok: false,
-                      error: error instanceof Error ? error.message : String(error),
+                      error: "Cannot run browser tools in a restricted frame.",
                     };
                   }
-                },
-              }),
-            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-          });
-          const scriptResult = normalizeScriptResult(execResults[0]?.result);
+                  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+                  if (
+                    host === "chromewebstore.google.com" ||
+                    (host === "chrome.google.com" && parsed.pathname.startsWith("/webstore"))
+                  ) {
+                    return {
+                      ok: false,
+                      error: "Cannot run browser tools in a restricted frame.",
+                    };
+                  }
+                  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+                  const loopback =
+                    host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host === "0.0.0.0" ||
+                    host === "::1" ||
+                    host === "[::1]" ||
+                    host === "::ffff:127.0.0.1" ||
+                    host === "[::ffff:127.0.0.1]" ||
+                    host === "::ffff:7f00:1" ||
+                    host === "[::ffff:7f00:1]" ||
+                    /^127(?:\.\d{1,3}){3}$/.test(host);
+                  for (const item of blocked) {
+                    if (parsed.protocol !== item.protocol || port !== item.port) continue;
+                    if (host === item.host || (loopback && item.loopback)) {
+                      return {
+                        ok: false,
+                        error: "Cannot run browser tools in a restricted frame.",
+                      };
+                    }
+                  }
+                  if (
+                    allowedHosts.length > 0 &&
+                    !allowedHosts.some(
+                      (allowed) => host === allowed || host.endsWith(`.${allowed}`),
+                    )
+                  ) {
+                    return {
+                      ok: false,
+                      error: "Frame host is outside the configured allowlist.",
+                    };
+                  }
+                } catch {
+                  return { ok: false, error: "Cannot run browser tools in a restricted frame." };
+                }
+                try {
+                  const useCdp = opts.__useCdp === true;
+                  const hasExplicitSelector =
+                    typeof opts.selector === "string" && opts.selector.trim().length > 0;
+                  let el: Element | null = null;
+                  if (
+                    typeof opts.__snapshotId === "number" &&
+                    typeof opts.__frameNodeIndex === "number"
+                  ) {
+                    const store = (
+                      globalThis as unknown as {
+                        __executorSnapshots?: Map<number, Array<WeakRef<Element> | Element>>;
+                      }
+                    ).__executorSnapshots;
+                    const list = store?.get(opts.__snapshotId);
+                    if (list) {
+                      const raw = list[opts.__frameNodeIndex];
+                      const refEl =
+                        raw && typeof (raw as WeakRef<Element>).deref === "function"
+                          ? (raw as WeakRef<Element>).deref()
+                          : (raw as Element | undefined);
+                      if (!refEl || !refEl.isConnected) {
+                        return {
+                          ok: false,
+                          error: "Snapshot element was removed from the DOM; take a new snapshot",
+                        };
+                      }
+                      el = refEl;
+                    }
+                  }
+                  if (!el && hasExplicitSelector) {
+                    el = document.querySelector(opts.selector as string);
+                  }
+                  if (hasExplicitSelector && !el) {
+                    return { ok: false, error: "Element not found" };
+                  }
+                  if (
+                    !el &&
+                    kind !== "scroll" &&
+                    typeof opts.x === "number" &&
+                    typeof opts.y === "number"
+                  ) {
+                    el = document.elementFromPoint(opts.x, opts.y);
+                  }
+                  if (!el && !["press", "scroll"].includes(kind)) {
+                    return { ok: false, error: "Element not found" };
+                  }
+                  const htmlEl = el as HTMLElement | null;
+                  if (kind === "focus") htmlEl?.focus();
+                  if (kind === "hover" && htmlEl) {
+                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                    const rect =
+                      typeof htmlEl.getBoundingClientRect === "function"
+                        ? htmlEl.getBoundingClientRect()
+                        : null;
+                    const cx =
+                      rect && rect.width > 0
+                        ? Math.round(rect.x + rect.width / 2)
+                        : Number(opts.x) || 0;
+                    const cy =
+                      rect && rect.height > 0
+                        ? Math.round(rect.y + rect.height / 2)
+                        : Number(opts.y) || 0;
+                    if (useCdp) return { ok: true, tag: htmlEl.tagName.toLowerCase(), cx, cy };
+                    for (const type of ["pointerover", "mouseover", "pointerenter", "mouseenter"]) {
+                      htmlEl.dispatchEvent(
+                        new MouseEvent(type, {
+                          bubbles: true,
+                          clientX: cx,
+                          clientY: cy,
+                        }),
+                      );
+                    }
+                  }
+                  if (kind === "dblclick" && htmlEl) {
+                    htmlEl.scrollIntoView({ block: "center", inline: "center" });
+                    const rect =
+                      typeof htmlEl.getBoundingClientRect === "function"
+                        ? htmlEl.getBoundingClientRect()
+                        : null;
+                    const cx =
+                      rect && rect.width > 0
+                        ? Math.round(rect.x + rect.width / 2)
+                        : Number(opts.x) || 0;
+                    const cy =
+                      rect && rect.height > 0
+                        ? Math.round(rect.y + rect.height / 2)
+                        : Number(opts.y) || 0;
+                    if (useCdp) return { ok: true, tag: htmlEl.tagName.toLowerCase(), cx, cy };
+                    htmlEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+                  }
+                  if (kind === "press") {
+                    if (useCdp) {
+                      if (htmlEl) {
+                        const wasFocused = document.activeElement === htmlEl;
+                        htmlEl.focus?.();
+                        if (
+                          !wasFocused &&
+                          (htmlEl instanceof HTMLInputElement ||
+                            htmlEl instanceof HTMLTextAreaElement) &&
+                          typeof htmlEl.setSelectionRange === "function"
+                        ) {
+                          try {
+                            const end = htmlEl.value.length;
+                            htmlEl.setSelectionRange(end, end);
+                          } catch {
+                            /* non-text input types do not support setSelectionRange */
+                          }
+                        }
+                      }
+                      return {
+                        ok: true,
+                        tag: (
+                          htmlEl ?? (document.activeElement as HTMLElement | null)
+                        )?.tagName?.toLowerCase(),
+                      };
+                    }
+                    const keyTarget =
+                      htmlEl ?? (document.activeElement as HTMLElement | null) ?? document.body;
+                    const modifiers = Array.isArray(opts.modifiers)
+                      ? (opts.modifiers as string[])
+                      : [];
+                    const key = String(opts.key ?? "");
+                    const init: KeyboardEventInit = {
+                      key,
+                      code: key,
+                      bubbles: true,
+                      cancelable: true,
+                      altKey: modifiers.includes("Alt"),
+                      ctrlKey: modifiers.includes("Control"),
+                      metaKey: modifiers.includes("Meta"),
+                      shiftKey: modifiers.includes("Shift"),
+                    };
+                    const allowed = keyTarget.dispatchEvent(new KeyboardEvent("keydown", init));
+                    keyTarget.dispatchEvent(new KeyboardEvent("keyup", init));
+                    if (
+                      key === "Enter" &&
+                      allowed !== false &&
+                      String(keyTarget.tagName || "").toUpperCase() !== "TEXTAREA"
+                    ) {
+                      keyTarget.closest?.("form")?.requestSubmit?.();
+                    }
+                  }
+                  if (kind === "select") {
+                    if (!(el instanceof HTMLSelectElement)) {
+                      return { ok: false, error: "Target is not a select" };
+                    }
+                    const requested = Array.isArray(opts.values)
+                      ? (opts.values as unknown[]).map((v) => String(v))
+                      : [];
+                    if (requested.length === 0 && !el.multiple) {
+                      return { ok: false, error: "select requires at least one value" };
+                    }
+                    if (!el.multiple && requested.length > 1) {
+                      return {
+                        ok: false,
+                        error: "Single-select only accepts one value",
+                      };
+                    }
+                    const options = Array.from(el.options);
+                    const matched = new Set<HTMLOptionElement>();
+                    for (const want of requested) {
+                      const found =
+                        options.find((opt) => opt.value === want) ??
+                        options.find((opt) => (opt.textContent || "").trim() === want);
+                      if (!found) {
+                        return { ok: false, error: `Option not found: ${want}` };
+                      }
+                      let isDisabled = found.disabled;
+                      if (!isDisabled && typeof found.closest === "function") {
+                        isDisabled = Boolean(found.closest("optgroup[disabled]"));
+                      }
+                      if (!isDisabled && typeof found.matches === "function") {
+                        try {
+                          isDisabled = found.matches(":disabled");
+                        } catch {
+                          /* ignore selector mock errors */
+                        }
+                      }
+                      if (isDisabled) {
+                        return { ok: false, error: `Option is disabled: ${want}` };
+                      }
+                      matched.add(found);
+                    }
+                    for (const option of options) option.selected = matched.has(option);
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                    return {
+                      ok: true,
+                      tag: el.tagName.toLowerCase(),
+                      values: Array.from(el.selectedOptions, (opt) => opt.value),
+                    };
+                  }
+                  if (kind === "check") {
+                    if (
+                      !(el instanceof HTMLInputElement) ||
+                      !["checkbox", "radio"].includes(el.type)
+                    ) {
+                      return { ok: false, error: "Target is not a checkbox or radio" };
+                    }
+                    const desired = opts.checked === undefined ? true : Boolean(opts.checked);
+                    if (el.type === "radio" && !desired && el.checked) {
+                      return {
+                        ok: false,
+                        error:
+                          "Radio buttons cannot be unchecked directly; select a different radio option instead.",
+                        checked: true,
+                      };
+                    }
+                    if (el.checked !== desired) el.click();
+                    return {
+                      ok: true,
+                      tag: el.tagName.toLowerCase(),
+                      checked: Boolean(el.checked),
+                    };
+                  }
+                  if (kind === "scroll") {
+                    const hasOffsets =
+                      opts.x != null ||
+                      opts.y != null ||
+                      opts.deltaX != null ||
+                      opts.deltaY != null;
+                    if (el && !hasOffsets) {
+                      (el as HTMLElement).scrollIntoView?.({
+                        block: "center",
+                        inline: "center",
+                      });
+                    }
+                    const scroller = el ?? document.scrollingElement;
+                    if (scroller && hasOffsets) {
+                      if (opts.x != null || opts.y != null) {
+                        scroller.scrollTo({
+                          left: opts.x != null ? Number(opts.x) || 0 : scroller.scrollLeft || 0,
+                          top: opts.y != null ? Number(opts.y) || 0 : scroller.scrollTop || 0,
+                          behavior: "instant",
+                        });
+                      } else {
+                        scroller.scrollBy({
+                          left: Number(opts.deltaX) || 0,
+                          top: Number(opts.deltaY) || 0,
+                          behavior: "instant",
+                        });
+                      }
+                    }
+                    return {
+                      ok: true,
+                      tag: scroller?.tagName?.toLowerCase(),
+                      scrollLeft: scroller?.scrollLeft ?? 0,
+                      scrollTop: scroller?.scrollTop ?? 0,
+                      scrollWidth: scroller?.scrollWidth ?? 0,
+                      scrollHeight: scroller?.scrollHeight ?? 0,
+                    };
+                  }
+                  if (kind === "upload") {
+                    if (!(el instanceof HTMLInputElement) || el.type !== "file") {
+                      return { ok: false, error: "Target is not a file input" };
+                    }
+                    const files = Array.isArray(opts.files)
+                      ? (opts.files as Array<{
+                          name: string;
+                          dataBase64: string;
+                          mimeType?: string;
+                        }>)
+                      : [];
+                    if (!el.multiple && files.length > 1) {
+                      return {
+                        ok: false,
+                        error: "File input does not accept multiple files",
+                      };
+                    }
+                    const inferMime = (filename: string): string => {
+                      const ext = filename.toLowerCase().split(".").pop() ?? "";
+                      const byExt: Record<string, string> = {
+                        txt: "text/plain",
+                        html: "text/html",
+                        htm: "text/html",
+                        css: "text/css",
+                        js: "text/javascript",
+                        mjs: "text/javascript",
+                        json: "application/json",
+                        csv: "text/csv",
+                        xml: "application/xml",
+                        pdf: "application/pdf",
+                        png: "image/png",
+                        jpg: "image/jpeg",
+                        jpeg: "image/jpeg",
+                        gif: "image/gif",
+                        webp: "image/webp",
+                        svg: "image/svg+xml",
+                        zip: "application/zip",
+                      };
+                      return byExt[ext] ?? "application/octet-stream";
+                    };
+                    const transfer = new DataTransfer();
+                    for (const item of files) {
+                      if (typeof item.name !== "string" || item.name.trim().length === 0) {
+                        return { ok: false, error: "Upload file requires a non-empty name" };
+                      }
+                      if (/[\\/]/.test(item.name)) {
+                        return {
+                          ok: false,
+                          error: "Upload filename must not contain path separators",
+                        };
+                      }
+                      const raw = atob(item.dataBase64);
+                      const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+                      transfer.items.add(
+                        new File([bytes], item.name, {
+                          type: item.mimeType?.trim() || inferMime(item.name),
+                        }),
+                      );
+                    }
+                    el.files = transfer.files;
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                  }
+                  return { ok: true, tag: el?.tagName?.toLowerCase() };
+                } catch (error) {
+                  return {
+                    ok: false,
+                    error: error instanceof Error ? error.message : String(error),
+                  };
+                }
+              },
+            }),
+          );
+          if (raced.kind === "dialog") {
+            return dialogOpenedResult(action, raced.dialog);
+          }
+          const scriptResult = normalizeScriptResult(raced.value[0]?.result);
           if (cdpScope !== null && scriptResult.ok === true) {
             if (action === "hover" || action === "dblclick") {
               const cx = Number(scriptResult.cx);
               const cy = Number(scriptResult.cy);
+              let openedDialog:
+                | { readonly type?: string | undefined; readonly message: string }
+                | undefined;
               if (Number.isFinite(cx) && Number.isFinite(cy)) {
-                yield* cdpTools.dispatchMouse(tab.id!, action, cx, cy, cdpScope);
+                const mouseRes = yield* cdpTools.dispatchMouse(tab.id!, action, cx, cy, cdpScope);
+                openedDialog = mouseRes.dialog;
               }
               const { cx: _cx, cy: _cy, ...clean } = scriptResult;
-              return clean;
+              return openedDialog
+                ? { ...clean, ...dialogOpenedResult(action, openedDialog) }
+                : clean;
             }
             if (action === "press") {
               const modifiers = Array.isArray(args.modifiers)
                 ? (args.modifiers as unknown[]).map((m) => String(m))
                 : [];
-              yield* cdpTools.dispatchKey(tab.id!, String(args.key), modifiers, cdpScope);
+              const keyRes = yield* cdpTools.dispatchKey(
+                tab.id!,
+                String(args.key),
+                modifiers,
+                cdpScope,
+              );
+              if (keyRes.dialog) {
+                return { ...scriptResult, ...dialogOpenedResult("press", keyRes.dialog) };
+              }
             }
           }
           return scriptResult;
@@ -2554,9 +2757,25 @@ export const BrowserToolsLive = Layer.effect(
               ? yield* findElements(tab.id, {
                   ...args,
                   includeHidden: waitState === "gone",
-                })
+                }).pipe(
+                  Effect.catch((error) => {
+                    const msg = error instanceof Error ? error.message : String(error);
+                    if (
+                      /Frame with ID .* was removed|frame was removed|Receiving end does not exist|Execution context was destroyed|Cannot access contents of the page/i.test(
+                        msg,
+                      )
+                    ) {
+                      return Effect.succeed({ ok: true as const, matches: [], __transient: true });
+                    }
+                    return Effect.fail(error);
+                  }),
+                )
               : { ok: true, matches: [{}] };
           if (!found.ok) return found;
+          if ((found as { __transient?: boolean }).__transient) {
+            yield* delay(200);
+            continue;
+          }
           const matches = Array.isArray((found as { matches?: unknown }).matches)
             ? (found as { matches: unknown[] }).matches
             : [];
@@ -2639,10 +2858,18 @@ export const BrowserToolsLive = Layer.effect(
               code: ACCESS_CODES.outsideGroup,
             };
           }
+          const stripHash = (u: string | undefined): string => (u ?? "").split("#")[0] ?? "";
+          const sameDocHashOnly =
+            tool === "evaluate" &&
+            !evalNavigated &&
+            Boolean(tab.url && after.url) &&
+            stripHash(tab.url) === stripHash(after.url) &&
+            !after.pendingUrl &&
+            after.status !== "loading";
           const urlChanged =
             evalNavigated ||
-            Boolean(tab.url && after.url && after.url !== tab.url) ||
-            Boolean(after.pendingUrl && after.pendingUrl !== tab.url) ||
+            (!sameDocHashOnly && Boolean(tab.url && after.url && after.url !== tab.url)) ||
+            Boolean(after.pendingUrl && stripHash(after.pendingUrl) !== stripHash(tab.url)) ||
             (tool === "evaluate" && after.status === "loading" && tab.status !== "loading");
           if (urlChanged) {
             if (tool === "evaluate") {
