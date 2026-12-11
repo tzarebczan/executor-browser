@@ -63,6 +63,7 @@ function makeChannelLayer(
   options?: {
     readonly connector?: Layer.Layer<WebSocketConnector>;
     readonly onDetachAll?: () => void;
+    readonly onTool?: (name: string) => void;
   },
 ) {
   const storageLayer = makeMemoryStorageLayer(store);
@@ -84,7 +85,11 @@ function makeChannelLayer(
     clearSnapshots: () => Effect.void,
     hasAttachedTab: () => false,
     checkTabScope: () => Effect.succeed(true),
-    runBrowserTool: (tool) => Effect.succeed({ ok: true, tool, mode: "extension-reverse" }),
+    runBrowserTool: (tool) =>
+      Effect.sync(() => {
+        options?.onTool?.(tool);
+        return { ok: true, tool, mode: "extension-reverse" };
+      }),
   });
   return BrowserChannelLive.pipe(Layer.provideMerge(Layer.mergeAll(settings, tools)));
 }
@@ -155,6 +160,171 @@ describe("channel", () => {
 
           yield* channel.stop();
           expect(socket?.closed?.code).toBe(1000);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("finishes preceding socket jobs before rotating on the drain acknowledgement", async () => {
+    vi.useFakeTimers();
+    try {
+      const posted: string[] = [];
+      let finish!: () => void;
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        wsSettings(),
+        (url, init = {}) => {
+          if (url.endsWith("/session")) {
+            return Response.json({
+              sessionId: "bbs_ws",
+              wsPath: "/api/browser-bridge/session/bbs_ws/ws",
+              wsTicket: "test",
+              wsMaxAgeMs: 181_000,
+              wsDrain: true,
+            });
+          }
+          if (url.endsWith("/result")) {
+            const { jobId } = JSON.parse(String(init.body)) as { jobId: string };
+            posted.push(jobId);
+            return new Promise<Response>((resolve) => {
+              finish = () => resolve(Response.json({ ok: true }));
+            });
+          }
+          return Response.json({});
+        },
+        { connector: connector.layer },
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          yield* channel.start();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_010));
+          const socket = connector.sockets[0]!;
+          expect((yield* channel.getStatus()).transport).toBe("websocket");
+          expect(socket.sent).toContain(JSON.stringify({ type: "drain" }));
+          expect(socket.closed).toBeNull();
+          socket.handlers.onMessage(
+            JSON.stringify({ type: "job", job: { id: "last", tool: "ping" } }),
+          );
+          socket.handlers.onMessage(JSON.stringify({ type: "drained" }));
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(20));
+          expect(posted).toEqual(["last"]);
+          expect(socket.closed).toBeNull();
+          finish();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(20));
+          expect(socket.closed?.reason).toBe("refresh");
+          expect(connector.sockets).toHaveLength(2);
+          expect(posted).toEqual(["last"]);
+          yield* channel.stop();
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("finishes a legacy server's follow-up push during refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const posted: string[] = [];
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        wsSettings(),
+        (url, init = {}) => {
+          if (url.endsWith("/session"))
+            return Response.json({
+              sessionId: "bbs_legacy",
+              wsPath: "/api/browser-bridge/session/bbs_legacy/ws",
+              wsTicket: "test",
+              wsMaxAgeMs: 181_000,
+            });
+          if (url.endsWith("/result")) {
+            posted.push(JSON.parse(String(init.body)).jobId);
+            if (posted.length === 1)
+              return new Promise<Response>((resolve) => {
+                setTimeout(() => {
+                  connector.sockets[0]!.handlers.onMessage(
+                    JSON.stringify({ type: "job", job: { id: "follow-up", tool: "ping" } }),
+                  );
+                  resolve(Response.json({ ok: true }));
+                }, 11_000);
+              });
+          }
+          return Response.json({});
+        },
+        { connector: connector.layer },
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          yield* channel.start();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_010));
+          const socket = connector.sockets[0]!;
+          expect(socket.sent).not.toContain(JSON.stringify({ type: "drain" }));
+          socket.handlers.onMessage(
+            JSON.stringify({ type: "job", job: { id: "legacy", tool: "ping" } }),
+          );
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(12_000));
+          expect(posted).toEqual(["legacy", "follow-up"]);
+          expect(socket.closed?.reason).toBe("refresh");
+          yield* channel.stop();
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("publishes stopped access even when a socket is idle after session.stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const store: Record<string, unknown> = {
+        settings: { ...wsSettings().settings, cdpMode: "session" },
+        browserControlSession: {
+          id: "timed",
+          mode: "limited",
+          actor: "User",
+          startedAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          executorOrigin: "https://exec.example:4400",
+        },
+      };
+      const updates: boolean[] = [];
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        store,
+        (url, init = {}) => {
+          if (url.endsWith("/session")) return wsSessionResponse("bbs_ws");
+          if (init.method === "PATCH") {
+            const { capabilities } = JSON.parse(String(init.body)) as {
+              capabilities: { access: { sessionActive: boolean } };
+            };
+            updates.push(capabilities.access.sessionActive);
+          }
+          return Response.json({});
+        },
+        {
+          connector: connector.layer,
+          onTool: (name) => {
+            if (name === "session.stop") delete store.browserControlSession;
+          },
+        },
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          yield* channel.start();
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(20));
+          connector.sockets[0]!.handlers.onMessage(
+            JSON.stringify({ type: "job", job: { id: "stop", tool: "session.stop" } }),
+          );
+          yield* Effect.promise(() => vi.advanceTimersByTimeAsync(50));
+          expect(updates).toEqual([false]);
+          yield* channel.refreshAdvertisedAccess();
+          expect(updates).toEqual([false]);
+          yield* channel.stop();
         }).pipe(Effect.provide(layer)),
       );
     } finally {

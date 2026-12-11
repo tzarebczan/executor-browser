@@ -39,7 +39,7 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **Push WebSockets on Cloud, long-poll everywhere else.** Uses hibernatable WebSockets (with short-lived single-use tickets, 20s keepalive pings, and proactive drain rotation) when the host advertises WebSocket support on Executor Cloud, with automatic fallback to authenticated HTTPS long-poll on local, self-host, or restricted networks.
 - **One status screen, always live.** Shows the connection name, live status, active agent call, and current tab group status (`Add current tab to Executor` or `Current tab is in Executor` with one-click `Remove`, disabled on Chrome internal and Executor tabs), updating automatically on storage, tab, and focus changes.
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`) right under the setting you toggle, or leave either setting always on (with a warning if both are always on).
-- **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, foreground `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` race JavaScript dialogs so modal `alert`/`confirm`/`prompt` boxes never wedge the session.
+- **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, active top-frame `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` report JavaScript dialogs so the agent can handle them without replaying the action.
 - **Transparent agent details and activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
 - **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
@@ -54,11 +54,13 @@ Executor Browser connects to all three Executor v2 environments using the same e
 | **Executor Cloud** | `https://app.executor.sh` (or `api.executor.sh`) | **Sign in with Executor** (OAuth) or API key | Hibernatable WebSocket push (with HTTPS long-poll fallback) | `/org/:slug/browsers` + auto-linked **Executor Browser** app (DO-backed) |
 
 - **Automatic app linking and scoped keys:** On Self-Host and Executor Cloud, connecting a browser automatically links the **Executor Browser** app in your organization (for owners/admins) with a dedicated browser-MCP-only API key that cannot access general API routes or other apps.
-- **Built-in `browser-control` skill:** The Executor host automatically serves the `browser-control` skill alongside the **Executor Browser** app. Connected agents read it to learn the fast `snapshot` / `find` / `act` / `wait` loop, `execute` script batching, multi-browser `connection` routing, DevTools (CDP) capabilities, and access boundaries without custom prompting.
+- **Built-in `browser-control` skill.** The installed Executor Browser app supplies the agent instructions. In Executor, call `skills({ app: "executor-browser", name: "browser-control" })` using the installed app's slug. Reloading the Chrome extension updates browser behavior. The skill changes when the app source is updated.
 
 ## Calling this browser from agents
 
-Agents connected to Executor use the **Executor Browser** app directly (guided by its built-in `browser-control` skill), or call the direct MCP endpoint at `POST <base>/api/browser-bridge/mcp` using short tool names (`ping`, `navigate`, `snapshot`, `find`, `wait`, `click`, `type`, `press`, `select`, `check`, `scroll`, `upload`, `screenshot`, `evaluate`, `console.list`, `network.list`, `dialog.handle`, `pdf`, `viewport.set`, and more; 32 tools total). Pass the optional bare `connection` name (for example `"chrome-linux"` or `"work"`), not the dotted display address:
+Use Executor search to find the app's exact paths and linked account. In `execute`, an app call looks like `await tools["executor-browser"].session.status({ accountId, input: { connection: "chrome-linux" } })`. Check `isError` before reading `structuredContent`.
+
+For a direct MCP client, use `POST <base>/api/browser-bridge/mcp` with short tool names. Pass the bare connection name from the side panel. This example navigates the selected browser.
 
 ```json
 {
@@ -75,7 +77,13 @@ Agents connected to Executor use the **Executor Browser** app directly (guided b
 }
 ```
 
-The side panel displays `tools.browser.user.<connection>` so multiple connected browsers can be told apart.
+The dotted `tools.browser.user.<connection>` address in the side panel is a display label.
+
+- Pass `connection` when more than one browser is connected or another browser is reconnecting. Pass `tabId` to keep actions on one tab. If that tab closes, choose another tab explicitly.
+- Use `nodeIndex` from the latest snapshot of the current document. Take a fresh snapshot after a reload, frame replacement, or removal of the target. With a selector from `find`, also pass its `frameId`.
+- For an element, `wait` with `hidden` allows hidden or absent matches. Use `gone` for absence. With a URL alone, either state waits for the substring to disappear. With a URL and an element, the URL must match.
+- Without a target, `type` requires a focused editable field. A targeted `press` fails if the element cannot receive focus. Native pointer actions reject covered elements.
+- On compatible Cloud servers, socket refresh finishes dispatched actions and transfers queued calls to the replacement connection. Older servers lack the drain acknowledgement. If a call loses its result, inspect the page before repeating an action.
 
 ## Access controls & security
 
@@ -98,7 +106,7 @@ Requires Chrome 116+ and an Executor v2 instance (Local at `http://127.0.0.1:431
 
 ### Option A: Pre-built release zip
 
-1. Download `executor-browser-v0.1.0.zip` from [GitHub Releases](https://github.com/tzarebczan/executor-browser/releases) and unzip it.
+1. Download the latest `executor-browser-v*.zip` from [GitHub Releases](https://github.com/tzarebczan/executor-browser/releases/latest) and unzip it.
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
 
 ### Option B: Build from source

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Executor Browser",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Connect Chrome to Executor so your agents can drive browser tabs with scoped controls.",
   "minimum_chrome_version": "116",
   "icons": {

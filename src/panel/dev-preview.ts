@@ -1,4 +1,5 @@
 import { Effect, Layer, Match } from "effect";
+import { version } from "../../package.json";
 import { BROWSER_TOOL_NAMES } from "../contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
 import { ExtensionClient } from "./client.ts";
@@ -159,7 +160,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
         message: "Codex: Navigated a controlled tab",
       },
     ],
-    manifestVersion: "0.1.0",
+    manifestVersion: version,
   };
 
   if (preset === "needs-key-hosted") {

@@ -38,6 +38,8 @@ const state: {
     func: (...args: unknown[]) => unknown;
     args: unknown[];
   }) => Array<{ frameId?: number; result: unknown }>;
+  mouseCalls: Array<{ action: string; x: number; y: number }>;
+  keyCalls: string[];
   captureDataUrl: string;
   onCapture: (() => void) | null;
   downloads: FakeDownloadItem[];
@@ -50,6 +52,8 @@ const state: {
   executeScript: () => {
     throw new Error("unexpected script execution");
   },
+  mouseCalls: [],
+  keyCalls: [],
   captureDataUrl: "data:image/jpeg;base64,full-image-data",
   onCapture: null,
   downloads: [],
@@ -144,8 +148,16 @@ function makeToolsLayer() {
   const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
   const cdpLayer = Layer.succeed(CdpTools, {
     runCdpTool: () => Effect.succeed({ ok: true }),
-    dispatchMouse: () => Effect.succeed({}),
-    dispatchKey: () => Effect.succeed({}),
+    dispatchMouse: (_tabId, action, x, y) =>
+      Effect.sync(() => {
+        state.mouseCalls.push({ action, x, y });
+        return {};
+      }),
+    dispatchKey: (_tabId, key) =>
+      Effect.sync(() => {
+        state.keyCalls.push(key);
+        return {};
+      }),
     ensureAttached: () => Effect.void,
     raceDialog: (_id, run) =>
       Effect.tryPromise({
@@ -176,6 +188,52 @@ function completeNavigation(tabId: number, url: string) {
   for (const listener of state.tabListeners) listener(tabId, { status: "complete" });
 }
 
+async function withDom(html: string, run: (win: import("happy-dom").Window) => Promise<void>) {
+  const { Window } = await import("happy-dom");
+  const win = new Window({ url: "https://example.test" });
+  state.tabs.get(1)!.url = win.location.href;
+  win.document.body.innerHTML = html;
+  const originals = new Map<string, PropertyDescriptor | undefined>();
+  const globals: Record<string, unknown> = {
+    document: win.document,
+    location: win.location,
+    Element: win.Element,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLTextAreaElement: win.HTMLTextAreaElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    Event: win.Event,
+    MouseEvent: win.MouseEvent,
+    PointerEvent: win.PointerEvent,
+    KeyboardEvent: win.KeyboardEvent,
+    CSS: win.CSS,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    __executorSnapshots: undefined,
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  for (const element of win.document.querySelectorAll("*")) {
+    element.getBoundingClientRect = () => new win.DOMRect(10, 10, 100, 30);
+    (element as unknown as HTMLElement).scrollIntoView = () => {};
+  }
+  state.executeScript = ({ func, args }) => [{ frameId: 0, result: func(...args) }];
+  try {
+    await run(win);
+  } finally {
+    for (const [key, descriptor] of originals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    await win.happyDOM.close();
+  }
+}
+
+function enableNativeInput() {
+  (chrome as { debugger?: unknown }).debugger = { attach: async () => {} };
+  state.store.settings = { groupTitle: "Executor", cdpMode: "always" };
+}
+
 beforeEach(() => {
   installFakeChrome();
   state.groupId = 11;
@@ -190,6 +248,8 @@ beforeEach(() => {
   ]);
   state.tabListeners = new Set();
   state.pendingCreate = null;
+  state.mouseCalls = [];
+  state.keyCalls = [];
   state.onCapture = null;
   state.downloads = [];
   state.executeScript = () => {
@@ -354,8 +414,8 @@ describe("browser-tools", () => {
       tagName: "INPUT",
       focus() {},
       dispatchEvent() {},
-      closest() {
-        return form;
+      closest(selector: string) {
+        return selector === "form" ? form : null;
       },
     };
     (globalThis as unknown as { location: unknown }).location = {
@@ -383,9 +443,29 @@ describe("browser-tools", () => {
     expect(submitCalls).toBe(0);
   });
 
-  test("uses the selector cached by snapshot for node-index clicks and clears it on navigate", async () => {
+  test("uses the element captured by snapshot for node-index clicks and clears it on navigate", async () => {
     let call = 0;
-    let clickedSelector: string | null = null;
+    let clicks = 0;
+    const element = {
+      tagName: "BUTTON",
+      innerText: "Save",
+      isConnected: true,
+      ownerDocument: {},
+      scrollIntoView() {},
+      focus() {},
+      click() {
+        clicks += 1;
+      },
+    };
+    const document = {
+      querySelector() {
+        throw new Error("nodeIndex must not query a replacement selector");
+      },
+      elementFromPoint() {
+        return element;
+      },
+    };
+    element.ownerDocument = document;
     const layer = makeToolsLayer();
 
     await Effect.runPromise(
@@ -394,6 +474,12 @@ describe("browser-tools", () => {
         state.executeScript = ({ func, args }) => {
           call += 1;
           if (call === 1) {
+            const snapshotId = (args[0] as { snapshotId: number }).snapshotId;
+            Object.defineProperty(globalThis, "__executorSnapshots", {
+              value: new Map([[snapshotId, [element]]]),
+              configurable: true,
+              writable: true,
+            });
             return [
               {
                 frameId: 0,
@@ -404,28 +490,14 @@ describe("browser-tools", () => {
           (globalThis as unknown as { location: unknown }).location = {
             href: "https://example.test",
           };
-          (globalThis as unknown as { document: unknown }).document = {
-            querySelector(selector: string) {
-              clickedSelector = selector;
-              return {
-                tagName: "BUTTON",
-                innerText: "Save",
-                scrollIntoView() {},
-                focus() {},
-                click() {},
-              };
-            },
-            elementFromPoint() {
-              return null;
-            },
-          };
+          (globalThis as unknown as { document: unknown }).document = document;
           return [{ result: func(...args) }];
         };
 
         yield* tools.runBrowserTool("snapshot", { tabId: 1 });
         const clicked = yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: 0 });
         expect(clicked.ok).toBe(true);
-        expect(clickedSelector).toBe("#save");
+        expect(clicks).toBe(1);
 
         yield* tools.runBrowserTool("navigate", { tabId: 1, url: "https://example.test/next" });
         const tab = state.tabs.get(1);
@@ -744,6 +816,8 @@ describe("browser-tools", () => {
     const scrollByCalls: Array<{ left: number; top: number }> = [];
     const container = {
       tagName: "DIV",
+      isConnected: true,
+      ownerDocument: {} as unknown,
       scrollTo(opts: { left: number; top: number }) {
         scrollToCalls.push(opts);
       },
@@ -785,12 +859,21 @@ describe("browser-tools", () => {
         expect(scrollToCalls).toEqual([{ left: 0, top: 300, behavior: "instant" }]);
 
         // Snapshot + scroll by nodeIndex with deltaY should call scrollBy, not scrollTo(handle.x, handle.y).
-        state.executeScript = () => [
-          {
-            frameId: 0,
-            result: { url: "https://example.test", nodes: [{ selector: "#list", x: 50, y: 80 }] },
-          },
-        ];
+        state.executeScript = ({ args }) => {
+          container.ownerDocument = globalThis.document;
+          const snapshotId = (args[0] as { snapshotId: number }).snapshotId;
+          Object.defineProperty(globalThis, "__executorSnapshots", {
+            value: new Map([[snapshotId, [container]]]),
+            configurable: true,
+            writable: true,
+          });
+          return [
+            {
+              frameId: 0,
+              result: { url: "https://example.test", nodes: [{ selector: "#list", x: 50, y: 80 }] },
+            },
+          ];
+        };
         yield* tools.runBrowserTool("snapshot", { tabId: 1 });
         state.executeScript = ({ func, args }) => [{ result: func(...args) }];
         const scrolledNode = yield* tools.runBrowserTool("scroll", {
@@ -1007,6 +1090,25 @@ describe("browser-tools", () => {
     const matches = found.matches as Array<{ selector: string; text: string }>;
     expect(matches).toHaveLength(1);
     expect(matches[0]?.selector).toBe("body > button:nth-of-type(2)");
+  });
+
+  test("URL-only waits finish when the substring appears or disappears", async () => {
+    const target = { tabId: 1, url: "example.test", timeoutMs: 350 };
+    expect((await runTool("wait", target)).matched).toBe(true);
+    setTimeout(() => completeNavigation(1, "https://other.test/landing"), 25);
+    expect((await runTool("wait", { ...target, state: "gone" })).matched).toBe(true);
+    expect((await runTool("wait", { ...target, state: "hidden" })).matched).toBe(true);
+  });
+
+  test("a combined wait always requires the URL even when the element should be gone", async () => {
+    const result = await runTool("wait", {
+      tabId: 1,
+      url: "other.test",
+      selector: "#spinner",
+      state: "gone",
+      timeoutMs: 100,
+    });
+    expect(result.code).toBe("TIMEOUT");
   });
 
   test("wait fails on invalid CSS selector instead of treating it as gone, and skips visibility:hidden", async () => {
@@ -1764,7 +1866,7 @@ describe("browser-tools", () => {
     expect(state.tabs.get(2)?.active).toBe(false);
   });
 
-  test("click under CDP rejects obscured targets, aims at non-obscured line rect, and skips CDP on background tabs", async () => {
+  test("click under CDP rejects obscured targets, aims at non-obscured line rect, and tracks dialogs on DOM fallback", async () => {
     const { Window } = await import("happy-dom");
     const win = new Window({ url: "https://a.example/click-test" });
     win.document.body.innerHTML = `
@@ -1811,6 +1913,7 @@ describe("browser-tools", () => {
       };
       const storageLayer = makeMemoryStorageLayer(state.store);
       const settingsLayer = SettingsStoreLive.pipe(Layer.provideMerge(storageLayer));
+      const attached: number[] = [];
       const cdpLayer = Layer.succeed(CdpTools, {
         runCdpTool: () => Effect.succeed({ ok: true }),
         dispatchMouse: (_tabId, kind, x, y) => {
@@ -1818,7 +1921,10 @@ describe("browser-tools", () => {
           return Effect.succeed({});
         },
         dispatchKey: () => Effect.succeed({}),
-        ensureAttached: () => Effect.void,
+        ensureAttached: (id) =>
+          Effect.sync(() => {
+            attached.push(id);
+          }),
         raceDialog: (_id, run) =>
           Effect.tryPromise({
             try: async () => ({ kind: "value" as const, value: await run() }),
@@ -1858,7 +1964,7 @@ describe("browser-tools", () => {
       expect(wrappedRes.ok).toBe(true);
       expect(mouseCalls).toEqual([{ kind: "click", x: 50, y: 84 }]);
 
-      // Background tab (active: false): skips CDP dispatch completely and uses DOM click.
+      // DOM fallback still needs dialog events from the debugger.
       mouseCalls.length = 0;
       let domClicks = 0;
       wrapped.addEventListener("click", () => {
@@ -1875,6 +1981,12 @@ describe("browser-tools", () => {
       expect(bgRes.ok).toBe(true);
       expect(mouseCalls).toHaveLength(0);
       expect(domClicks).toBe(1);
+      expect(attached).toEqual([2]);
+      await runWithCdp("dblclick", { tabId: 2, selector: "#wrapped" });
+      await runWithCdp("dblclick", { tabId: 1, frameId: 5, selector: "#wrapped" });
+      await runWithCdp("press", { tabId: 1, frameId: 5, key: "Enter" });
+      expect(attached).toEqual([2, 2, 1, 1]);
+      expect(mouseCalls).toHaveLength(0);
     } finally {
       Object.defineProperty(globalThis, "document", { value: origDocument, configurable: true });
       Object.defineProperty(globalThis, "location", { value: origLocation, configurable: true });
@@ -2045,5 +2157,367 @@ describe("browser-tools", () => {
       (globalThis as { __executorSnapshots?: unknown }).__executorSnapshots = origSnapshots;
       await win.happyDOM.close();
     }
+  });
+  test.each([
+    "click",
+    "type",
+    "focus",
+    "hover",
+    "dblclick",
+    "press",
+    "check",
+    "select",
+    "scroll",
+    "upload",
+  ])("%s refuses a nodeIndex when its document snapshot store has disappeared", async (action) => {
+    await withDom('<input id="original" value="Keep this">', async (win) => {
+      enableNativeInput();
+      let events = 0;
+      const original = win.document.querySelector("#original")!;
+      for (const event of ["click", "input", "keydown", "focus", "mouseover", "dblclick"]) {
+        original.addEventListener(event, () => {
+          events += 1;
+        });
+      }
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const tools = yield* BrowserTools;
+          const snapshot = yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+          const nodes = (snapshot.snapshot as { nodes: Array<{ index: number; selector: string }> })
+            .nodes;
+          const index = nodes.find((node) => node.selector === "#original")!.index;
+          // Same URL reload/frame replacement creates a new isolated-world global with no store.
+          Reflect.deleteProperty(globalThis, "__executorSnapshots");
+          const result = yield* tools.runBrowserTool(action, {
+            tabId: 1,
+            nodeIndex: index,
+            text: "changed",
+            key: "x",
+            deltaY: 10,
+          });
+          expect(result.ok).toBe(false);
+          expect(result.error).toMatch(/snapshot.*expired.*new snapshot/i);
+        }).pipe(Effect.provide(makeToolsLayer())),
+      );
+      expect(events).toBe(0);
+      expect((original as unknown as HTMLInputElement).value).toBe("Keep this");
+      expect(state.mouseCalls).toEqual([]);
+      expect(state.keyCalls).toEqual([]);
+    });
+  });
+
+  test("a saved reference cannot be used in a replacement document, even if its old element is still connected", async () => {
+    await withDom('<button id="target">Original</button>', async (win) => {
+      const { Window } = await import("happy-dom");
+      const replacement = new Window({ url: "https://example.test" });
+      replacement.document.body.innerHTML = '<button id="target">Replacement</button>';
+      let clicks = 0;
+      replacement.document.querySelector("#target")!.addEventListener("click", () => {
+        clicks += 1;
+      });
+      try {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const tools = yield* BrowserTools;
+            yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+            expect(win.document.querySelector("#target")!.isConnected).toBe(true);
+            Object.defineProperty(globalThis, "document", {
+              value: replacement.document,
+              configurable: true,
+              writable: true,
+            });
+            const result = yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: 0 });
+            expect(result.ok).toBe(false);
+            expect(result.error).toMatch(/new snapshot/i);
+          }).pipe(Effect.provide(makeToolsLayer())),
+        );
+        expect(clicks).toBe(0);
+      } finally {
+        await replacement.happyDOM.close();
+      }
+    });
+  });
+
+  test("an expired snapshot in a replaced subframe never resolves its selector in that frame", async () => {
+    await withDom('<button id="target">Frame target</button>', async (win) => {
+      let frameId = 8;
+      let clicks = 0;
+      win.document.querySelector("#target")!.addEventListener("click", () => {
+        clicks += 1;
+      });
+      state.executeScript = ({ func, args }) => [{ frameId, result: func(...args) }];
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const tools = yield* BrowserTools;
+          yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+          Reflect.deleteProperty(globalThis, "__executorSnapshots");
+          frameId = 8;
+          const result = yield* tools.runBrowserTool("click", { tabId: 1, nodeIndex: 0 });
+          expect(result.ok).toBe(false);
+          expect(result.error).toMatch(/new snapshot/i);
+        }).pipe(Effect.provide(makeToolsLayer())),
+      );
+      expect(clicks).toBe(0);
+    });
+  });
+
+  test.each([
+    '<input id="target" disabled>',
+    '<div inert><input id="target"></div>',
+    '<div id="target">Not focusable</div>',
+  ])("native targeted press requires successful focus: %s", async (markup) => {
+    await withDom(`<input id="neighbor" value="Keep this">${markup}`, async (win) => {
+      enableNativeInput();
+      const neighbor = win.document.querySelector("#neighbor") as unknown as HTMLInputElement;
+      neighbor.focus();
+      const target = win.document.querySelector("#target")!;
+      // happy-dom focuses ordinary divs; Chromium leaves focus on the prior input.
+      if (target.tagName === "DIV") (target as unknown as HTMLElement).focus = () => {};
+      const result = await runTool("press", { tabId: 1, selector: "#target", key: "z" });
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/focus/i);
+      expect(state.keyCalls).toEqual([]);
+      expect(win.document.activeElement).toBe(neighbor);
+      expect(neighbor.value).toBe("Keep this");
+    });
+  });
+
+  test("untargeted type requires a focused editable and targeted type rejects inert controls", async () => {
+    await withDom(
+      '<input id="neighbor" value="Keep this"><div inert><input id="target"></div>',
+      async (win) => {
+        expect(win.document.activeElement).toBe(win.document.body);
+        const result = await runTool("type", { tabId: 1, text: "changed" });
+        expect(result.ok).toBe(false);
+        expect(result.error).toMatch(/No input focused/i);
+        expect((win.document.querySelector("#neighbor") as unknown as HTMLInputElement).value).toBe(
+          "Keep this",
+        );
+        const inert = await runTool("type", { tabId: 1, selector: "#target", text: "changed" });
+        expect(inert.ok).toBe(false);
+        expect((win.document.querySelector("#target") as unknown as HTMLInputElement).value).toBe(
+          "",
+        );
+      },
+    );
+  });
+
+  test.each(["click", "hover", "dblclick"])(
+    "native %s shares hit testing and respects explicit viewport points",
+    async (action) => {
+      await withDom(
+        '<button id="covered">Covered</button><div id="overlay">Overlay</div><a id="wrapped">Wrapped</a><canvas id="canvas"></canvas>',
+        async (win) => {
+          enableNativeInput();
+          const covered = win.document.querySelector("#covered")!;
+          const overlay = win.document.querySelector("#overlay")!;
+          const wrapped = win.document.querySelector("#wrapped")!;
+          const canvas = win.document.querySelector("#canvas")!;
+          Object.defineProperty(covered, "getClientRects", {
+            value: () => [new win.DOMRect(10, 10, 100, 30)],
+          });
+          Object.defineProperty(wrapped, "getClientRects", {
+            value: () => [new win.DOMRect(10, 50, 80, 20), new win.DOMRect(10, 74, 80, 20)],
+          });
+          let scrolls = 0;
+          (canvas as unknown as HTMLElement).scrollIntoView = () => {
+            scrolls += 1;
+          };
+          Object.defineProperty(win.document, "elementFromPoint", {
+            value: (x: number, y: number) =>
+              y === 84 ? wrapped : x === 13 && y === 17 ? canvas : overlay,
+          });
+          const obscured = await runTool(action, { tabId: 1, selector: "#covered" });
+          expect(obscured.ok).toBe(false);
+          expect(obscured.error).toMatch(/obscured.*overlay/i);
+          expect(state.mouseCalls).toEqual([]);
+          const line = await runTool(action, { tabId: 1, selector: "#wrapped" });
+          expect(line.ok).toBe(true);
+          expect(state.mouseCalls).toEqual([{ action, x: 50, y: 84 }]);
+          const point = await runTool(action, { tabId: 1, x: 13, y: 17 });
+          expect(point.ok).toBe(true);
+          expect(state.mouseCalls[1]).toEqual({ action, x: 13, y: 17 });
+          expect(scrolls).toBe(0);
+        },
+      );
+    },
+  );
+
+  test("find searches beyond snapshot limits, preserves accessible names and ranking, and waits cannot mistake late matches for absence", async () => {
+    const buttons = Array.from(
+      { length: 1002 },
+      (_, index) => `<button id="b${index}">${index === 1001 ? "Save" : "Save draft"}</button>`,
+    ).join("");
+    await withDom(
+      `${buttons}<label for="email">Account address</label><input id="email"><span id="label">Confirm order</span><button id="labelled" aria-labelledby="label"></button>`,
+      async () => {
+        const found = await runTool("find", { tabId: 1, role: "button", text: "Save", limit: 1 });
+        expect(found.ok).toBe(true);
+        expect((found.matches as Array<{ selector: string }>).map((node) => node.selector)).toEqual(
+          ["#b1001"],
+        );
+        const labelled = await runTool("find", {
+          tabId: 1,
+          text: "Confirm order",
+          role: "button",
+          exact: true,
+        });
+        expect(
+          (labelled.matches as Array<{ selector: string }>).map((node) => node.selector),
+        ).toEqual(["#labelled"]);
+        const input = await runTool("find", {
+          tabId: 1,
+          text: "Account address",
+          role: "textbox",
+          exact: true,
+        });
+        expect((input.matches as Array<{ selector: string }>).map((node) => node.selector)).toEqual(
+          ["#email"],
+        );
+        for (const state of ["hidden", "gone"]) {
+          const waited = await runTool("wait", {
+            tabId: 1,
+            role: "button",
+            text: "Save",
+            exact: true,
+            state,
+            timeoutMs: 100,
+          });
+          expect(waited.ok).toBe(false);
+          expect(waited.code).toBe("TIMEOUT");
+        }
+      },
+    );
+  });
+
+  test("find applies its result limit after ranking matches from late subframes", async () => {
+    await withDom('<button id="target">Save draft</button>', async (win) => {
+      state.executeScript = ({ func, args }) => {
+        const target = win.document.querySelector("#target")!;
+        const frames = [];
+        for (const [frameId, text] of [
+          [0, "Save draft"],
+          [15, "Save"],
+        ] as const) {
+          target.textContent = text;
+          frames.push({ frameId, result: func(...args) });
+        }
+        return frames;
+      };
+      const found = await runTool("find", { tabId: 1, text: "Save", role: "button", limit: 1 });
+      expect(found.ok).toBe(true);
+      expect((found.matches as Array<{ frameId: number }>).map((node) => node.frameId)).toEqual([
+        15,
+      ]);
+    });
+  });
+
+  test("navigate does not replace a missing pinned tab and respects inactive creation for an unpinned request", async () => {
+    const pinned = await runTool("navigate", {
+      tabId: 404,
+      url: "https://example.test/new",
+      active: false,
+    });
+    expect(pinned.ok).toBe(false);
+    expect(pinned.code).toBe("NO_TARGET_TAB");
+    expect(state.tabs.has(20)).toBe(false);
+    state.tabs.clear();
+    state.pendingCreate = (tab) => {
+      tab.url = "https://example.test/new";
+      tab.status = "complete";
+    };
+    const unpinned = await runTool("navigate", { url: "https://example.test/new", active: false });
+    expect(unpinned.ok).toBe(true);
+    expect(state.tabs.get(20)?.active).toBe(false);
+  });
+
+  test("check reports the actual state when disabled or cancelled controls cannot change", async () => {
+    await withDom(
+      '<input id="disabled" type="checkbox" disabled><input id="cancelled" type="checkbox">',
+      async (win) => {
+        win.document
+          .querySelector("#cancelled")!
+          .addEventListener("click", (event) => event.preventDefault());
+        for (const selector of ["#disabled", "#cancelled"]) {
+          const result = await runTool("check", { tabId: 1, selector });
+          expect(result.ok).toBe(false);
+          expect(result.checked).toBe(false);
+          expect(result.error).toMatch(/requested state/i);
+          expect(result.error).toContain("checked=false");
+        }
+        const alreadyUnchecked = await runTool("check", {
+          tabId: 1,
+          selector: "#disabled",
+          checked: false,
+        });
+        expect(alreadyUnchecked.ok).toBe(true);
+        expect(alreadyUnchecked.checked).toBe(false);
+      },
+    );
+  });
+  test.each(["click", "type", "scroll"])(
+    "%s asks for a fresh snapshot when its saved frame was removed",
+    async (action) => {
+      await withDom('<input id="target">', async () => {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            const tools = yield* BrowserTools;
+            yield* tools.runBrowserTool("snapshot", { tabId: 1 });
+            state.executeScript = () => {
+              throw new Error("Frame with ID 8 was removed.");
+            };
+            const result = yield* tools.runBrowserTool(action, {
+              tabId: 1,
+              nodeIndex: 0,
+              text: "x",
+              deltaY: 10,
+            });
+            expect(result.ok).toBe(false);
+            expect(result.error).toMatch(/frame expired.*new snapshot/i);
+          }).pipe(Effect.provide(makeToolsLayer())),
+        );
+      });
+    },
+  );
+
+  test("native press and untargeted type use the requested focused editable input", async () => {
+    await withDom('<input id="neighbor" value="Keep this"><input id="target">', async (win) => {
+      enableNativeInput();
+      const neighbor = win.document.querySelector("#neighbor") as unknown as HTMLInputElement;
+      const target = win.document.querySelector("#target") as unknown as HTMLInputElement;
+      neighbor.focus();
+      const result = await runTool("press", { tabId: 1, selector: "#target", key: "z" });
+      expect(result.ok).toBe(true);
+      expect(win.document.activeElement).toBe(target);
+      expect(state.keyCalls).toEqual(["z"]);
+      expect(neighbor.value).toBe("Keep this");
+      const typed = await runTool("type", { tabId: 1, text: "updated" });
+      expect(typed.ok).toBe(true);
+      expect(target.value).toBe("updated");
+      expect(neighbor.value).toBe("Keep this");
+    });
+  });
+
+  test("find traverses deep documents and preserves href fallback semantics", async () => {
+    await withDom(
+      `${"<div>".repeat(80)}<button id="deep">Deep match</button>${"</div>".repeat(80)}<a id="href" href="/destination"></a>`,
+      async () => {
+        const deep = await runTool("find", {
+          tabId: 1,
+          text: "Deep match",
+          role: "button",
+          exact: true,
+        });
+        expect((deep.matches as Array<{ selector: string }>).map((node) => node.selector)).toEqual([
+          "#deep",
+        ]);
+        const href = await runTool("find", { tabId: 1, text: "destination", role: "link" });
+        expect((href.matches as Array<{ selector: string }>).map((node) => node.selector)).toEqual([
+          "#href",
+        ]);
+        const exact = await runTool("find", { tabId: 1, text: "/destination", exact: true });
+        expect(exact.matches).toEqual([]);
+      },
+    );
   });
 });

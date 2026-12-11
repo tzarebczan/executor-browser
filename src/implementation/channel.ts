@@ -56,6 +56,7 @@ const WS_PING_INTERVAL_MS = 20_000;
 const WS_IDLE_TIMEOUT_MS = 65_000;
 const WS_DEFAULT_MAX_AGE_MS = 30 * 60_000;
 const WS_REFRESH_LEAD_MS = 180_000;
+const WS_LEGACY_QUIET_MS = 250;
 const WS_RETRY_INITIAL_MS = 1_000;
 const WS_RETRY_MAX_MS = 30_000;
 const MAX_CONSECUTIVE_WS_RETRIES = 5;
@@ -70,6 +71,7 @@ interface WebSocketOffer {
   readonly path: string;
   readonly ticket: string;
   readonly maxAgeMs: number;
+  readonly drain: boolean;
 }
 
 type OpenedSession = {
@@ -125,6 +127,7 @@ function decodeWebSocketOffer(payload: Record<string, unknown>): WebSocketOffer 
   return {
     path,
     ticket,
+    drain: payload.wsDrain === true,
     maxAgeMs:
       typeof maxAge === "number" && Number.isFinite(maxAge) && maxAge > 0
         ? maxAge
@@ -246,6 +249,7 @@ interface ChannelState {
   readonly activeUse: ActiveUse | null;
   readonly lastUse: ActivityEntry | null;
   readonly advertisedAccess: string | null;
+  readonly transport: string;
   readonly connection: string | null;
   readonly browser: string | null;
   readonly authRejected: boolean;
@@ -263,6 +267,7 @@ const initialState: ChannelState = {
   activeUse: null,
   lastUse: null,
   advertisedAccess: null,
+  transport: BRIDGE_TRANSPORT,
   connection: null,
   browser: null,
   authRejected: false,
@@ -349,7 +354,7 @@ function toPublicStatus(state: ChannelState): ChannelStatus {
     lastOkAt: state.lastOkAt,
     lastProgressAt: state.lastProgressAt,
     tools: [...BROWSER_TOOLS_META.tools],
-    transport: "extension-reverse",
+    transport: state.transport,
     activeUse: state.activeUse,
     lastUse: state.lastUse,
     connection: state.connection,
@@ -509,50 +514,42 @@ export const BrowserChannelLive = Layer.effect(
 
     const getStatus = () => Ref.get(stateRef).pipe(Effect.map(toPublicStatus));
 
+    const capabilityLock = yield* Semaphore.make(1);
     const refreshAdvertisedAccess = () =>
-      Effect.gen(function* () {
-        const current = yield* Ref.get(stateRef);
-        if (!current.sessionId || current.mode !== "reverse") return false;
-        const sessionId = current.sessionId;
-        const work = Effect.gen(function* () {
-          const fresh = yield* ensureFreshSettings(false);
-          if (!fresh.ok) return false;
-          const settings = fresh.settings;
-          const base = baseUrl(settings);
-          if (!base || !activeBearerToken(settings)) return false;
-          const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
-          const settled = yield* fetchExchange(
-            `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}`,
-            {
-              method: "PATCH",
-              headers: authHeaders(settings),
-              body: JSON.stringify({ capabilities: { ...BROWSER_TOOLS_META, access } }),
-            },
-            CAPABILITY_REFRESH_MS,
-          );
-          if (Option.isSome(settled) && settled.value.response.ok) {
-            const encoded = JSON.stringify(access);
-            yield* Ref.update(stateRef, (state) =>
-              state.sessionId === sessionId ? { ...state, advertisedAccess: encoded } : state,
+      capabilityLock.withPermits(1)(
+        Effect.gen(function* () {
+          const current = yield* Ref.get(stateRef);
+          if (!current.sessionId || current.mode !== "reverse") return false;
+          const sessionId = current.sessionId;
+          const work = Effect.gen(function* () {
+            const fresh = yield* ensureFreshSettings(false);
+            if (!fresh.ok) return false;
+            const settings = fresh.settings;
+            const base = baseUrl(settings);
+            if (!base || !activeBearerToken(settings)) return false;
+            const access = yield* accessAdvertisement.pipe(Effect.provide(storageEnv));
+            if (JSON.stringify(access) === current.advertisedAccess) return true;
+            const settled = yield* fetchExchange(
+              `${base}/api/browser-bridge/session/${encodeURIComponent(sessionId)}`,
+              {
+                method: "PATCH",
+                headers: authHeaders(settings),
+                body: JSON.stringify({ capabilities: { ...BROWSER_TOOLS_META, access } }),
+              },
+              CAPABILITY_REFRESH_MS,
             );
-            return true;
-          }
-          return false;
-        }).pipe(Effect.catch(() => Effect.succeed(false)));
-        return yield* work;
-      });
-
-    const reconcileAdvertisedAccess = Effect.gen(function* () {
-      const current = yield* Ref.get(stateRef);
-      const access = yield* accessAdvertisement.pipe(
-        Effect.provide(storageEnv),
-        Effect.catch(() => Effect.succeed(null)),
+            if (Option.isSome(settled) && settled.value.response.ok) {
+              const encoded = JSON.stringify(access);
+              yield* Ref.update(stateRef, (state) =>
+                state.sessionId === sessionId ? { ...state, advertisedAccess: encoded } : state,
+              );
+              return true;
+            }
+            return false;
+          }).pipe(Effect.catch(() => Effect.succeed(false)));
+          return yield* work;
+        }),
       );
-      if (!access) return false;
-      const next = JSON.stringify(access);
-      if (next === current.advertisedAccess) return false;
-      return yield* refreshAdvertisedAccess();
-    });
 
     const postResult = (
       boundOrigin: string,
@@ -969,6 +966,7 @@ export const BrowserChannelLive = Layer.effect(
             ? {
                 ...state,
                 sessionId,
+                transport: BRIDGE_TRANSPORT,
                 connection: assignedConnection,
                 advertisedAccess: advertised,
                 mode: "reverse",
@@ -1059,6 +1057,9 @@ export const BrowserChannelLive = Layer.effect(
           result = { ok: false, error: `Could not return result: ${delivery.error}` };
         }
 
+        if (normalizeToolName(tool) === "session.stop" && result.ok === true) {
+          yield* refreshAdvertisedAccess();
+        }
         const endedAt = yield* Clock.currentTimeMillis;
         const entry = browserActivityEntry(job, result, startedAt, endedAt);
         yield* Ref.update(stateRef, (state) =>
@@ -1329,7 +1330,7 @@ export const BrowserChannelLive = Layer.effect(
             const afterPoll = yield* Ref.get(stateRef);
             if (!afterPoll.running || afterPoll.generation !== generation) return "break" as const;
 
-            const refreshFiber = yield* Effect.forkChild(reconcileAdvertisedAccess);
+            const refreshFiber = yield* Effect.forkChild(refreshAdvertisedAccess());
             const batchOutcome = yield* Effect.gen(function* () {
               for (const job of jobs) {
                 const loopState = yield* Ref.get(stateRef);
@@ -1447,13 +1448,14 @@ export const BrowserChannelLive = Layer.effect(
         if (url === null) return { outcome: "fallback" as const, healthy: false };
         const opened = yield* Queue.bounded<boolean>(1);
         const terminal = yield* Queue.bounded<WsTerminalEvent>(1);
-        const jobQueue = yield* Queue.unbounded<WireJob>();
+        // A drain acknowledgement is ordered after all already-dispatched jobs.
+        // Disconnects still use the separate terminal queue and interrupt immediately.
+        const jobQueue = yield* Queue.unbounded<WireJob | "drained" | "refreshWhenIdle">();
         let isOpen = false;
         let closed = false;
         let terminated = false;
         let healthy = false;
-        let busy = false;
-        let refreshRequested = false;
+        let drainRequested = false;
         let lastReceivedAt = yield* Clock.currentTimeMillis;
 
         const signalTerminal = (event: WsTerminalEvent) => {
@@ -1483,6 +1485,10 @@ export const BrowserChannelLive = Layer.effect(
                     frame = parsed as Record<string, unknown>;
                   }
                 } catch {
+                  return;
+                }
+                if (frame.type === "drained" && drainRequested) {
+                  Queue.offerUnsafe(jobQueue, "drained");
                   return;
                 }
                 if (frame.type !== "job") return;
@@ -1549,6 +1555,7 @@ export const BrowserChannelLive = Layer.effect(
                   ...state,
                   mode: "reverse",
                   lastError: null,
+                  transport: "websocket",
                   lastOkAt: openedAt,
                   lastProgressAt: openedAt,
                 }
@@ -1565,7 +1572,18 @@ export const BrowserChannelLive = Layer.effect(
                   signalTerminal({ type: "stop" });
                   break;
                 }
-                busy = true;
+                if (job === "refreshWhenIdle") {
+                  // Older servers can push the next job while the last result POST completes.
+                  yield* Effect.sleep(Duration.millis(WS_LEGACY_QUIET_MS));
+                  if ((yield* Queue.size(jobQueue)) > 0) {
+                    yield* Queue.offer(jobQueue, "refreshWhenIdle");
+                    continue;
+                  }
+                }
+                if (job === "drained" || job === "refreshWhenIdle") {
+                  signalTerminal({ type: "refresh" });
+                  break;
+                }
                 const execOutcome = yield* Effect.gen(function* () {
                   const now = yield* Clock.currentTimeMillis;
                   yield* Ref.update(stateRef, (state) =>
@@ -1573,7 +1591,7 @@ export const BrowserChannelLive = Layer.effect(
                       ? { ...state, lastError: null, lastOkAt: now, lastProgressAt: now }
                       : state,
                   );
-                  const refreshFiber = yield* Effect.forkChild(reconcileAdvertisedAccess);
+                  const refreshFiber = yield* Effect.forkChild(refreshAdvertisedAccess());
                   const outcome = yield* executeAndPostResult(
                     generation,
                     boundOrigin,
@@ -1587,19 +1605,9 @@ export const BrowserChannelLive = Layer.effect(
                     Effect.ignore,
                   );
                   return outcome;
-                }).pipe(
-                  Effect.ensuring(
-                    Effect.sync(() => {
-                      busy = false;
-                    }),
-                  ),
-                );
+                });
                 if (execOutcome.authRejected) {
                   signalTerminal({ type: "auth_rejected", error: execOutcome.error });
-                  break;
-                }
-                if (refreshRequested && !terminated) {
-                  signalTerminal({ type: "refresh" });
                   break;
                 }
               }
@@ -1638,16 +1646,16 @@ export const BrowserChannelLive = Layer.effect(
 
           const refreshDelayMs = Math.max(1_000, offer.maxAgeMs - WS_REFRESH_LEAD_MS);
           yield* Effect.forkScoped(
-            Effect.sleep(Duration.millis(refreshDelayMs)).pipe(
-              Effect.andThen(
-                Effect.sync(() => {
-                  refreshRequested = true;
-                  if (!busy && !terminated) {
-                    signalTerminal({ type: "refresh" });
-                  }
-                }),
-              ),
-            ),
+            Effect.gen(function* () {
+              yield* Effect.sleep(Duration.millis(refreshDelayMs));
+              if (offer.drain) {
+                drainRequested = true;
+                yield* send(JSON.stringify({ type: "drain" }));
+                // A lost acknowledgement must not keep a stale socket alive forever.
+                yield* Effect.sleep(Duration.millis(WS_OPEN_TIMEOUT_MS));
+              }
+              if (!terminated) yield* Queue.offer(jobQueue, "refreshWhenIdle");
+            }),
           );
 
           const event = yield* Queue.take(terminal);

@@ -1313,6 +1313,10 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
             return;
           }
           const now = yield* Clock.currentTimeMillis;
+          if (status.running && status.mode === "reverse") {
+            // Expiry and a failed earlier PATCH both need reconciliation on idle sockets.
+            yield* channel.refreshAdvertisedAccess();
+          }
           const progressAt = status.lastProgressAt ?? status.lastOkAt;
           const stalePoll =
             status.running &&
