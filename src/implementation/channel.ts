@@ -38,6 +38,7 @@ import { accessAdvertisement, endControlSession } from "./access-policy.ts";
 import { browserActivityEntry, buildActiveUse } from "./activity.ts";
 import { localToolAddress, resolveClientIdentity } from "./browser-identity.ts";
 import { BrowserTools } from "./browser-tools.ts";
+import { effectiveToolCall } from "./cua-tools.ts";
 import { isAllowedExecutorOrigin, parseBridgeError } from "./discovery.ts";
 import { refreshOAuthToken } from "./oauth.ts";
 import { SettingsStore } from "./settings-store.ts";
@@ -182,6 +183,9 @@ const CDP_TOOL_NAMES = new Set([
   "dialog.handle",
   "pdf",
   "viewport.set",
+  "clickAt",
+  "drag",
+  "hotkey",
 ]);
 
 function normalizeToolName(tool: string): string {
@@ -191,19 +195,25 @@ function normalizeToolName(tool: string): string {
   return bare;
 }
 
-function isCdpToolCall(tool: string, args: Record<string, unknown>): boolean {
-  const name = normalizeToolName(tool);
+function isCdpToolCall(rawTool: string, rawArgs: Record<string, unknown>): boolean {
+  const { tool: name, args } = effectiveToolCall(normalizeToolName(rawTool), rawArgs);
   return CDP_TOOL_NAMES.has(name) || (name === "screenshot" && Boolean(args.fullPage));
 }
 
-export function toolExecutionTimeoutMs(tool: string, args: Record<string, unknown>): number {
-  const name = normalizeToolName(tool);
+export function toolExecutionTimeoutMs(rawTool: string, rawArgs: Record<string, unknown>): number {
+  const { tool: name, args } = effectiveToolCall(normalizeToolName(rawTool), rawArgs);
   if (name === "wait") {
     const requested = typeof args.timeoutMs === "number" ? args.timeoutMs : 10_000;
     const clamped = Math.min(Math.max(requested, 100), 120_000);
     return clamped + 2_000;
   }
-  if (name === "navigate" || name === "tabs.open" || name === "pdf" || name === "screenshot") {
+  if (
+    name === "navigate" ||
+    name === "tabs.open" ||
+    name === "pdf" ||
+    name === "screenshot" ||
+    (name === "snapshot" && args.screenshot === true)
+  ) {
     return 115_000;
   }
   return 42_000;

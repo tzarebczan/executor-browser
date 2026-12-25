@@ -5,6 +5,7 @@ import type {
   CallerClaim,
 } from "../contracts/activity.ts";
 import type { WireJob } from "../contracts/protocol.ts";
+import { effectiveToolCall, parseHotkey } from "./cua-tools.ts";
 import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_DETAIL_LENGTH = 160;
@@ -54,6 +55,15 @@ export function buildActiveUse(
     tool,
     summary: activeUseSummary(actor, tool),
   };
+}
+
+/** A lone character may be part of a password, so only combinations and named keys are kept. */
+function hotkeyDetail(keys: unknown): string {
+  const parsed = Array.isArray(keys) ? parseHotkey(keys.map(String)) : null;
+  if (!parsed?.ok) return "";
+  const { key, modifiers } = parsed.value;
+  const typesText = key.length < 3 && !modifiers.some((name) => name !== "Shift");
+  return typesText ? "Key not retained" : clean([...modifiers, key].join("+"));
 }
 
 function operationSummary(
@@ -148,6 +158,17 @@ function operationSummary(
         detail: `${count} file(s); contents not retained`,
       };
     }
+    case "clickAt":
+      return { summary: "Clicked at page coordinates", detail: `${args.x}, ${args.y}` };
+    case "drag":
+      return {
+        summary: "Dragged on a page",
+        detail: `${args.fromX}, ${args.fromY} to ${args.toX}, ${args.toY}`,
+      };
+    case "hotkey":
+      return { summary: "Pressed a key combination", detail: hotkeyDetail(args.keys) };
+    case "session.sync.status":
+      return { summary: "Checked session sync", detail: "" };
     case "downloads.list": {
       const count = Array.isArray(result?.downloads) ? result.downloads.length : 0;
       return { summary: "Listed browser downloads", detail: `${count} item(s)` };
@@ -250,7 +271,8 @@ export function browserActivityEntry(
   const tool = clean(job.tool || job.name || job.method, 80);
   const args = job.args ?? job.arguments ?? job.params ?? {};
   const { actor, actorClaimed, principal } = attributionFrom(job.caller);
-  const operation = operationSummary(tool, args, result);
+  const effective = effectiveToolCall(tool, args);
+  const operation = operationSummary(effective.tool, effective.args, result);
   const ok = Boolean(result?.ok);
 
   return {
@@ -267,7 +289,7 @@ export function browserActivityEntry(
     tool,
     summary: operation.summary,
     detail: operation.detail,
-    target: targetFrom(args, result),
+    target: targetFrom(effective.args, result),
     outcome: ok ? "ok" : "error",
     error: ok ? "" : clean(redactText(result?.error || "Browser tool failed")),
     message: `${actor}: ${operation.summary}`,

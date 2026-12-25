@@ -8,6 +8,8 @@ export class ExtensionClient extends Context.Service<
     readonly call: <K extends RuntimeRequest["_tag"]>(
       request: Extract<RuntimeRequest, { _tag: K }>,
     ) => Effect.Effect<RuntimeResponses[K], ExtensionRpcError>;
+    /** Must run from a click: Chrome may ask the user. True when cookies may be read. */
+    readonly requestCookieAccess: () => Effect.Effect<boolean>;
     readonly openOptionsPage: () => Effect.Effect<void>;
     readonly openSidePanel: () => Effect.Effect<void>;
     readonly onStorageChange: (listener: () => void) => () => void;
@@ -23,7 +25,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
       try: async () => {
         const response = (await chrome.runtime.sendMessage(request)) as
           | RuntimeResponses[K]
-          | { ok?: false; error?: string }
+          | { ok?: false; error?: string; code?: string }
           | undefined;
         if (response === undefined) {
           throw new Error("Extension service worker did not respond");
@@ -38,15 +40,26 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           !("verdict" in response) &&
           !("invalid" in response)
         ) {
-          throw new Error(String((response as { error?: unknown }).error ?? "Request failed"));
+          const { error, code } = response as { error?: unknown; code?: unknown };
+          throw new ExtensionRpcError({
+            message: String(error ?? "Request failed"),
+            ...(typeof code === "string" ? { code } : {}),
+          });
         }
         return response as RuntimeResponses[K];
       },
       catch: (error) =>
-        new ExtensionRpcError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+        error instanceof ExtensionRpcError
+          ? error
+          : new ExtensionRpcError({
+              message: error instanceof Error ? error.message : String(error),
+            }),
     }),
+  requestCookieAccess: () =>
+    Effect.tryPromise({
+      try: () => chrome.permissions.request({ permissions: ["cookies"] }),
+      catch: () => false,
+    }).pipe(Effect.catch(() => Effect.succeed(false))),
   openOptionsPage: () =>
     Effect.sync(() => {
       chrome.runtime.openOptionsPage?.();

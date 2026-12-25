@@ -6,7 +6,9 @@ import {
   SETTINGS_KEY,
   activeAuthMethod,
   activeBearerToken,
+  redactSettings,
 } from "../src/contracts/settings.ts";
+import { sameBinding, syncBinding } from "../src/implementation/session-policy.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeMemoryStorageLayer } from "./helpers.ts";
 
@@ -206,5 +208,155 @@ describe("settings-store", () => {
         expect(current.settings.oauthAccessToken).toBe("at_updated");
       }).pipe(Effect.provide(makeStoreLayer(store)));
     },
+  );
+
+  it.effect(
+    "session sync is on by default, with sensitive sites excluded and hardware checked",
+    () =>
+      Effect.gen(function* () {
+        const svc = yield* SettingsStore;
+        const { sessionSync, allowSensitiveScreenshots } = yield* svc.getSettings();
+        expect(sessionSync).toMatchObject({
+          enabled: true,
+          what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
+          targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
+          requireVerifiedHardware: true,
+          workspaceId: "default",
+        });
+        expect(sessionSync.excludedDomains).toEqual(
+          expect.arrayContaining(["chase.com", "coinbase.com", "1password.com"]),
+        );
+        expect(allowSensitiveScreenshots).toBe(false);
+      }).pipe(Effect.provide(makeStoreLayer({}))),
+  );
+
+  it.effect("workspace lists, exclusions and a pause survive other writes and a reload", () => {
+    const store: Record<string, unknown> = {};
+    return Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const { sessionSync } = yield* svc.getSettings();
+      yield* svc.setSettings({
+        sessionSync: {
+          ...sessionSync,
+          enabled: false,
+          workspaceId: "work",
+          workspaces: [
+            { id: "default", allowedDomains: [] },
+            { id: "work", allowedDomains: ["https://Corp.test/path"] },
+          ],
+          excludedDomains: ["*.Secret.test"],
+        },
+      });
+      yield* svc.setSettings({ sessionMinutes: 60 });
+      const reloaded = yield* SettingsStore.pipe(
+        Effect.flatMap((again) => again.getSettings()),
+        Effect.provide(makeStoreLayer(store)),
+      );
+      expect(reloaded.sessionSync).toMatchObject({
+        enabled: false,
+        workspaceId: "work",
+        workspaces: [
+          { id: "default", allowedDomains: [] },
+          { id: "work", allowedDomains: ["corp.test"] },
+        ],
+        excludedDomains: ["secret.test"],
+      });
+    }).pipe(Effect.provide(makeStoreLayer(store)));
+  });
+
+  const damaged = () => ({
+    [SETTINGS_KEY]: {
+      sessionSync: {
+        enabled: true,
+        requireVerifiedHardware: "no",
+        excludedDomains: "none",
+        workspaces: [{ id: "../x" }],
+        targets: { homeCvm: 1 },
+      },
+    },
+  });
+
+  it.effect("a damaged sync policy is switched off until a workspace is picked", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const { sessionSync } = yield* svc.getSettings();
+      expect(sessionSync).toMatchObject({
+        enabled: false,
+        problem: "malformed_policy",
+        workspaceId: "",
+        requireVerifiedHardware: true,
+        targets: { homeCvm: false },
+      });
+      expect(sessionSync.excludedDomains).toContain("chase.com");
+
+      // An unrelated write must not turn it into a valid policy.
+      yield* svc.setSettings({ sessionMinutes: 60 });
+      yield* svc.patchSessionSync({ enabled: true });
+      expect((yield* svc.getSettings()).sessionSync).toEqual(sessionSync);
+
+      yield* svc.patchSessionSync({ workspaceId: "work" });
+      const { sessionSync: picked } = yield* svc.patchSessionSync({ enabled: true });
+      expect(picked).toMatchObject({ enabled: true, workspaceId: "work" });
+      expect(picked.problem).toBeUndefined();
+    }).pipe(Effect.provide(makeStoreLayer(damaged()))),
+  );
+
+  it.effect("changes to the sync policy made at the same time are all kept", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      yield* Effect.all(
+        [
+          svc.patchSessionSync({ requireVerifiedHardware: false }),
+          svc.patchSessionSync({ excludedDomains: { add: ["one.test"] } }),
+          svc.patchSessionSync({ excludedDomains: { add: ["two.test"], remove: ["chase.com"] } }),
+          svc.patchSessionSync({ what: { openTabs: false } }),
+          svc.patchSessionSync({ what: { indexedDb: true }, targets: { desktop: false } }),
+          svc.patchSessionSync({ allowedDomains: { workspaceId: "work", add: ["corp.test"] } }),
+          svc.setSettings({ sessionMinutes: 60 }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const { sessionSync, sessionMinutes } = yield* svc.getSettings();
+      expect(sessionMinutes).toBe(60);
+      expect(sessionSync).toMatchObject({
+        enabled: true,
+        requireVerifiedHardware: false,
+        what: { cookiesAndAuth: true, openTabs: false, siteStorage: true, indexedDb: true },
+        targets: { browserTee: true, desktop: false },
+        workspaces: [
+          { id: "default", allowedDomains: [] },
+          { id: "personal", allowedDomains: [] },
+          { id: "work", allowedDomains: ["corp.test"] },
+        ],
+      });
+      expect(sessionSync.excludedDomains).toEqual(
+        expect.arrayContaining(["one.test", "two.test", "irs.gov"]),
+      );
+      expect(sessionSync.excludedDomains).not.toContain("chase.com");
+    }).pipe(Effect.provide(makeStoreLayer({}))),
+  );
+
+  it.effect("what the panel is shown tells one sign-in from the next, and no secret", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const shown = (secret: string, credentialGeneration: number) =>
+        svc
+          .setSettings({
+            executorUrl: "https://tank.example",
+            executorApiKey: secret,
+            credentialGeneration,
+          })
+          .pipe(Effect.map(redactSettings));
+      const first = yield* shown("secret-one", 1);
+      const second = yield* shown("secret-two", 2);
+      expect(sameBinding(syncBinding(first), syncBinding(first))).toBe(true);
+      expect(sameBinding(syncBinding(first), syncBinding(second))).toBe(false);
+      expect(JSON.stringify([first, second, syncBinding(second)])).not.toContain("secret-");
+
+      // A change of policy keeps the sign-in, and still makes another binding.
+      const patched = redactSettings(yield* svc.patchSessionSync({ what: { openTabs: false } }));
+      expect(patched.credentialGeneration).toBe(2);
+      expect(sameBinding(syncBinding(second), syncBinding(patched))).toBe(false);
+    }).pipe(Effect.provide(makeStoreLayer({}))),
   );
 });

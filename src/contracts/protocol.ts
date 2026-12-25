@@ -40,6 +40,11 @@ export const BROWSER_TOOL_NAMES = Object.freeze([
   "evaluate",
   "pdf",
   "viewport.set",
+  "act",
+  "clickAt",
+  "drag",
+  "hotkey",
+  "session.sync.status",
 ] as const);
 
 export type BrowserToolName = (typeof BROWSER_TOOL_NAMES)[number];

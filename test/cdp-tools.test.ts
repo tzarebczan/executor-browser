@@ -729,6 +729,126 @@ describe("cdp-tools buffer isolation", () => {
     );
   });
 
+  const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+  type Mouse = { type: string; x: number; y: number; buttons?: number };
+  /** Records mouse events; `answer` may hold one back or fail it. */
+  const recordMouse = (answer: (event: Mouse, seen: Mouse[]) => unknown = () => ({})) => {
+    const seen: Mouse[] = [];
+    state.sendCommand = (method, params) => {
+      if (method !== "Input.dispatchMouseEvent") return {};
+      const event = params as unknown as Mouse;
+      seen.push(event);
+      return answer(event, seen);
+    };
+    return seen;
+  };
+  const gestures = [
+    { kind: "click", at: { x: 1, y: 1 }, button: "right", clicks: 1 },
+    { kind: "drag", from: { x: 1, y: 1 }, to: { x: 25, y: 1 } },
+  ] as const;
+
+  test("lets go of the button when a dialog opens during the press", async () => {
+    for (const gesture of gestures) {
+      const seen = recordMouse((event) => {
+        if (event.type !== "mousePressed") return {};
+        setTimeout(() => emitEvent(36, "Page.javascriptDialogOpening", { type: "alert" }), 1);
+        return new Promise(() => {});
+      });
+      const result = await Effect.runPromise(
+        CdpTools.pipe(
+          Effect.flatMap((cdp) => cdp.dispatchGesture(36, gesture, scope)),
+          Effect.provide(CdpToolsLive),
+        ),
+      );
+      expect(result.dialog?.type).toBe("alert");
+      expect(seen.map(({ type }) => type)).toEqual(["mouseMoved", "mousePressed", "mouseReleased"]);
+    }
+  });
+
+  test("tries a failed release once more, and waits for it", async () => {
+    for (const gesture of gestures) {
+      let done = false;
+      const seen = recordMouse(async (event, all) => {
+        if (event.type !== "mouseReleased") return {};
+        if (all.filter(({ type }) => type === "mouseReleased").length === 1) {
+          throw new Error("release failed");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        done = true;
+        return {};
+      });
+      const exit = await Effect.runPromiseExit(
+        CdpTools.pipe(
+          Effect.flatMap((cdp) => cdp.dispatchGesture(37, gesture, scope)),
+          Effect.provide(CdpToolsLive),
+        ),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect(seen.filter(({ type }) => type === "mouseReleased")).toHaveLength(2);
+      expect(done).toBe(true);
+    }
+  });
+
+  test("an interrupted gesture releases where the pointer is, even if nothing answers", async () => {
+    const seen = recordMouse((event, all) =>
+      event.type === "mouseReleased" || all.length < 5 ? {} : new Promise(() => {}),
+    );
+    const outcome = await Effect.runPromise(
+      CdpTools.pipe(
+        Effect.flatMap((cdp) => cdp.dispatchGesture(38, gestures[1], scope)),
+        Effect.timeoutOption(50),
+        Effect.provide(CdpToolsLive),
+      ),
+    );
+    expect(outcome._tag).toBe("None");
+    expect(seen.at(-1)).toMatchObject({ type: "mouseReleased", buttons: 0, x: seen.at(-2)!.x });
+    expect(seen.at(-1)!.x).toBeLessThan(25);
+
+    const stuck = recordMouse((event) =>
+      event.type === "mouseMoved" ? {} : new Promise(() => {}),
+    );
+    const startedAt = Date.now();
+    await Effect.runPromise(
+      CdpTools.pipe(
+        Effect.flatMap((cdp) => cdp.dispatchGesture(38, gestures[0], scope)),
+        Effect.timeoutOption(50),
+        Effect.provide(CdpToolsLive),
+      ),
+    );
+    expect(stuck.at(-1)?.type).toBe("mouseReleased");
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  test("an interrupted wait for the release ends soon, and sends no second one", async () => {
+    for (const gesture of gestures) {
+      let fail = () => {};
+      const seen = recordMouse((event) =>
+        event.type === "mouseReleased"
+          ? new Promise((_resolve, reject) => {
+              fail = () => reject(new Error("too late"));
+            })
+          : {},
+      );
+      const releases = () => seen.filter(({ type }) => type === "mouseReleased").length;
+      const startedAt = Date.now();
+      const outcome = await Effect.runPromise(
+        CdpTools.pipe(
+          Effect.flatMap((cdp) => cdp.dispatchGesture(39, gesture, scope)),
+          Effect.timeoutOption(50),
+          Effect.provide(CdpToolsLive),
+        ),
+      );
+      expect(outcome._tag).toBe("None");
+      // One bounded wait of 250 ms for the release, not the 500 ms given to a stuck gesture.
+      expect(Date.now() - startedAt).toBeLessThan(480);
+      expect(releases()).toBe(1);
+      // By now the button may be down for another gesture.
+      fail();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(releases()).toBe(1);
+    }
+  });
+
   test("dispatchMouse and dispatchKey race synchronous JS dialogs and return dialog info immediately", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {

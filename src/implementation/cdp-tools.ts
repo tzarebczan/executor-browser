@@ -1,7 +1,12 @@
 import { Context, Effect, Layer } from "effect";
+import type { MouseButton } from "../contracts/cua.ts";
+import type { Point, PointerGesture } from "./cua-tools.ts";
 import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_EVENTS = 500;
+const DRAG_STEPS = 12;
+const RELEASE_TIMEOUT_MS = 250;
+const BUTTON_BITS = { left: 1, right: 2, middle: 4 } as const;
 const MAX_EVAL_STRING_CHARS = 512_000;
 const VALID_CONSOLE_LEVELS = new Set([
   "all",
@@ -114,6 +119,18 @@ function sendCdp(tabId: number, method: string, params: Record<string, unknown> 
   return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
+/** Waits for work to end either way, but no longer than `ms`. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  await Promise.race([work.then(noop, noop), timeout]);
+  clearTimeout(timer);
+}
+
+const noop = () => {};
+
 export interface CdpAccessScope {
   readonly origin?: string | undefined;
   readonly sessionId?: string | null | undefined;
@@ -135,6 +152,12 @@ export class CdpTools extends Context.Service<
       kind: "click" | "dblclick" | "hover",
       x: number,
       y: number,
+      scope?: CdpAccessScope,
+    ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
+    /** A click or drag at viewport coordinates, with whatever button was asked for. */
+    readonly dispatchGesture: (
+      tabId: number,
+      gesture: PointerGesture,
       scope?: CdpAccessScope,
     ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
     readonly dispatchKey: (
@@ -838,68 +861,170 @@ export const CdpToolsLive = Layer.effect(
       }
     };
 
+    /** An abort ends the wait. The work goes on, and its failure is no longer anyone's concern. */
+    const untilAborted = async <T>(work: Promise<T>, signal: AbortSignal): Promise<T> => {
+      let stop = () => {};
+      const aborted = new Promise<never>((_resolve, reject) => {
+        stop = () => reject(new Error("The gesture was interrupted"));
+        if (signal.aborted) stop();
+        else signal.addEventListener("abort", stop, { once: true });
+      });
+      try {
+        return await Promise.race([work, aborted]);
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    };
+
+    /** A dialog, or null once the page took the event. An abort ends the wait for either. */
+    const sendMouse = async (
+      tabId: number,
+      params: Record<string, unknown>,
+      signal: AbortSignal,
+    ): Promise<DialogRecord | null> => {
+      signal.throwIfAborted();
+      const sent = await untilAborted(
+        raceDialogPromise(tabId, sendCdp(tabId, "Input.dispatchMouseEvent", params)),
+        signal,
+      );
+      return sent.kind === "dialog" ? sent.dialog : null;
+    };
+
+    /**
+     * Presses, runs `whileHeld`, and lets go where the pointer then is. Every way out of here has
+     * tried to release the button, so the page is not left with one held down.
+     */
+    const withButtonHeld = async (
+      tabId: number,
+      press: { readonly at: Point; readonly button: MouseButton; readonly clickCount: number },
+      signal: AbortSignal,
+      whileHeld: (
+        moveTo: (at: Point) => Promise<DialogRecord | null>,
+      ) => Promise<DialogRecord | null>,
+    ): Promise<DialogRecord | null> => {
+      const { button, clickCount } = press;
+      let at = press.at;
+      let pressed = false;
+      let released = false;
+      let releasing = null as Promise<unknown> | null;
+      const event = (type: string, buttons: number) => ({ type, ...at, button, buttons });
+      const release = () => {
+        releasing = sendCdp(tabId, "Input.dispatchMouseEvent", {
+          ...event("mouseReleased", 0),
+          clickCount,
+        }).then(() => {
+          released = true;
+        });
+        return releasing;
+      };
+      try {
+        signal.throwIfAborted();
+        // Counted before Chrome answers: a dialog can hold the answer back after the press.
+        pressed = true;
+        const opened = await sendMouse(
+          tabId,
+          { ...event("mousePressed", BUTTON_BITS[button]), clickCount },
+          signal,
+        );
+        if (opened) return opened;
+        const interrupted = await whileHeld((to) => {
+          at = to;
+          return sendMouse(tabId, event("mouseMoved", BUTTON_BITS[button]), signal);
+        });
+        if (interrupted) return interrupted;
+        const settled = await untilAborted(raceDialogPromise(tabId, release()), signal);
+        return settled.kind === "dialog" ? settled.dialog : null;
+      } finally {
+        if (pressed && !released) {
+          // A release that is still on its way is waited for; only a failed one is repeated, and
+          // never after the wait, when the button may already be down for another gesture.
+          let waiting = true;
+          await settleWithin(
+            releasing ? releasing.catch(() => (waiting ? release() : undefined)) : release(),
+            RELEASE_TIMEOUT_MS,
+          );
+          waiting = false;
+        }
+      }
+    };
+
+    const clickAt = async (
+      tabId: number,
+      click: { readonly at: Point; readonly button: MouseButton; readonly clicks: number },
+      signal: AbortSignal,
+    ): Promise<DialogRecord | null> => {
+      const { at, button, clicks } = click;
+      let dialog = await sendMouse(tabId, { type: "mouseMoved", ...at, button: "none" }, signal);
+      for (let clickCount = 1; !dialog && clickCount <= clicks; clickCount += 1) {
+        dialog = await withButtonHeld(tabId, { at, button, clickCount }, signal, async () => null);
+      }
+      return dialog;
+    };
+
     const dispatchMouseImpl = async (
       tabId: number,
       kind: "click" | "dblclick" | "hover",
       x: number,
       y: number,
-      scope: CdpAccessScope = {},
+      scope: CdpAccessScope,
+      signal: AbortSignal,
     ): Promise<{ readonly dialog?: OpenDialogInfo | undefined }> => {
       await ensureDebugger(tabId, scope);
-      const sendRaced = (params: Record<string, unknown>) =>
-        raceDialogPromise(tabId, sendCdp(tabId, "Input.dispatchMouseEvent", params));
-
-      const moved = await sendRaced({
-        type: "mouseMoved",
-        x,
-        y,
-        button: "none",
-      });
-      if (moved.kind === "dialog") return { dialog: moved.dialog };
-      if (kind === "hover") return {};
-
-      const pressed = await sendRaced({
-        type: "mousePressed",
-        x,
-        y,
-        button: "left",
-        buttons: 1,
-        clickCount: 1,
-      });
-      if (pressed.kind === "dialog") return { dialog: pressed.dialog };
-
-      const released = await sendRaced({
-        type: "mouseReleased",
-        x,
-        y,
-        button: "left",
-        buttons: 0,
-        clickCount: 1,
-      });
-      if (released.kind === "dialog") return { dialog: released.dialog };
-
-      if (kind === "dblclick") {
-        const pressed2 = await sendRaced({
-          type: "mousePressed",
-          x,
-          y,
-          button: "left",
-          buttons: 1,
-          clickCount: 2,
-        });
-        if (pressed2.kind === "dialog") return { dialog: pressed2.dialog };
-        const released2 = await sendRaced({
-          type: "mouseReleased",
-          x,
-          y,
-          button: "left",
-          buttons: 0,
-          clickCount: 2,
-        });
-        if (released2.kind === "dialog") return { dialog: released2.dialog };
-      }
-      return {};
+      const clicks = { hover: 0, click: 1, dblclick: 2 }[kind];
+      const dialog = await clickAt(tabId, { at: { x, y }, button: "left", clicks }, signal);
+      return dialog ? { dialog } : {};
     };
+
+    const dispatchGestureImpl = async (
+      tabId: number,
+      gesture: PointerGesture,
+      scope: CdpAccessScope,
+      signal: AbortSignal,
+    ): Promise<{ readonly dialog?: OpenDialogInfo | undefined }> => {
+      await ensureDebugger(tabId, scope);
+      if (gesture.kind === "click") {
+        const dialog = await clickAt(tabId, gesture, signal);
+        return dialog ? { dialog } : {};
+      }
+      const { from, to } = gesture;
+      const dialog =
+        (await sendMouse(tabId, { type: "mouseMoved", ...from, button: "none" }, signal)) ??
+        (await withButtonHeld(
+          tabId,
+          { at: from, button: "left", clickCount: 1 },
+          signal,
+          async (moveTo) => {
+            for (let step = 1; step <= DRAG_STEPS; step += 1) {
+              const part = step / DRAG_STEPS;
+              const opened = await moveTo({
+                x: Math.round(from.x + (to.x - from.x) * part),
+                y: Math.round(from.y + (to.y - from.y) * part),
+              });
+              if (opened) return opened;
+            }
+            return null;
+          },
+        ));
+      return dialog ? { dialog } : {};
+    };
+
+    /** On interruption, waits for a gesture to let go of its button, but not for ever. */
+    const gestureEffect = <T>(run: (signal: AbortSignal) => Promise<T>) =>
+      Effect.suspend(() => {
+        const controller = new AbortController();
+        const running = run(controller.signal);
+        return Effect.tryPromise({
+          try: () => running,
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }).pipe(
+          Effect.onInterrupt(() =>
+            Effect.promise(() => {
+              controller.abort();
+              return settleWithin(running, 2 * RELEASE_TIMEOUT_MS);
+            }),
+          ),
+        );
+      });
 
     const dispatchKeyImpl = async (
       tabId: number,
@@ -958,10 +1083,9 @@ export const CdpToolsLive = Layer.effect(
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
       dispatchMouse: (tabId, kind, x, y, scope) =>
-        Effect.tryPromise({
-          try: () => dispatchMouseImpl(tabId, kind, x, y, scope),
-          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-        }),
+        gestureEffect((signal) => dispatchMouseImpl(tabId, kind, x, y, scope ?? {}, signal)),
+      dispatchGesture: (tabId, gesture, scope) =>
+        gestureEffect((signal) => dispatchGestureImpl(tabId, gesture, scope ?? {}, signal)),
       dispatchKey: (tabId, key, modifiers, scope) =>
         Effect.tryPromise({
           try: () => dispatchKeyImpl(tabId, key, modifiers, scope),

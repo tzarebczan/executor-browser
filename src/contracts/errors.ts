@@ -13,6 +13,7 @@ export const TOOL_CODES = Object.freeze({
   unsupported: "TOOL_NOT_SUPPORTED",
   failed: "TOOL_FAILED",
   timeout: "TIMEOUT",
+  screenshotBlocked: "SCREENSHOT_BLOCKED",
 } as const);
 
 export const AccessCode = Schema.Literals([
@@ -32,6 +33,7 @@ export const ToolCode = Schema.Literals([
   TOOL_CODES.unsupported,
   TOOL_CODES.failed,
   TOOL_CODES.timeout,
+  TOOL_CODES.screenshotBlocked,
 ]);
 export type ToolCode = typeof ToolCode.Type;
 
@@ -57,5 +59,7 @@ export class ExtensionRpcError extends Schema.TaggedError<ExtensionRpcError>()(
   "ExtensionRpcError",
   {
     message: Schema.String,
+    /** Why the background refused, where it says so. */
+    code: Schema.optionalKey(Schema.String),
   },
 ) {}

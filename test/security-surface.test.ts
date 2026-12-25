@@ -43,6 +43,15 @@ describe("security and shipped-asset invariants", () => {
     expect(background).not.toMatch(/pairFromWeb/);
   });
 
+  test("asks for cookies only when the user wants them synced", async () => {
+    const manifest = JSON.parse(await readFile(join(ROOT, "public/manifest.json"), "utf8")) as {
+      permissions: string[];
+      optional_permissions: string[];
+    };
+    expect(manifest.permissions).not.toContain("cookies");
+    expect(manifest.optional_permissions).toEqual(["cookies"]);
+  });
+
   test("uses one owned-tab source for both UI status and remote tools", async () => {
     const background = await readFile(join(ROOT, "src/background/index.ts"), "utf8");
     expect(background).toContain('from "../implementation/browser-tools.ts"');

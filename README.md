@@ -1,6 +1,6 @@
-# Executor Browser
+# Tank Browser
 
-Chrome MV3 side panel that pairs your live Chrome browser with **Executor** (Local, Self-Host, or Executor Cloud) so agents can drive tabs with scoped controls and no companion process or native messaging host.
+Chrome MV3 side panel that pairs your live Chrome browser with **Tank** or **Executor** (Local, Self-Host, Executor Cloud, or Home Tank) so agents can drive tabs with scoped controls and no companion process or native messaging host.
 
 Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-react`), React 19, Tailwind CSS v4 (vendored Geist fonts), Radix UI, Hugeicons, Vite, Vitest, `oxfmt`, and `oxlint`.
 
@@ -41,6 +41,8 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`) right under the setting you toggle, or leave either setting always on (with a warning if both are always on).
 - **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, active top-frame `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` report JavaScript dialogs so the agent can handle them without replaying the action.
 - **Transparent agent details and activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
+- **Session sync.** Review the sites you are signed in to and pull them into Tank, end-to-end encrypted, with controls per site, workspace and place. It needs server support that current Executor releases do not have yet. See [docs/SESSION-SYNC.md](docs/SESSION-SYNC.md).
+- **One action set for elements and coordinates.** Snapshots name elements `@e1`, `@e2`, …, and `act` takes the same actions as Desk's `BrowserControl`, plus coordinate clicks, drags and hotkeys.
 - **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
 ## Local vs Self-Host vs Executor Cloud
@@ -85,6 +87,29 @@ The dotted `tools.browser.user.<connection>` address in the side panel is a disp
 - Without a target, `type` requires a focused editable field. A targeted `press` fails if the element cannot receive focus. Native pointer actions reject covered elements.
 - On compatible Cloud servers, socket refresh finishes dispatched actions and transfers queued calls to the replacement connection. Older servers lack the drain acknowledgement. If a call loses its result, inspect the page before repeating an action.
 
+### Elements and coordinates
+
+`snapshot` gives each element a `ref`, `role`, `name`, `interactive` and `box`, and returns a `snapshotId`. Every element tool takes `ref` in place of `nodeIndex`. A `ref` names an element of the latest snapshot; pass `snapshotId` too to have an older one refused. `snapshot({ "screenshot": true })` adds a picture.
+
+`act` takes one action, either as `action` or as plain fields beside `tabId`:
+
+| Kind                         | Fields                                   | Developer tools     |
+| ---------------------------- | ---------------------------------------- | ------------------- |
+| `click`, `dblclick`, `hover` | `ref`                                    | Not needed          |
+| `type`                       | `ref`, `text`, `submit?`                 | Not needed          |
+| `press`                      | `key`, `ref?`                            | Not needed          |
+| `scroll`                     | `dx?`, `dy?`, `ref?`                     | Not needed          |
+| `waitFor`                    | `text`, `gone?`, `timeoutMs?`            | Not needed          |
+| `navigate`                   | `url`                                    | Not needed          |
+| `screenshot`                 | `format?`, `quality?`, `fullPage?`       | Only for `fullPage` |
+| `clickAt`                    | `x`, `y`, `button?`, `clicks?`, `space?` | Required            |
+| `drag`                       | `fromX`, `fromY`, `toX`, `toY`, `space?` | Required            |
+| `hotkey`                     | `keys`, modifiers first                  | Required            |
+
+`clickAt`, `drag` and `hotkey` are also tools of their own. Coordinates are CSS pixels of the viewport, from 0 up to but not including its width and height, or 0 to 1 with `space: "normalized"`, which fits a screenshot at any pixel density. The tab must be in front.
+
+The browser channel in current Executor releases accepts only the tool names and arguments it knows. `act`, `clickAt`, `drag`, `hotkey`, `session.sync.status`, `ref` and `snapshotId` work once the server lists them.
+
 ## Access controls & security
 
 | Control                   | Options                                    | Default           |
@@ -94,6 +119,8 @@ The dotted `tools.browser.user.<connection>` address in the side panel is a disp
 | **Sites in the group**    | Optional domain allowlist chips            | Any site in group |
 | **Timed window**          | `15 min` · `30 min` · `1 hour` · `2 hours` | `30 min`          |
 
+- **Screenshots** are refused while a password field is focused or filled in, on sites excluded from session sync (also when one is embedded in another page), and when any frame of the page can't be checked. **Allow sensitive screenshots** in the side panel lifts the first two, never an argument from an agent. A page that embeds the paired server, or that can't be checked in full, is always refused.
+- **`cookies` permission:** optional. Chrome asks for it the first time you press a session sync button while **Cookies & sign-ins** is on. Everything else works without it, and you can take it back in Chrome's extension settings.
 - No `externally_connectable`, no web-page messaging, and no local native messaging host.
 - No remote scripts, stylesheets, or CDN fonts. Geist Sans and Geist Mono are vendored locally.
 - Navigation is restricted to `http:` and `https:` URLs, and access policy is enforced inside the extension on every tool call.
@@ -140,7 +167,7 @@ Extension <-- WebSocket push (Cloud) ---------+
 ```
 
 - `src/contracts/`: Effect `Schema` definitions, tagged errors, RPC union, and `Context.Service` interfaces.
-- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`, `browser-identity`).
+- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`, `browser-identity`, `cua-tools`, `session-policy`, `session-seal`, `session-sync`).
 - `src/background/`: MV3 service worker entry point bundled to `extension/background.js`.
 - `src/ui/`, `src/panel/`, `src/options/`: React 19 + `@effect/atom-react` side panel and Options UI styled with Tailwind CSS v4 and Hugeicons.
 - `public/`: `manifest.json`, status icons, and vendored Geist fonts copied into `extension/` on build.

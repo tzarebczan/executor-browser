@@ -21,6 +21,7 @@ import {
 } from "../contracts/protocol.ts";
 import { RuntimeRequest, type ActiveTabState, type ExtensionStatus } from "../contracts/rpc.ts";
 import { ChromeAction, ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
+import type { SessionSyncError } from "../contracts/session-sync.ts";
 import {
   activeAuthMethod,
   activeBearerToken,
@@ -66,6 +67,7 @@ import {
   startDeviceAuthorization,
   type StartedDeviceAuthorization,
 } from "../implementation/oauth.ts";
+import { SessionSync, SessionSyncLive } from "../implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../implementation/settings-store.ts";
 
 const REMEMBERED_LIMIT = 5;
@@ -83,9 +85,9 @@ interface PersistedDeviceSignIn {
 }
 
 const RESTING_TITLES: Readonly<Record<Exclude<IconState, "active">, string>> = {
-  live: "Executor Browser, agents can control this browser",
-  error: "Executor Browser, set up, but not connected",
-  off: "Executor Browser, not set up yet",
+  live: "Tank Browser, agents can control this browser",
+  error: "Tank Browser, set up, but not connected",
+  off: "Tank Browser, not set up yet",
 };
 
 const BaseLive = Layer.mergeAll(
@@ -100,7 +102,8 @@ const CoreLive = Layer.mergeAll(SettingsStoreLive.pipe(Layer.provide(BaseLive)),
 );
 
 const ToolsLive = BrowserToolsLive.pipe(Layer.provideMerge(CoreLive));
-const BackgroundLive = BrowserChannelLive.pipe(Layer.provideMerge(ToolsLive));
+const ChannelLive = BrowserChannelLive.pipe(Layer.provideMerge(ToolsLive));
+const BackgroundLive = SessionSyncLive.pipe(Layer.provideMerge(ChannelLive));
 
 const appRuntime = ManagedRuntime.make(BackgroundLive);
 const indicatorFiberRef = Ref.makeUnsafe<Fiber.Fiber<void, never> | null>(null);
@@ -267,7 +270,7 @@ const onUseState = (event: UseStateEvent) =>
       yield* action.clearBadge();
       yield* action.paintIcon("active");
       yield* action.setTitle(
-        `Executor Browser, ${event.activeUse?.actor || "an agent"} is using ${event.activeUse?.tool || "the browser"}`,
+        `Tank Browser, ${event.activeUse?.actor || "an agent"} is using ${event.activeUse?.tool || "the browser"}`,
       );
       yield* updateOwnedGroup(true);
       return;
@@ -780,10 +783,7 @@ const describeActiveTab = (
   if (inGroup) {
     return { id: active.id, url, title, inGroup: true, canAdd: false };
   }
-  const blockedExecutor = isExecutorOrigin(url, settings.executorUrl, [
-    ...settings.knownExecutorUrls,
-    ...settings.protectedExecutorOrigins,
-  ]);
+  const blockedExecutor = isExecutorOrigin(url, settings);
   if (blockedExecutor) {
     return {
       id: active.id,
@@ -807,6 +807,18 @@ const describeActiveTab = (
   return { id: active.id, url, title, inGroup: false, canAdd: true };
 };
 
+/** Sync failures are fixed sentences without any session data, so the panel may show them. */
+const answerSync = <A extends object>(
+  run: (sync: SessionSync["Service"]) => Effect.Effect<A, SessionSyncError>,
+) =>
+  SessionSync.pipe(
+    Effect.flatMap(run),
+    Effect.map((value) => ({ ok: true as const, ...value })),
+    Effect.catch((error) =>
+      Effect.succeed({ ok: false as const, error: error.message, code: error.code }),
+    ),
+  );
+
 const handleRequest = (request: RuntimeRequest) =>
   Match.value(request).pipe(
     Match.tagsExhaustive({
@@ -816,6 +828,7 @@ const handleRequest = (request: RuntimeRequest) =>
           const tools = yield* BrowserTools;
           const channel = yield* BrowserChannel;
           const runtime = yield* ChromeRuntime;
+          const sessionSync = yield* SessionSync;
           const [
             settings,
             tabs,
@@ -825,6 +838,7 @@ const handleRequest = (request: RuntimeRequest) =>
             accessState,
             activity,
             deviceSignIn,
+            receiptsByWorkspace,
           ] = yield* Effect.all([
             settingsStore.getSettings(),
             tools.listAgentTabs(),
@@ -834,6 +848,7 @@ const handleRequest = (request: RuntimeRequest) =>
             getAccessState,
             settingsStore.getActivity(),
             Ref.get(deviceSignInRef),
+            sessionSync.receipts(),
           ]);
           const activeTab = describeActiveTab(activeRaw, settings, tabs);
           const signInActive =
@@ -862,6 +877,7 @@ const handleRequest = (request: RuntimeRequest) =>
             tabs: [...tabs],
             activeTab,
             activity: [...activity],
+            receiptsByWorkspace,
             manifestVersion: runtime.manifestVersion(),
           } satisfies ExtensionStatus;
         }),
@@ -1241,6 +1257,28 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* settingsStore.clearActivity();
           return { ok: true as const };
         }),
+      DiscoverSyncSites: ({ _tag, ...binding }) =>
+        answerSync((sync) => sync.discoverSites(binding)),
+      PatchSessionSync: ({ patch }) =>
+        SettingsStore.pipe(
+          Effect.flatMap((store) => store.patchSessionSync(patch)),
+          Effect.as({ ok: true as const }),
+          Effect.catch(() =>
+            Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
+          ),
+        ),
+      PushSessions: ({ _tag, origins, ...binding }) =>
+        answerSync((sync) =>
+          sync.pushSessions(binding, origins).pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
+      ApplySessions: ({ _tag, ...binding }) =>
+        answerSync((sync) =>
+          sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
+      GetSyncKey: () =>
+        answerSync((sync) => sync.getSyncKey().pipe(Effect.map((syncKey) => ({ syncKey })))),
+      SetSyncKey: ({ syncKey }) =>
+        answerSync((sync) => sync.setSyncKey(syncKey).pipe(Effect.as({}))),
     }),
   );
 

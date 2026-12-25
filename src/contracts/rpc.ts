@@ -16,6 +16,14 @@ import {
   OAuthDiscovery,
   ProbeResult,
 } from "./protocol.ts";
+import {
+  SessionSyncPatch,
+  SyncBinding,
+  SyncReceipts,
+  type SyncDiscovery,
+  type SyncErrorCode,
+  type SyncReceipt,
+} from "./session-sync.ts";
 import { RedactedSettings } from "./settings.ts";
 
 export const ActiveTabState = Schema.Struct({
@@ -40,6 +48,7 @@ export const ExtensionStatus = Schema.Struct({
   tabs: Schema.Array(ControlledTab),
   activeTab: Schema.optionalKey(Schema.NullOr(ActiveTabState)),
   activity: Schema.Array(ActivityEntry),
+  receiptsByWorkspace: Schema.optionalKey(SyncReceipts),
   manifestVersion: Schema.String,
 });
 export type ExtensionStatus = typeof ExtensionStatus.Type;
@@ -54,6 +63,7 @@ const SettingsPatchSchema = Schema.Struct({
   cdpMode: Schema.optionalKey(CdpMode),
   fullAccess: Schema.optionalKey(FullAccessMode),
   sessionMinutes: Schema.optionalKey(Schema.Number),
+  allowSensitiveScreenshots: Schema.optionalKey(Schema.Boolean),
 });
 
 export const RuntimeRequest = Schema.Union([
@@ -105,8 +115,23 @@ export const RuntimeRequest = Schema.Union([
     id: Schema.String,
   }),
   Schema.Struct({ _tag: Schema.Literal("ClearActivity") }),
+  Schema.Struct({ _tag: Schema.Literal("DiscoverSyncSites"), ...SyncBinding.fields }),
+  Schema.Struct({ _tag: Schema.Literal("PatchSessionSync"), patch: SessionSyncPatch }),
+  Schema.Struct({
+    _tag: Schema.Literal("PushSessions"),
+    ...SyncBinding.fields,
+    origins: Schema.Array(Schema.String),
+  }),
+  Schema.Struct({ _tag: Schema.Literal("ApplySessions"), ...SyncBinding.fields }),
+  Schema.Struct({ _tag: Schema.Literal("GetSyncKey") }),
+  Schema.Struct({ _tag: Schema.Literal("SetSyncKey"), syncKey: Schema.String }),
 ]);
 export type RuntimeRequest = typeof RuntimeRequest.Type;
+
+/** The panel's client turns `ok: false` into a failure that carries `error` and `code`. */
+type OrRefused<T> =
+  | ({ readonly ok: true } & T)
+  | { readonly ok: false; readonly error: string; readonly code?: SyncErrorCode };
 
 export interface RuntimeResponses {
   readonly GetStatus: ExtensionStatus;
@@ -129,4 +154,10 @@ export interface RuntimeResponses {
   readonly RemoveAgentTab: { readonly ok: true; readonly removed: boolean };
   readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
   readonly ClearActivity: { readonly ok: true };
+  readonly DiscoverSyncSites: OrRefused<SyncDiscovery>;
+  readonly PatchSessionSync: OrRefused<unknown>;
+  readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
+  readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
+  readonly GetSyncKey: OrRefused<{ readonly syncKey: string }>;
+  readonly SetSyncKey: OrRefused<unknown>;
 }

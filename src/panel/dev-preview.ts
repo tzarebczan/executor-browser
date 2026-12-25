@@ -2,6 +2,21 @@ import { Effect, Layer, Match } from "effect";
 import { version } from "../../package.json";
 import { BROWSER_TOOL_NAMES } from "../contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
+import {
+  SESSION_SYNC_DEFAULTS,
+  type SyncBinding,
+  type SyncReceipt,
+  type SyncSite,
+} from "../contracts/session-sync.ts";
+import {
+  applySessionSyncPatch,
+  eligibleTargets,
+  policyAllows,
+  normalizeSessionSyncPolicy,
+  sameBinding,
+  syncBinding,
+} from "../implementation/session-policy.ts";
+import { isSyncKey } from "../implementation/session-seal.ts";
 import { ExtensionClient } from "./client.ts";
 
 export type DevPreset =
@@ -13,13 +28,19 @@ export type DevPreset =
   | "offline"
   | "unsupported"
   | "wide-open"
-  | "timed-session";
+  | "timed-session"
+  | "sync-unsupported"
+  | "sync-empty"
+  | "sync-partial"
+  | "sync-no-cookies"
+  | "sync-damaged";
 
 function buildPreset(preset: DevPreset): ExtensionStatus {
   const now = Date.now();
   const base: ExtensionStatus = {
     settings: {
       executorUrl: "https://app.executor.sh",
+      credentialGeneration: 1,
       hasApiKey: false,
       authMethod: "oauth",
       hasCredential: true,
@@ -43,6 +64,8 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       cdpMode: "off",
       fullAccess: "session",
       sessionMinutes: 30,
+      allowSensitiveScreenshots: false,
+      sessionSync: SESSION_SYNC_DEFAULTS,
     },
     executor: {
       ok: true,
@@ -277,6 +300,15 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       },
     };
   }
+  if (preset === "sync-damaged") {
+    return {
+      ...base,
+      settings: {
+        ...base.settings,
+        sessionSync: normalizeSessionSyncPolicy({ ...SESSION_SYNC_DEFAULTS, workspaceId: "gone" }),
+      },
+    };
+  }
   if (preset === "active-call") {
     return {
       ...base,
@@ -294,15 +326,64 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
   return base;
 }
 
+const site = (host: string, signedIn: boolean, open: boolean): SyncSite => ({
+  origin: `https://${host}`,
+  host,
+  signedIn,
+  open,
+});
+const PREVIEW_SITES = [
+  site("github.com", true, true),
+  site("linear.app", true, false),
+  site("news.example", false, true),
+];
+/** 32 zero bytes: a key with the right form that protects nothing. */
+const PREVIEW_KEY = `tank-sync-1.${"A".repeat(43)}`;
+const refuse = (error: string) => ({ ok: false as const, error });
+
 export function createDevPreviewLayer(initial: DevPreset = "connected") {
+  let preset = initial;
   let state = buildPreset(initial);
+  let syncKey = PREVIEW_KEY;
+  /** The key that the pretended server's sessions are sealed with. */
+  let sealedWith = PREVIEW_KEY;
+  /** Workspaces whose update from Tank was already brought back. */
+  let upToDate = new Set<string>();
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of listeners) listener();
   };
 
-  const setPreset = (preset: DevPreset) => {
-    state = buildPreset(preset);
+  /** Why nothing may start under these settings, as the background would say it. */
+  const settingsRefusal = (binding: SyncBinding) => {
+    if (!state.settings.sessionSync.enabled) return refuse("Session sync is paused.");
+    return sameBinding(binding, syncBinding(state.settings))
+      ? null
+      : refuse("Sync settings changed. Review and try again.");
+  };
+
+  /** Sending and bringing back also need the server; finding sites does not. */
+  const syncRefusal = (binding: SyncBinding) =>
+    settingsRefusal(binding) ??
+    (preset === "sync-unsupported"
+      ? refuse("This server does not support session sync yet.")
+      : null);
+
+  const keepReceipt = (receipt: SyncReceipt) => {
+    state = {
+      ...state,
+      receiptsByWorkspace: { ...state.receiptsByWorkspace, [receipt.workspaceId]: receipt },
+    };
+    notify();
+    return { ok: true as const, receipt };
+  };
+
+  const setPreset = (next: DevPreset) => {
+    preset = next;
+    state = buildPreset(next);
+    syncKey = PREVIEW_KEY;
+    sealedWith = PREVIEW_KEY;
+    upToDate = new Set();
     notify();
   };
 
@@ -421,10 +502,92 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               notify();
               return { ok: true as const };
             },
+            PatchSessionSync: ({ patch }) => {
+              const sessionSync = applySessionSyncPatch(state.settings.sessionSync, patch);
+              state = { ...state, settings: { ...state.settings, sessionSync } };
+              notify();
+              return { ok: true as const };
+            },
+            DiscoverSyncSites: (binding) => {
+              const { sessionSync } = state.settings;
+              return (
+                settingsRefusal(binding) ?? {
+                  ok: true as const,
+                  ...syncBinding(state.settings),
+                  sites:
+                    preset === "sync-empty"
+                      ? []
+                      : PREVIEW_SITES.filter(({ origin }) => policyAllows(origin, sessionSync)),
+                }
+              );
+            },
+            PushSessions: ({ origins, ...binding }) => {
+              const refusal = syncRefusal(binding);
+              if (refusal) return refusal;
+              const { sessionSync } = state.settings;
+              const allowed = origins.filter((origin) => policyAllows(origin, sessionSync));
+              if (allowed.length === 0) return refuse("None of these sites may be synced.");
+              const targets = eligibleTargets(sessionSync, [
+                { surface: "browser-tee", posture: "verified" },
+                { surface: "desktop-browser", posture: "not-confidential" },
+              ]);
+              if (targets.length === 0) {
+                return refuse(
+                  sessionSync.requireVerifiedHardware
+                    ? "No selected place runs on verified hardware right now, so nothing was sent."
+                    : "None of the selected places is available right now, so nothing was sent.",
+                );
+              }
+              sealedWith = syncKey;
+              const failed = preset === "sync-partial" && allowed.length > 1 ? 1 : 0;
+              return keepReceipt({
+                direction: "push",
+                workspaceId: sessionSync.workspaceId,
+                origins: allowed.length - failed,
+                partial: 0,
+                deferred: 0,
+                skipped: origins.length - allowed.length,
+                failed,
+                digest: `sha256:${"0".repeat(64)}`,
+                at: Date.now(),
+                targets,
+              });
+            },
+            ApplySessions: (request) => {
+              const refusal = syncRefusal(request);
+              if (refusal) return refusal;
+              if (syncKey !== sealedWith) {
+                return refuse("Tank uses another sync key. Use the same key here.");
+              }
+              const { workspaceId } = state.settings.sessionSync;
+              if (upToDate.has(workspaceId)) return refuse("There is nothing newer to apply.");
+              const partial = preset === "sync-partial" ? 1 : 0;
+              // What came back only in part is offered again.
+              if (partial === 0) upToDate.add(workspaceId);
+              return keepReceipt({
+                direction: "apply",
+                workspaceId,
+                origins: 2 - partial,
+                partial,
+                deferred: 0,
+                skipped: 0,
+                failed: 0,
+                digest: `sha256:${"0".repeat(64)}`,
+                at: Date.now(),
+                targets: [],
+              });
+            },
+            GetSyncKey: () => ({ ok: true as const, syncKey }),
+            SetSyncKey: (request) => {
+              if (!isSyncKey(request.syncKey)) return refuse("That is not a sync key.");
+              syncKey = request.syncKey.trim();
+              return { ok: true as const };
+            },
           }),
         );
         return response as RuntimeResponses[K];
       }),
+    requestCookieAccess: () => Effect.sync(() => preset !== "sync-no-cookies"),
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
     onStorageChange: (listener) => {

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Executor Browser",
+  "name": "Tank Browser",
   "version": "0.1.1",
-  "description": "Connect Chrome to Executor so your agents can drive browser tabs with scoped controls.",
+  "description": "Connect Chrome to Tank or Executor: scoped tab control for your agents, and end-to-end encrypted session sync.",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
@@ -14,7 +14,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "Executor Browser",
+    "default_title": "Tank Browser",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png"
@@ -37,5 +37,6 @@
     "debugger",
     "downloads"
   ],
+  "optional_permissions": ["cookies"],
   "host_permissions": ["<all_urls>"]
 }

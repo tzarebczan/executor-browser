@@ -48,7 +48,7 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
     <main className="mx-auto flex w-full max-w-[380px] flex-col gap-4 p-4">
       <header className="flex items-center gap-2 border-b border-border pb-3 font-mono text-[14px] font-medium tracking-[-0.03em]">
         <img src="./icons/icon48.png" alt="" className="size-5 rounded-[4px]" />
-        <span>executor</span>
+        <span>tank</span>
         <span className="rounded border border-border px-1.5 py-px font-sans text-[11px] font-normal text-muted-foreground">
           options
         </span>
