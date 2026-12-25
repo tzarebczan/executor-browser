@@ -1,0 +1,303 @@
+{
+  "about": "Made by scripts/export-x69-fixtures.mjs from Tank's simulator. Do not edit by hand.",
+  "source": {
+    "commit": "ccefccf77b8b5d02b7381f38cd8315398290d94b",
+    "contract": "client/contract/src/browser-sessions.ts",
+    "contractSha256": "89d99a5c5c269f35a0e18f419f60600e2016844fbfb2f03d40342a95dd66caed"
+  },
+  "limits": {
+    "ciphertextBytes": 524288,
+    "total": 200,
+    "perWorkspace": 64
+  },
+  "errorCodes": [
+    "browser_sessions.invalid_request",
+    "browser_sessions.forbidden",
+    "browser_sessions.not_found",
+    "browser_sessions.version_conflict",
+    "browser_sessions.too_large",
+    "browser_sessions.limit",
+    "browser_sessions.store_unavailable"
+  ],
+  "syncKey": "tank-sync-1.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "success": {
+    "put": {
+      "request": {
+        "method": "PUT",
+        "path": "/v1/computer/browser-sessions",
+        "body": {
+          "envelope": {
+            "v": 1,
+            "workspaceId": "work",
+            "origin": "https://github.com",
+            "alg": "AES-256-GCM",
+            "kdf": "HKDF-SHA-256",
+            "saltB64": "AQEBAQEBAQEBAQEBAQEBAQ",
+            "ivB64": "AQEBAQEBAQEBAQEB",
+            "ciphertextB64": "PecDVDpuGosrjni1iP09KZEihiuTjllsSqF7iQcaTegeOTvjRHQSbP8u_VGcR7BxwxWI-TiyMxW0tjRSkLw_8rqpp43P75OHjWQeJCSCLrwyppaurHceM0brmLfwR7Piz00pbuui40H-70uFTs9Z6Qt6Cy9mpq961Fs8FJ3iwr9-xWO0HhKGXtLRS8z3JPuhycf--hCaeaFzibnA5gt-phq2069qRGB12NR5wv5ifJy_5oEoBi8",
+            "bundleVersion": 41,
+            "keyId": "sk1_df250f6bf77b02440d2eda5a257cd3ed",
+            "digest": "sha256:860b6f2be41c1898a3d837728872ce41d2f2b96f317881da5ac459ad50ce3ca2"
+          },
+          "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+          "sourceDevice": "Laptop",
+          "hardwarePosture": "local",
+          "expectedVersion": 0
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "bundle": {
+            "id": "bsess_6dd04a46f9f9977635ed999da699f25c",
+            "workspaceId": "work",
+            "origin": "https://github.com",
+            "version": 1,
+            "createdAt": 1798234820172,
+            "updatedAt": 1798234820172,
+            "byteLength": 182,
+            "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+            "sourceDevice": "Laptop",
+            "hardwarePosture": "local"
+          }
+        }
+      }
+    },
+    "replace": {
+      "request": {
+        "method": "PUT",
+        "path": "/v1/computer/browser-sessions",
+        "body": {
+          "envelope": {
+            "v": 1,
+            "workspaceId": "work",
+            "origin": "https://github.com",
+            "alg": "AES-256-GCM",
+            "kdf": "HKDF-SHA-256",
+            "saltB64": "AgICAgICAgICAgICAgICAg",
+            "ivB64": "AgICAgICAgICAgIC",
+            "ciphertextB64": "YbXc9u45eBcHRlovXGpw_VnMnHdgf-jMIv0KNSyfIgZb70EXuKym1IhX9RrUDduDqaWmeXLTYVpxCFUvwB1jjiUchcE2ee7-6JQ6rSNl9NiwN51ASiwzyBzwcd1-oyxFa0A8KIxGAjwslV_lG_6VZKTdAKbi3Fxn0ZSBEIK50Pc7oP049DNLoc3QgeHYOUUvFlhvSRO7s4VtVAZKu8auFn4t7y7MKgRUOBmF7udUcqj4PwTK4N8",
+            "bundleVersion": 42,
+            "keyId": "sk1_df250f6bf77b02440d2eda5a257cd3ed",
+            "digest": "sha256:49d83939323e9379c3bfe1f386828ce6825dd5084adf31c788c8d2cdd7cb0feb"
+          },
+          "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+          "sourceDevice": "Laptop",
+          "hardwarePosture": "local",
+          "expectedVersion": 1
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "bundle": {
+            "id": "bsess_6dd04a46f9f9977635ed999da699f25c",
+            "workspaceId": "work",
+            "origin": "https://github.com",
+            "version": 2,
+            "createdAt": 1798234820172,
+            "updatedAt": 1798234820182,
+            "byteLength": 182,
+            "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+            "sourceDevice": "Laptop",
+            "hardwarePosture": "local"
+          }
+        }
+      }
+    },
+    "list": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/computer/browser-sessions?workspaceId=work"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "bundles": [
+            {
+              "id": "bsess_c91d4f610036a50170ebfd0e8e5511a6",
+              "workspaceId": "work",
+              "origin": "https://news.example",
+              "version": 1,
+              "createdAt": 1798234820185,
+              "updatedAt": 1798234820185,
+              "byteLength": 184,
+              "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+              "sourceDevice": "Laptop",
+              "hardwarePosture": "local"
+            },
+            {
+              "id": "bsess_6dd04a46f9f9977635ed999da699f25c",
+              "workspaceId": "work",
+              "origin": "https://github.com",
+              "version": 2,
+              "createdAt": 1798234820172,
+              "updatedAt": 1798234820182,
+              "byteLength": 182,
+              "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+              "sourceDevice": "Laptop",
+              "hardwarePosture": "local"
+            }
+          ],
+          "count": 2,
+          "limit": 200
+        }
+      }
+    },
+    "get": {
+      "request": {
+        "method": "GET",
+        "path": "/v1/computer/browser-sessions/bsess_6dd04a46f9f9977635ed999da699f25c"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "bundle": {
+            "id": "bsess_6dd04a46f9f9977635ed999da699f25c",
+            "workspaceId": "work",
+            "origin": "https://github.com",
+            "version": 2,
+            "createdAt": 1798234820172,
+            "updatedAt": 1798234820182,
+            "byteLength": 182,
+            "keyFingerprint": "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0",
+            "sourceDevice": "Laptop",
+            "hardwarePosture": "local",
+            "envelope": {
+              "v": 1,
+              "workspaceId": "work",
+              "origin": "https://github.com",
+              "alg": "AES-256-GCM",
+              "kdf": "HKDF-SHA-256",
+              "saltB64": "AgICAgICAgICAgICAgICAg",
+              "ivB64": "AgICAgICAgICAgIC",
+              "ciphertextB64": "YbXc9u45eBcHRlovXGpw_VnMnHdgf-jMIv0KNSyfIgZb70EXuKym1IhX9RrUDduDqaWmeXLTYVpxCFUvwB1jjiUchcE2ee7-6JQ6rSNl9NiwN51ASiwzyBzwcd1-oyxFa0A8KIxGAjwslV_lG_6VZKTdAKbi3Fxn0ZSBEIK50Pc7oP049DNLoc3QgeHYOUUvFlhvSRO7s4VtVAZKu8auFn4t7y7MKgRUOBmF7udUcqj4PwTK4N8",
+              "bundleVersion": 42,
+              "keyId": "sk1_df250f6bf77b02440d2eda5a257cd3ed",
+              "digest": "sha256:49d83939323e9379c3bfe1f386828ce6825dd5084adf31c788c8d2cdd7cb0feb"
+            }
+          }
+        }
+      }
+    },
+    "remove": {
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/computer/browser-sessions/bsess_6dd04a46f9f9977635ed999da699f25c"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "deleted": true,
+          "id": "bsess_6dd04a46f9f9977635ed999da699f25c"
+        }
+      }
+    },
+    "clear": {
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/computer/browser-sessions?workspaceId=work"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "simulated": true,
+          "confidentialVm": false,
+          "verified": false,
+          "verifiedConfidential": false,
+          "deletedCount": 1
+        }
+      }
+    }
+  },
+  "errors": [
+    {
+      "status": 409,
+      "body": {
+        "code": "browser_sessions.version_conflict",
+        "message": "The stored version is not the expected one. Nothing was changed.",
+        "retryable": false
+      }
+    },
+    {
+      "status": 413,
+      "body": {
+        "code": "browser_sessions.too_large",
+        "message": "The ciphertext may have at most 524288 bytes.",
+        "retryable": false
+      }
+    },
+    {
+      "status": 400,
+      "body": {
+        "code": "browser_sessions.invalid_request",
+        "message": "The sealed browser session is not valid.",
+        "retryable": false
+      }
+    },
+    {
+      "status": 404,
+      "body": {
+        "code": "browser_sessions.not_found",
+        "message": "No sealed browser session has this id.",
+        "retryable": false
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "simulated": true,
+        "confidentialVm": false,
+        "verified": false,
+        "verifiedConfidential": false,
+        "code": "auth.scope_missing"
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "simulated": true,
+        "confidentialVm": false,
+        "verified": false,
+        "verifiedConfidential": false,
+        "code": "connect.origin_refused"
+      }
+    },
+    {
+      "status": 403,
+      "body": {
+        "code": "browser_sessions.forbidden",
+        "message": "This session may not use the sealed browser sessions of the owner.",
+        "retryable": false
+      }
+    },
+    {
+      "status": 429,
+      "body": {
+        "code": "browser_sessions.limit",
+        "message": "A workspace keeps at most 64 sealed browser sessions.",
+        "retryable": false
+      }
+    }
+  ]
+}

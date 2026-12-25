@@ -5,6 +5,7 @@ import {
   SessionSyncError,
   type SealedSessionBundle,
 } from "../contracts/session-sync.ts";
+import { coversPublicSuffix } from "./public-suffix.ts";
 
 type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -13,6 +14,8 @@ const KEY_BYTES = 32;
 const SYNC_KEY_PREFIX = "tank-sync-1.";
 const SEAL_PURPOSE = "tank/session-bundle/v1/seal";
 const KEY_ID_PURPOSE = "tank/session-bundle/v1/key-id";
+
+const SUFFIX_COOKIE = "That session holds a cookie for a whole public suffix, such as co.uk.";
 
 const utf8 = (text: string): Bytes => encoder.encode(text) as Bytes;
 
@@ -63,6 +66,11 @@ export function isSyncKey(syncKey: string): boolean {
 const importRoot = (syncKey: string) =>
   crypto.subtle.importKey("raw", rootBytes(syncKey), "HKDF", false, ["deriveBits", "deriveKey"]);
 
+/** SHA-256 of the key's 32 random bytes, as Tank's `keyFingerprint`. It can't be turned back. */
+export async function syncKeyFingerprint(syncKey: string): Promise<string> {
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", rootBytes(syncKey))));
+}
+
 /** Names a key without telling anything about it. */
 export async function syncKeyId(syncKey: string): Promise<string> {
   const bits = await crypto.subtle.deriveBits(
@@ -112,6 +120,9 @@ export async function sealSessionBundle(
 ): Promise<SealedSessionBundle> {
   if (!Number.isSafeInteger(bundleVersion) || bundleVersion < 1) {
     throw new SessionSyncError({ code: "invalid", message: "The bundle version is not valid." });
+  }
+  if (bundle.cookies.some(coversPublicSuffix)) {
+    throw new SessionSyncError({ code: "invalid", message: SUFFIX_COOKIE });
   }
   const header: Header = {
     schema: SESSION_BUNDLE_SCHEMA,
@@ -178,6 +189,9 @@ export async function openSessionBundle(
   const bundle = Option.getOrNull(Schema.decodeUnknownOption(SessionBundle)(parsed));
   if (!bundle || bundle.origin !== sealed.origin || bundle.workspaceId !== workspaceId) {
     throw tampered();
+  }
+  if (bundle.cookies.some(coversPublicSuffix)) {
+    throw new SessionSyncError({ code: "invalid_bundle", message: SUFFIX_COOKIE });
   }
   return bundle;
 }

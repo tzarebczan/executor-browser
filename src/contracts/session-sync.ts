@@ -1,30 +1,10 @@
 import { Schema } from "effect";
 
 export const SESSION_BUNDLE_SCHEMA = "tank/session-bundle/v1";
-export const SESSION_PUSH_SCHEMA = "tank/session-push/v1";
-export const SESSION_SYNC_PATH = "/api/browser-bridge/session-sync";
 export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
 export const SYNC_LEDGER_KEY = "sessionSyncLedger";
 /** One receipt per workspace. */
 export const SYNC_RECEIPTS_KEY = "sessionSyncReceipts";
-
-/** Where a synced session may be used, and the browser kind Desk and Tank know it by. */
-export const SYNC_SURFACES = {
-  browserTee: "browser-tee",
-  desktop: "desktop-browser",
-  wasmBrowser: "wasm-browser",
-  homeCvm: "cvm-local",
-} as const;
-export type SyncTargetKey = keyof typeof SYNC_SURFACES;
-export const SYNC_TARGET_KEYS = Object.keys(SYNC_SURFACES) as readonly SyncTargetKey[];
-
-export const SyncSurface = Schema.Literals([
-  "browser-tee",
-  "desktop-browser",
-  "wasm-browser",
-  "cvm-local",
-]);
-export type SyncSurface = typeof SyncSurface.Type;
 
 export const SyncWhat = Schema.Struct({
   cookiesAndAuth: Schema.Boolean,
@@ -34,14 +14,6 @@ export const SyncWhat = Schema.Struct({
   indexedDb: Schema.Boolean,
 });
 export type SyncWhat = typeof SyncWhat.Type;
-
-export const SyncTargets = Schema.Struct({
-  browserTee: Schema.Boolean,
-  desktop: Schema.Boolean,
-  wasmBrowser: Schema.Boolean,
-  homeCvm: Schema.Boolean,
-});
-export type SyncTargets = typeof SyncTargets.Type;
 
 export const SyncWorkspace = Schema.Struct({
   id: Schema.String,
@@ -57,7 +29,13 @@ export type SyncPolicyProblem = typeof SyncPolicyProblem.Type;
 export const SessionSyncPolicy = Schema.Struct({
   enabled: Schema.Boolean,
   what: SyncWhat,
-  targets: SyncTargets,
+  /**
+   * What is sent is shared by the whole Tank workspace: every browser with the sync key and access to
+   * this Tank can open it. False: the user once chose single places, which Tank can't enforce, and has
+   * not agreed to this yet. Nothing is sent until then.
+   */
+  sharedAccessConfirmed: Schema.Boolean,
+  /** Send only to a Tank that says it runs on verified confidential hardware. */
   requireVerifiedHardware: Schema.Boolean,
   /** Empty while `problem` is set. */
   workspaceId: Schema.String,
@@ -84,14 +62,7 @@ export const SessionSyncPatch = Schema.Struct({
       indexedDb: Schema.optionalKey(Schema.Boolean),
     }),
   ),
-  targets: Schema.optionalKey(
-    Schema.Struct({
-      browserTee: Schema.optionalKey(Schema.Boolean),
-      desktop: Schema.optionalKey(Schema.Boolean),
-      wasmBrowser: Schema.optionalKey(Schema.Boolean),
-      homeCvm: Schema.optionalKey(Schema.Boolean),
-    }),
-  ),
+  sharedAccessConfirmed: Schema.optionalKey(Schema.Literal(true)),
   requireVerifiedHardware: Schema.optionalKey(Schema.Boolean),
   workspaceId: Schema.optionalKey(Schema.String),
   allowedDomains: Schema.optionalKey(
@@ -149,8 +120,10 @@ export const SENSITIVE_DOMAINS: readonly string[] = Object.freeze([
 export const SESSION_SYNC_DEFAULTS: SessionSyncPolicy = Object.freeze({
   enabled: true,
   what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
-  targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
-  requireVerifiedHardware: true,
+  // Nobody chose single places here, and the panel says who can open what before anything is sent.
+  sharedAccessConfirmed: true,
+  // The user's own browsers count as much as a Browser-TEE, so nothing asks for one by default.
+  requireVerifiedHardware: false,
   workspaceId: "default",
   workspaces: [
     { id: "default", allowedDomains: [] },
@@ -212,17 +185,11 @@ export const SealedSessionBundle = Schema.Struct({
 });
 export type SealedSessionBundle = typeof SealedSessionBundle.Type;
 
-export const SyncTargetReport = Schema.Struct({
-  surface: SyncSurface,
-  posture: Schema.Literals(["verified", "simulated", "unverified", "not-confidential"]),
-});
-export type SyncTargetReport = typeof SyncTargetReport.Type;
-
 /** Counts and digests only: no site names, no values. */
 export const SyncReceipt = Schema.Struct({
   direction: Schema.Literals(["push", "apply"]),
   workspaceId: Schema.String,
-  /** Sites that were sent, or restored in full. */
+  /** Sites that Tank took into the shared workspace, or that were restored in full. */
   origins: Schema.Number,
   /** Restored in part, or with data that Chrome can't take back. They are offered again. */
   partial: Schema.Number,
@@ -230,11 +197,20 @@ export const SyncReceipt = Schema.Struct({
   deferred: Schema.Number,
   /** Left out on purpose: excluded, not newer, or with nothing in them to sync. */
   skipped: Schema.Number,
-  /** Could not be opened or restored, or too large to send. */
+  /** Could not be opened or restored. */
   failed: Schema.Number,
+  /** Not sent, because the site holds more than Tank takes. */
+  tooLarge: Schema.optionalKey(Schema.Number),
+  /** Not known to be sent or restored, because the sync ended early. */
+  interrupted: Schema.optionalKey(Schema.Number),
+  /** Not sent, because what Tank has for the site does not open with the sync key used here. */
+  unopened: Schema.optionalKey(Schema.Number),
+  /** Not sent, because another browser changed them in Tank meanwhile. */
+  conflicts: Schema.optionalKey(Schema.Number),
+  /** Not sent, because Tank or the workspace is full. */
+  overLimit: Schema.optionalKey(Schema.Number),
   digest: Schema.String,
   at: Schema.Number,
-  targets: Schema.Array(SyncSurface),
 });
 export type SyncReceipt = typeof SyncReceipt.Type;
 
@@ -260,8 +236,17 @@ export const SyncErrorCode = Schema.Literals([
   "paused",
   "excluded",
   "not_connected",
+  "unreachable",
+  /** Tank answered, but it, or what it stores in, does not work now. That is about no single site. */
+  "store_unavailable",
+  "forbidden",
+  "conflict",
+  "not_found",
+  "limit",
   "unsupported",
-  "no_target",
+  "unconfirmed_access",
+  "unverified_hardware",
+  "unopened",
   "wrong_key",
   "wrong_workspace",
   "tampered",

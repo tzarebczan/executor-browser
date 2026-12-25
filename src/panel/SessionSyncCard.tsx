@@ -11,7 +11,6 @@ import {
   type SyncReceipt,
   type SyncReceipts,
   type SyncSite,
-  type SyncTargetKey,
   type SyncWhat,
 } from "../contracts/session-sync.ts";
 import type { RedactedSettings } from "../contracts/settings.ts";
@@ -30,12 +29,8 @@ const WHAT: ReadonlyArray<readonly [keyof SyncWhat, string, string]> = [
   ["indexedDb", "Database names", "Names and versions only, never contents"],
 ];
 
-const WHERE: ReadonlyArray<readonly [SyncTargetKey, string, string]> = [
-  ["browserTee", "Browser-TEE", "A cloud browser on confidential hardware"],
-  ["desktop", "Desktop", "The browser of a linked desktop"],
-  ["wasmBrowser", "This browser", "The browser that Tank runs inside a tab"],
-  ["homeCvm", "Home", "The browser inside your Home Tank"],
-];
+const SHARED_ACCESS =
+  "Every browser with your sync key and access to this Tank can open what you sync, in the cloud, on a desktop or at home. Tank can't limit it to some of them.";
 
 const plural = (count: number) => `${count} site${count === 1 ? "" : "s"}`;
 
@@ -51,16 +46,29 @@ export function syncStatusLine(
   if (!receipt) return "Ready · Nothing sent yet";
   const verb = receipt.direction === "push" ? "Synced" : "Updated";
   const partly = receipt.partial > 0 ? ` · ${receipt.partial} only in part` : "";
-  return `${verb} · ${plural(receipt.origins)}${partly} · End-to-end encrypted`;
+  const to = receipt.direction === "push" ? " to the Tank workspace" : "";
+  const { interrupted = 0 } = receipt;
+  const early = interrupted > 0 ? ` · Stopped early, ${plural(interrupted)} not confirmed` : "";
+  return `${verb} · ${plural(receipt.origins)}${to}${partly}${early} · End-to-end encrypted`;
 }
 
-function receiptNotice(receipt: SyncReceipt): string {
+export function receiptNotice(receipt: SyncReceipt): string {
   const { direction, origins, partial, deferred, skipped, failed } = receipt;
+  const { tooLarge = 0, interrupted = 0, unopened = 0, conflicts = 0, overLimit = 0 } = receipt;
   const parts =
     direction === "push"
       ? [
           skipped > 0 && `${plural(skipped)} left out: excluded, or with nothing to sync.`,
-          failed > 0 && `${plural(failed)} left out: too much data.`,
+          tooLarge > 0 && `${plural(tooLarge)} left out: too much data.`,
+          interrupted > 0 &&
+            `${plural(interrupted)} not confirmed: the sync stopped early. Sync again to send the rest.`,
+          unopened > 0 &&
+            `${plural(unopened)} not replaced: what Tank has does not open with your sync key.`,
+          // Only in a receipt of an earlier version, which did not keep the reasons apart.
+          failed > 0 && `${plural(failed)} not sent.`,
+          conflicts > 0 &&
+            `${plural(conflicts)} not replaced: another browser synced meanwhile. Sync again to send yours.`,
+          overLimit > 0 && `${plural(overLimit)} left out: Tank is full.`,
         ]
       : [
           `Brought ${plural(origins)} back into Chrome.`,
@@ -68,9 +76,21 @@ function receiptNotice(receipt: SyncReceipt): string {
             `${plural(partial)} only in part. Open tabs and database names can't be put back; anything else may work on another try.`,
           deferred > 0 && `${plural(deferred)} must be open in a tab first.`,
           failed > 0 && `${plural(failed)} could not be restored.`,
+          interrupted > 0 && `${plural(interrupted)} not reached: it stopped early.`,
         ];
   return parts.filter(Boolean).join(" ");
 }
+
+/** Whether something went wrong with a site, other than what the user left out on purpose. */
+const hasProblem = (receipt: SyncReceipt): boolean =>
+  [
+    receipt.failed,
+    receipt.tooLarge,
+    receipt.interrupted,
+    receipt.unopened,
+    receipt.conflicts,
+    receipt.overLimit,
+  ].some((count = 0) => count > 0);
 
 const errorOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
   Exit.isFailure(exit) ? Option.getOrNull(Cause.findErrorOption(exit.cause)) : null;
@@ -393,7 +413,7 @@ export function SessionSyncCard({
       if (Exit.isFailure(exit)) return syncFailure(exit);
       closeDrawer();
       const text = receiptNotice(exit.value);
-      return text ? { text, bad: exit.value.failed > 0 } : null;
+      return text ? { text, bad: hasProblem(exit.value) } : null;
     });
 
   const handleApply = () =>
@@ -403,7 +423,7 @@ export function SessionSyncCard({
       const exit = await apply(binding);
       return Exit.isFailure(exit)
         ? syncFailure(exit)
-        : { text: receiptNotice(exit.value), bad: exit.value.failed > 0 };
+        : { text: receiptNotice(exit.value), bad: hasProblem(exit.value) };
     });
 
   const handleCopyKey = () =>
@@ -427,12 +447,8 @@ export function SessionSyncCard({
         : { text: "This browser now uses that sync key.", bad: false };
     });
 
-  const labelsOf = <K extends string>(
-    rows: ReadonlyArray<readonly [K, string, string]>,
-    flags: Readonly<Record<K, boolean>>,
-  ) =>
-    rows
-      .filter(([key]) => flags[key])
+  const dataLabels =
+    WHAT.filter(([key]) => policy.what[key])
       .map(([, label]) => label)
       .join(", ") || "Nothing";
 
@@ -493,7 +509,30 @@ export function SessionSyncCard({
         </div>
       )}
 
-      {policy.enabled && sites === null && (
+      {policy.enabled && !policy.sharedAccessConfirmed && (
+        <div
+          role="group"
+          aria-label="Confirm who can open synced sites"
+          className="flex flex-col gap-2 rounded-md border border-border bg-muted p-3"
+        >
+          <p className="text-xs text-foreground">
+            The old choice of places, such as Desktop or Home, is gone, because Tank never kept to
+            it. Nothing is sent until you confirm who can open it.
+          </p>
+          <p className="text-xs text-muted-foreground">{SHARED_ACCESS}</p>
+          <Button
+            type="button"
+            size="sm"
+            className="w-full"
+            disabled={blocked}
+            onClick={() => save({ sharedAccessConfirmed: true })}
+          >
+            Share with the whole workspace
+          </Button>
+        </div>
+      )}
+
+      {policy.enabled && policy.sharedAccessConfirmed && sites === null && (
         <Button
           type="button"
           size="sm"
@@ -506,7 +545,7 @@ export function SessionSyncCard({
         </Button>
       )}
 
-      {policy.enabled && sites !== null && (
+      {policy.enabled && policy.sharedAccessConfirmed && sites !== null && (
         <div
           role="group"
           aria-label="Review sites"
@@ -564,13 +603,13 @@ export function SessionSyncCard({
           >
             <dt>To</dt>
             <dd className="text-foreground">
-              {labelsOf(WHERE, policy.targets)}
-              {policy.requireVerifiedHardware && " (verified hardware only)"}
+              The shared Tank workspace {workspaceName(policy.workspaceId)}
+              {policy.requireVerifiedHardware && " (only if Tank is on verified hardware)"}
             </dd>
-            <dt>Workspace</dt>
-            <dd className="text-foreground">{workspaceName(policy.workspaceId)}</dd>
+            <dt>Opens in</dt>
+            <dd className="text-foreground">Every browser with your sync key and this Tank</dd>
             <dt>Data</dt>
-            <dd className="text-foreground">{labelsOf(WHAT, policy.what)}</dd>
+            <dd className="text-foreground">{dataLabels}</dd>
           </dl>
           <div className="flex gap-2">
             <Button
@@ -628,21 +667,9 @@ export function SessionSyncCard({
             </div>
           </div>
 
-          <div role="group" aria-label="Where to sync" className="flex flex-col gap-1.5">
-            <p className="text-xs text-muted-foreground">Where</p>
-            <div className="flex flex-wrap gap-1.5">
-              {WHERE.map(([key, label, title]) => (
-                <Chip
-                  key={key}
-                  title={title}
-                  pressed={policy.targets[key]}
-                  disabled={busy}
-                  onToggle={() => save({ targets: { [key]: !policy.targets[key] } })}
-                >
-                  {label}
-                </Chip>
-              ))}
-            </div>
+          <div role="group" aria-label="Who can open it" className="flex flex-col gap-1.5">
+            <p className="text-xs text-muted-foreground">Who can open it</p>
+            <p className="text-[11px] text-muted-foreground">{SHARED_ACCESS}</p>
             <label className="mt-1 flex items-start gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
@@ -654,7 +681,7 @@ export function SessionSyncCard({
               <span>
                 Only sync to verified hardware
                 <span className="block text-[11px] text-muted-foreground">
-                  Desktop and other ordinary machines get nothing while this is on.
+                  Nothing is sent unless your Tank says it runs on verified hardware.
                 </span>
               </span>
             </label>

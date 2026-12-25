@@ -41,7 +41,7 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the Executor tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`) right under the setting you toggle, or leave either setting always on (with a warning if both are always on).
 - **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, active top-frame `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` report JavaScript dialogs so the agent can handle them without replaying the action.
 - **Transparent agent details and activity.** Expand **What agents can do** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
-- **Session sync.** Review the sites you are signed in to and pull them into Tank, end-to-end encrypted, with controls per site, workspace and place. It needs server support that current Executor releases do not have yet. See [docs/SESSION-SYNC.md](docs/SESSION-SYNC.md).
+- **Session sync.** Review the sites you are signed in to and pull them into Tank, end-to-end encrypted, with controls per site, workspace and place. It uses Tank's `/v1/computer/browser-sessions`; which servers work today is in the status note there. See [docs/SESSION-SYNC.md](docs/SESSION-SYNC.md).
 - **One action set for elements and coordinates.** Snapshots name elements `@e1`, `@e2`, …, and `act` takes the same actions as Desk's `BrowserControl`, plus coordinate clicks, drags and hotkeys.
 - **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the Chrome **Tab group title** in inline Settings (reconnects live when changed).
 
@@ -167,7 +167,7 @@ Extension <-- WebSocket push (Cloud) ---------+
 ```
 
 - `src/contracts/`: Effect `Schema` definitions, tagged errors, RPC union, and `Context.Service` interfaces.
-- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`, `browser-identity`, `cua-tools`, `session-policy`, `session-seal`, `session-sync`).
+- `src/implementation/`: Effect v4 services (`SettingsStore`, `BrowserTools`, `CdpTools`, `BrowserChannel`, `oauth`, `discovery`, `access-policy`, `activity`, `redact`, `key-help`, `browser-identity`, `cua-tools`, `session-policy`, `session-seal`, `session-sync`, `tank-session-transport`, `public-suffix`).
 - `src/background/`: MV3 service worker entry point bundled to `extension/background.js`.
 - `src/ui/`, `src/panel/`, `src/options/`: React 19 + `@effect/atom-react` side panel and Options UI styled with Tailwind CSS v4 and Hugeicons.
 - `public/`: `manifest.json`, status icons, and vendored Geist fonts copied into `extension/` on build.

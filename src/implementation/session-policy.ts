@@ -1,18 +1,15 @@
 import {
   SESSION_SYNC_DEFAULTS,
-  SYNC_SURFACES,
-  SYNC_TARGET_KEYS,
   type DomainChange,
   type SessionSyncPatch,
   type SessionSyncPolicy,
   type SyncBinding,
   type SyncPolicyProblem,
-  type SyncSurface,
-  type SyncTargetReport,
   type SyncWhat,
   type SyncWorkspace,
 } from "../contracts/session-sync.ts";
 import type { ExtensionSettings } from "../contracts/settings.ts";
+import type { TankPosture } from "../contracts/tank-browser-sessions.ts";
 import {
   hostAllowed,
   isAllowedPageUrl,
@@ -66,6 +63,20 @@ function readWorkspaces(raw: unknown): {
   };
 }
 
+/** The places of an earlier version. Tank never knew of them, so they were no limit at all. */
+const EARLIER_PLACES = { browserTee: false, desktop: false, wasmBrowser: false, homeCvm: false };
+
+/**
+ * Whether the user agreed that the whole workspace shares what is sent. An earlier policy that left
+ * out any place did not, whoever chose that. Null: neither the answer nor the places can be read.
+ */
+function readSharedAccess(record: Record<string, unknown>): boolean | null {
+  const { sharedAccessConfirmed: confirmed } = record;
+  if (confirmed !== undefined) return typeof confirmed === "boolean" ? confirmed : null;
+  const places = readFlags(record.targets, EARLIER_PLACES);
+  return places && Object.values(places).every(Boolean);
+}
+
 /**
  * Nothing stored means a fresh install, which gets the defaults. A stored policy that can't be read
  * is never replaced by them: it is switched off, without a workspace, until the user picks one.
@@ -75,14 +86,14 @@ export function normalizeSessionSyncPolicy(raw: unknown): SessionSyncPolicy {
   const record = asRecord(raw);
   const { workspaces, complete } = readWorkspaces(record.workspaces);
   const what = readFlags(record.what, SESSION_SYNC_DEFAULTS.what);
-  const targets = readFlags(record.targets, SESSION_SYNC_DEFAULTS.targets);
+  const sharedAccess = readSharedAccess(record);
   const excludedDomains = readDomains(record.excludedDomains);
   const readable =
     typeof record.enabled === "boolean" &&
     typeof record.requireVerifiedHardware === "boolean" &&
     complete &&
     what !== null &&
-    targets !== null &&
+    sharedAccess !== null &&
     excludedDomains !== null;
   const known = workspaces.some(({ id }) => id === record.workspaceId);
   const problem: SyncPolicyProblem | null = !readable
@@ -95,7 +106,7 @@ export function normalizeSessionSyncPolicy(raw: unknown): SessionSyncPolicy {
   return {
     enabled: problem === null && record.enabled === true,
     what: what ?? SESSION_SYNC_DEFAULTS.what,
-    targets: targets ?? SESSION_SYNC_DEFAULTS.targets,
+    sharedAccessConfirmed: sharedAccess === true,
     requireVerifiedHardware: record.requireVerifiedHardware !== false,
     workspaceId: problem === null ? (record.workspaceId as string) : "",
     workspaces: workspaces.length > 0 ? workspaces : SESSION_SYNC_DEFAULTS.workspaces,
@@ -120,12 +131,11 @@ export function applySessionSyncPatch(
   policy: SessionSyncPolicy,
   patch: SessionSyncPatch,
 ): SessionSyncPolicy {
-  const { what, targets, allowedDomains, excludedDomains, ...plain } = patch;
+  const { what, allowedDomains, excludedDomains, ...plain } = patch;
   return normalizeSessionSyncPolicy({
     ...policy,
     ...plain,
     what: { ...policy.what, ...what },
-    targets: { ...policy.targets, ...targets },
     workspaces: allowedDomains
       ? policy.workspaces.map((item) =>
           item.id === allowedDomains.workspaceId
@@ -144,7 +154,7 @@ export const policyRevision = (policy: SessionSyncPolicy): string =>
   JSON.stringify([
     policy.enabled,
     Object.keys(SESSION_SYNC_DEFAULTS.what).map((key) => policy.what[key as keyof SyncWhat]),
-    SYNC_TARGET_KEYS.map((key) => policy.targets[key]),
+    policy.sharedAccessConfirmed,
     policy.requireVerifiedHardware,
     policy.workspaceId,
     policy.workspaces.map(({ id, allowedDomains }) => [id, allowedDomains]),
@@ -200,17 +210,8 @@ export function isSyncableOrigin(origin: string, settings: SyncScopeSettings): b
   return policyAllows(origin, policy);
 }
 
-/** The places a push may go to: switched on, there, and verified while the policy asks for it. */
-export function eligibleTargets(
-  policy: SessionSyncPolicy,
-  reported: readonly SyncTargetReport[],
-): readonly SyncSurface[] {
-  const wanted = new Set<string>(
-    SYNC_TARGET_KEYS.filter((key) => policy.targets[key]).map((key) => SYNC_SURFACES[key]),
-  );
-  const fit = reported.filter(
-    ({ surface, posture }) =>
-      wanted.has(surface) && (!policy.requireVerifiedHardware || posture === "verified"),
-  );
-  return [...new Set(fit.map(({ surface }) => surface))];
-}
+/** Whether this Tank is one that the user lets sessions go to, by what it says about its hardware. */
+export const meetsHardwarePolicy = (
+  policy: Pick<SessionSyncPolicy, "requireVerifiedHardware">,
+  tank: Pick<TankPosture, "verifiedConfidential">,
+): boolean => !policy.requireVerifiedHardware || tank.verifiedConfidential;
