@@ -19,6 +19,7 @@ import {
   normalizeHosts,
 } from "./access-policy.ts";
 import { modernizeActivity } from "./activity.ts";
+import { normalizeSessionSyncPolicy } from "./session-policy.ts";
 
 function resolveCdpMode(
   raw: Record<string, unknown> | undefined,
@@ -144,6 +145,8 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
       5,
       Math.min(240, Number(raw.sessionMinutes) || SETTINGS_DEFAULTS.sessionMinutes),
     ),
+    allowSensitiveScreenshots: raw.allowSensitiveScreenshots === true,
+    sessionSync: normalizeSessionSyncPolicy(raw.sessionSync),
   };
 }
 

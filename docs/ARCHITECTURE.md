@@ -33,6 +33,12 @@ By default, automation stays in the **tab group created and owned by the extensi
 
 The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to Executor as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
 
+Every screenshot first checks all frames for a password field in use and the site against the exclusion list, and is refused when either applies or the check fails.
+
+## Session sync
+
+`SessionSync` captures, seals and applies sessions on request from the side panel. See [SESSION-SYNC.md](SESSION-SYNC.md).
+
 ## Security notes
 
 - No `externally_connectable` and no web-page messaging into the extension.

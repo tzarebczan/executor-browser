@@ -1,6 +1,7 @@
 import { Clock, Context, Duration, Effect, Layer } from "effect";
 import { ACCESS_CODES, BrowserAccessError, TOOL_CODES } from "../contracts/errors.ts";
 import { BROWSER_TOOL_NAMES, TOOL_PREFIX_RE, type ControlledTab } from "../contracts/protocol.ts";
+import type { ElementBox } from "../contracts/cua.ts";
 import { ChromeStorage } from "../contracts/services.ts";
 import { GROUP_MIGRATION_KEY, GROUP_STORAGE_KEY } from "../contracts/settings.ts";
 import {
@@ -18,7 +19,22 @@ import {
   type BlockedOriginDescriptor,
 } from "./access-policy.ts";
 import { base64ByteLength, CdpTools, type CdpAccessScope } from "./cdp-tools.ts";
+import {
+  actionToolCall,
+  elementRef,
+  implicitRole,
+  inspectFrame,
+  parseVisualAction,
+  screenshotRefusal,
+  toViewportPoint,
+  withResolvedRef,
+  type Point,
+  type PointerGesture,
+  type VisualTool,
+} from "./cua-tools.ts";
 import { redactUrl } from "./redact.ts";
+import { isExcludedUrl } from "./session-policy.ts";
+import { readSyncReceipt } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 
 const GROUP_TITLE_DEFAULT = "Executor";
@@ -51,6 +67,10 @@ interface SnapshotNode {
   readonly selector: string;
   readonly x: number;
   readonly y: number;
+  readonly ref?: string | undefined;
+  readonly interactive?: boolean | undefined;
+  /** In the viewport's CSS pixels. Left out inside embedded frames, whose place is not known. */
+  readonly box?: ElementBox | undefined;
   readonly frameId?: number | undefined;
   readonly __searchScore?: number | undefined;
 }
@@ -115,13 +135,20 @@ export const BrowserToolsLive = Layer.effect(
       }
     };
 
-    const resolveSnapshotHandle = (tab: chrome.tabs.Tab, nodeIndex: number) => {
+    const resolveSnapshotHandle = (
+      tab: chrome.tabs.Tab,
+      nodeIndex: number,
+      expectedSnapshotId?: unknown,
+    ) => {
       if (!Number.isInteger(nodeIndex) || nodeIndex < 0) {
         return { ok: false as const, error: "nodeIndex must be a non-negative integer" };
       }
       const cached = tab.id != null ? snapshotHandles.get(tab.id) : undefined;
       if (!cached || cached.url !== tab.url) {
         clearSnapshotHandle(tab.id);
+        return { ok: false as const, error: "Snapshot handle expired; take a new snapshot" };
+      }
+      if (expectedSnapshotId !== undefined && expectedSnapshotId !== cached.snapshotId) {
         return { ok: false as const, error: "Snapshot handle expired; take a new snapshot" };
       }
       if (nodeIndex >= cached.nodes.length) {
@@ -911,6 +938,13 @@ export const BrowserToolsLive = Layer.effect(
                           selector: selectorFor(el),
                           x: Math.round(r.x + r.width / 2),
                           y: Math.round(r.y + r.height / 2),
+                          interactive,
+                          box: {
+                            x: Math.round(r.x),
+                            y: Math.round(r.y),
+                            width: Math.round(r.width),
+                            height: Math.round(r.height),
+                          },
                         });
                         if (opts.search) {
                           nodes.sort((a, b) => (b.__searchScore ?? 0) - (a.__searchScore ?? 0));
@@ -1000,7 +1034,12 @@ export const BrowserToolsLive = Layer.effect(
           node.index = index;
         });
         const nodes: SnapshotNode[] = sliced.map(
-          ({ frameNodeIndex: _fni, __searchScore: _score, ...pub }) => pub,
+          ({ frameNodeIndex: _fni, __searchScore: _score, box, ...pub }) => ({
+            ...pub,
+            role: pub.role ?? implicitRole(pub.tag, pub.type),
+            ...(options.remember !== false ? { ref: elementRef(pub.index) } : {}),
+            ...(box && !pub.frameId ? { box } : {}),
+          }),
         );
         const result = {
           url: top?.url || tab.url || "",
@@ -1008,6 +1047,7 @@ export const BrowserToolsLive = Layer.effect(
           nodes,
           totalNodes,
           truncated,
+          ...(snapshotId > 0 ? { snapshotId } : {}),
         };
         if (result.url && options.remember !== false) {
           rememberSnapshot(tab.id, { url: result.url, snapshotId, nodes: sliced });
@@ -1034,7 +1074,7 @@ export const BrowserToolsLive = Layer.effect(
         let frameNodeIndex: number | undefined;
         const nodeIndex = typeof args.nodeIndex === "number" ? args.nodeIndex : undefined;
         if (nodeIndex != null) {
-          const resolved = resolveSnapshotHandle(tab, nodeIndex);
+          const resolved = resolveSnapshotHandle(tab, nodeIndex, args.snapshotId);
           if (!resolved.ok) return resolved;
           selector = resolved.handle.selector;
           frameId = resolved.handle.frameId;
@@ -1473,6 +1513,39 @@ export const BrowserToolsLive = Layer.effect(
         };
       });
 
+    /** The answers of every frame, or null when the page can't be looked at. */
+    const inspectPage = (tabId: number, points: readonly Point[] = [], space = "css") =>
+      Effect.gen(function* () {
+        const { settings } = yield* getAccessState;
+        const blocked = blockedOriginDescriptors(settings.executorUrl, settings.knownExecutorUrls);
+        const frames = yield* Effect.tryPromise({
+          try: () =>
+            chrome.scripting.executeScript({
+              target: { tabId, allFrames: true },
+              args: [[...points], space, blocked],
+              func: inspectFrame,
+            }),
+          catch: () => null,
+        }).pipe(Effect.catch(() => Effect.succeed(null)));
+        return frames?.map((frame) => frame.result ?? null) ?? null;
+      });
+
+    /** Why a picture of this tab must not be given to an agent. Null: it may. */
+    const screenshotBlock = (tab: chrome.tabs.Tab) =>
+      Effect.gen(function* () {
+        const settings = yield* settingsStore.getSettings();
+        if (settings.allowSensitiveScreenshots) return null;
+        const error = screenshotRefusal({
+          excluded: [tab.url, tab.pendingUrl].some((url) =>
+            isExcludedUrl(url, settings.sessionSync.excludedDomains),
+          ),
+          frames: yield* inspectPage(tab.id!),
+        });
+        return error === null
+          ? null
+          : { ok: false as const, error, code: TOOL_CODES.screenshotBlocked };
+      });
+
     const screenshot = (tabId: number | null, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {
         if (args.format !== undefined && args.format !== "jpeg" && args.format !== "png") {
@@ -1547,6 +1620,9 @@ export const BrowserToolsLive = Layer.effect(
                 code: ACCESS_CODES.outsideGroup,
               };
             }
+            // Right before the picture: a field may have taken the focus since the call began.
+            const privacyBlock = yield* screenshotBlock(before);
+            if (privacyBlock) return privacyBlock;
             const dataUrl = yield* Effect.tryPromise({
               try: () =>
                 chrome.tabs.captureVisibleTab(
@@ -1680,7 +1756,7 @@ export const BrowserToolsLive = Layer.effect(
 
         let target: Record<string, unknown> = args;
         if (typeof args.nodeIndex === "number") {
-          const resolved = resolveSnapshotHandle(tab, args.nodeIndex);
+          const resolved = resolveSnapshotHandle(tab, args.nodeIndex, args.snapshotId);
           if (!resolved.ok) return resolved;
           target = {
             ...args,
@@ -2247,6 +2323,114 @@ export const BrowserToolsLive = Layer.effect(
         };
       }).pipe(Effect.catch((error) => snapshotActionFailure(args, error)));
 
+    /** Trusted input at coordinates or to whatever has the focus. Only with Developer tools on. */
+    const visualAction = (
+      tabId: number | null,
+      tool: VisualTool,
+      args: Record<string, unknown> = {},
+    ) =>
+      Effect.gen(function* () {
+        const parsed = parseVisualAction(tool, args);
+        if (!parsed.ok) return parsed;
+        const action = parsed.value;
+        const tab = yield* resolveTab(tabId, tool);
+        if (!tab?.id) return { ok: false, error: "No controllable tab", code: TOOL_CODES.noTab };
+        const groupId = yield* getOwnedGroupId;
+        const access = yield* assertToolAccess({ tool, tab, groupId, advanced: true });
+        const dialogBlocked = openDialogFailure(tab.id);
+        if (dialogBlocked) return dialogBlocked;
+        if (tab.active === false) {
+          return {
+            ok: false,
+            error: `${tool} requires the tab to be active; call tabs.activate first`,
+          };
+        }
+
+        const space = action.tool === "hotkey" ? "css" : (action.input.space ?? "css");
+        const frames = yield* inspectPage(tab.id, action.points, space);
+        const top = frames?.find((frame) => frame?.top);
+        if (!frames || !top) return { ok: false, error: "Could not look at the page first" };
+        // Input goes to whatever lies there, so an embedded page needs the same permission as a tab.
+        const intoFrame = action.tool === "hotkey" ? top.focusInFrame : top.onFrame.some(Boolean);
+        if (intoFrame && effectiveAllowedHosts(access.settings).length > 0) {
+          return {
+            ok: false,
+            error: "Frames are unavailable while a site allowlist is set",
+            code: ACCESS_CODES.hostNotAllowed,
+          };
+        }
+        if (intoFrame && frames.some((frame) => frame?.blocked)) {
+          return {
+            ok: false,
+            error: "Cannot run browser tools in a restricted frame.",
+            code: ACCESS_CODES.hostNotAllowed,
+          };
+        }
+
+        const points: Point[] = [];
+        for (const point of action.points) {
+          const placed = toViewportPoint(point, space, top.viewport);
+          if (!placed.ok) return placed;
+          points.push(placed.value);
+        }
+        const scope = yield* tryCdpScope(tab, tool);
+        if (!scope) {
+          return {
+            ok: false,
+            error: "Chrome debugger API is unavailable",
+            code: TOOL_CODES.failed,
+          };
+        }
+        const dispatch =
+          action.tool === "hotkey"
+            ? cdpTools.dispatchKey(tab.id, action.hotkey.key, action.hotkey.modifiers, scope)
+            : cdpTools.dispatchGesture(
+                tab.id,
+                action.tool === "clickAt"
+                  ? ({
+                      kind: "click",
+                      at: points[0]!,
+                      button: action.input.button ?? "left",
+                      clicks: action.input.clicks ?? 1,
+                    } satisfies PointerGesture)
+                  : ({ kind: "drag", from: points[0]!, to: points[1]! } satisfies PointerGesture),
+                scope,
+              );
+        const { value, navigated } = yield* withNavigationWatch(
+          tab.id,
+          dispatch.pipe(
+            Effect.map(({ dialog }) =>
+              dialog ? dialogOpenedResult(tool, dialog) : { ok: true as const },
+            ),
+          ),
+        );
+        if (navigated) clearSnapshotHandle(tab.id);
+        return {
+          ...value,
+          tabId: tab.id,
+          url: yield* settledUrl(tab.id, tab.url ?? ""),
+          ...(navigated ? { navigated: true } : {}),
+        };
+      });
+
+    /** A refused picture does not cost the agent the snapshot itself. */
+    const snapshotWithScreenshot = (tabId: number | null, args: Record<string, unknown>) =>
+      Effect.gen(function* () {
+        const result = yield* takeSnapshot(tabId, args);
+        if (!result.ok || args.screenshot !== true) return result;
+        const { tab } = result as { tab: { id: number } };
+        const picture = (yield* screenshot(tab.id, {
+          ...(args.format !== undefined ? { format: args.format } : {}),
+          ...(args.quality !== undefined ? { quality: args.quality } : {}),
+        })) as Record<string, unknown>;
+        return picture.ok === true
+          ? {
+              ...result,
+              screenshot: { dataUrl: picture.dataUrl, mime: picture.mime, bytes: picture.bytes },
+            }
+          : { ...result, screenshotError: { error: picture.error, code: picture.code } };
+      });
+
     const historyAction = (
       tabId: number | null,
       action: "back" | "forward" | "reload",
@@ -2683,6 +2867,10 @@ export const BrowserToolsLive = Layer.effect(
               ? (access.session?.expiresAt ?? null)
               : null,
         };
+        if (tool === "screenshot") {
+          const privacyBlock = yield* screenshotBlock(tab);
+          if (privacyBlock) return privacyBlock;
+        }
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);
         const evalNavigated =
           tool === "evaluate" && result.ok === false && result.navigated === true;
@@ -2758,9 +2946,18 @@ export const BrowserToolsLive = Layer.effect(
         return result;
       });
 
-    const dispatchBrowserTool = (tool: string, args: Record<string, unknown> = {}) =>
+    const dispatchBrowserTool = (requestedTool: string, requestedArgs: Record<string, unknown>) =>
       Effect.gen(function* () {
-        const name = String(tool || "").replace(TOOL_PREFIX_RE, "");
+        const requested = String(requestedTool || "").replace(TOOL_PREFIX_RE, "");
+        const call =
+          requested === "act"
+            ? actionToolCall(requestedArgs)
+            : { ok: true as const, value: { tool: requested, args: requestedArgs } };
+        if (!call.ok) return call;
+        const name = call.value.tool;
+        const target = withResolvedRef(call.value.args);
+        if (!target.ok) return target;
+        const args = target.value;
         const rawTabId = args.tabId ?? args.tab_id ?? null;
         const tabId = rawTabId != null ? Number(rawTabId) : null;
 
@@ -2771,6 +2968,16 @@ export const BrowserToolsLive = Layer.effect(
           yield* endControlSession;
           yield* cdpTools.detachAll();
           return { ok: true, stopped: true };
+        }
+
+        if (name === "session.sync.status") {
+          const { sessionSync } = yield* settingsStore.getSettings();
+          return {
+            ok: true,
+            enabled: sessionSync.enabled,
+            workspaceId: sessionSync.workspaceId,
+            lastSync: yield* readSyncReceipt,
+          };
         }
 
         const access = yield* getAccessState;
@@ -2844,7 +3051,7 @@ export const BrowserToolsLive = Layer.effect(
           case "snapshot":
           case "take_snapshot":
           case "takeSnapshot":
-            return yield* takeSnapshot(tabId, args);
+            return yield* snapshotWithScreenshot(tabId, args);
 
           case "find":
             return yield* findElements(tabId, args);
@@ -2864,6 +3071,11 @@ export const BrowserToolsLive = Layer.effect(
           case "scroll":
           case "upload":
             return yield* domAction(tabId, name, args);
+
+          case "clickAt":
+          case "drag":
+          case "hotkey":
+            return yield* visualAction(tabId, name, args);
 
           case "type":
           case "fill":

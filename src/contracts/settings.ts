@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import { ACCESS_DEFAULTS, AccessMode, CdpMode, FullAccessMode } from "./access.ts";
+import { SESSION_SYNC_DEFAULTS, SessionSyncPolicy } from "./session-sync.ts";
 
 export const SETTINGS_KEY = "settings";
 export const ACTIVITY_KEY = "activity";
@@ -41,6 +42,9 @@ export const ExtensionSettings = Schema.Struct({
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
+  /** Lets an agent take pictures of password fields and excluded sites. */
+  allowSensitiveScreenshots: Schema.Boolean,
+  sessionSync: SessionSyncPolicy,
 });
 export type ExtensionSettings = typeof ExtensionSettings.Type;
 
@@ -65,6 +69,9 @@ export const RedactedSettings = Schema.Struct({
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
+  /** Lets an agent take pictures of password fields and excluded sites. */
+  allowSensitiveScreenshots: Schema.Boolean,
+  sessionSync: SessionSyncPolicy,
 });
 export type RedactedSettings = typeof RedactedSettings.Type;
 
@@ -94,6 +101,8 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   knownExecutorUrls: [],
   protectedExecutorOrigins: [],
   ...ACCESS_DEFAULTS,
+  allowSensitiveScreenshots: false,
+  sessionSync: SESSION_SYNC_DEFAULTS,
 });
 
 export const originOf = (url: string | undefined): string => {
@@ -181,5 +190,7 @@ export const redactSettings = (settings: ExtensionSettings): RedactedSettings =>
     cdpMode: settings.cdpMode,
     fullAccess: settings.fullAccess,
     sessionMinutes: settings.sessionMinutes,
+    allowSensitiveScreenshots: settings.allowSensitiveScreenshots,
+    sessionSync: settings.sessionSync,
   };
 };

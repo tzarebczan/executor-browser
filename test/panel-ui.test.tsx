@@ -5,6 +5,7 @@ import { Effect, Layer, Match } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/contracts/rpc.ts";
+import { SESSION_SYNC_DEFAULTS } from "../src/contracts/session-sync.ts";
 import { OptionsApp } from "../src/options/OptionsApp.tsx";
 import { PanelApp } from "../src/panel/App.tsx";
 import { createExtensionAtoms, deriveGlance } from "../src/panel/atoms.ts";
@@ -38,6 +39,8 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
       cdpMode: "off",
       fullAccess: "session",
       sessionMinutes: 30,
+      allowSensitiveScreenshots: false,
+      sessionSync: SESSION_SYNC_DEFAULTS,
     },
     executor: {
       ok: true,
@@ -200,6 +203,48 @@ function makeTestHarness(initial: ExtensionStatus) {
               current = { ...current, activity: [] };
               return { ok: true as const };
             },
+            DiscoverSyncSites: () => ({
+              ok: true as const,
+              sites: [
+                {
+                  origin: "https://github.com",
+                  host: "github.com",
+                  signedIn: true,
+                  open: true,
+                },
+                {
+                  origin: "https://linear.app",
+                  host: "linear.app",
+                  signedIn: true,
+                  open: false,
+                },
+                {
+                  origin: "https://news.example",
+                  host: "news.example",
+                  signedIn: false,
+                  open: true,
+                },
+              ],
+            }),
+            PushSessions: ({ origins }) => {
+              const receipt = {
+                direction: "push" as const,
+                workspaceId: current.settings.sessionSync.workspaceId,
+                origins: origins.length,
+                skipped: 0,
+                digest: `sha256:${"0".repeat(64)}`,
+                at: Date.now(),
+                targets: ["browser-tee" as const],
+              };
+              current = { ...current, syncReceipt: receipt };
+              return { ok: true as const, receipt };
+            },
+            ApplySessions: () => ({
+              ok: false as const,
+              error: "There is nothing newer to apply.",
+            }),
+            GetSyncKey: () => ({ ok: true as const, syncKey: "tank-sync-1.preview" }),
+            SetSyncKey: () => ({ ok: true as const }),
           }),
         );
         return result as RuntimeResponses[K];
@@ -549,6 +594,11 @@ describe("panel UI", () => {
               RemoveAgentTab: () => ({ ok: true as const, removed: true }),
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
+              DiscoverSyncSites: () => ({ ok: true as const, sites: [] }),
+              PushSessions: () => ({ ok: false as const, error: "unused" }),
+              ApplySessions: () => ({ ok: false as const, error: "unused" }),
+              GetSyncKey: () => ({ ok: false as const, error: "unused" }),
+              SetSyncKey: () => ({ ok: true as const }),
             }),
           );
           return result as RuntimeResponses[K];
@@ -671,6 +721,11 @@ describe("panel UI", () => {
               RemoveAgentTab: () => ({ ok: true as const, removed: true }),
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
+              DiscoverSyncSites: () => ({ ok: true as const, sites: [] }),
+              PushSessions: () => ({ ok: false as const, error: "unused" }),
+              ApplySessions: () => ({ ok: false as const, error: "unused" }),
+              GetSyncKey: () => ({ ok: false as const, error: "unused" }),
+              SetSyncKey: () => ({ ok: true as const }),
             }),
           );
           return result as RuntimeResponses[K];
@@ -870,5 +925,91 @@ describe("panel UI", () => {
       name: "Executor pages can't be added",
     });
     expect((disabledBtn as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  const renderPanel = (status: ExtensionStatus) => {
+    const harness = makeTestHarness(status);
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={harness.atoms} autoBoot={false} />
+      </RegistryProvider>,
+    );
+    const savedPolicy = () =>
+      harness.calls
+        .flatMap((call) =>
+          call._tag === "SaveSettings" && call.settings.sessionSync
+            ? [call.settings.sessionSync]
+            : [],
+        )
+        .at(-1);
+    return { ...harness, savedPolicy };
+  };
+
+  test("session sync is on once paired, says that nothing was sent, and is absent before pairing", async () => {
+    renderPanel(makeStatus());
+    const toggle = await screen.findByRole("switch", { name: "Session sync" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Ready · Nothing sent yet")).toBeTruthy();
+    cleanup();
+
+    const paired = makeStatus();
+    renderPanel(
+      makeStatus({
+        settings: { ...paired.settings, hasCredential: false, authMethod: "none" },
+        channel: { ...paired.channel, running: false, mode: "idle" },
+      }),
+    );
+    await screen.findByLabelText("Executor");
+    expect(screen.queryByRole("switch", { name: "Session sync" })).toBeNull();
+  });
+
+  test("pulling sends only the reviewed sites and then shows the count", async () => {
+    const { calls } = renderPanel(makeStatus());
+    fireEvent.click(await screen.findByRole("button", { name: "Pull sessions into Tank" }));
+    const github = await screen.findByRole("button", { name: "github.com" });
+    expect(github.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "news.example" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(calls.some((call) => call._tag === "PushSessions")).toBe(false);
+
+    fireEvent.click(github);
+    fireEvent.click(screen.getByRole("button", { name: "Sync selected" }));
+    await screen.findByText("Synced · 1 site · End-to-end encrypted");
+    expect(calls.find((call) => call._tag === "PushSessions")).toEqual({
+      _tag: "PushSessions",
+      origins: ["https://linear.app"],
+    });
+  });
+
+  test("excluding a site in the review saves it and drops it from the selection", async () => {
+    const { savedPolicy } = renderPanel(makeStatus());
+    fireEvent.click(await screen.findByRole("button", { name: "Pull sessions into Tank" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Always exclude github.com" }));
+    await waitFor(() => expect(savedPolicy()?.excludedDomains).toContain("github.com"));
+    expect(screen.queryByRole("button", { name: "github.com" })).toBeNull();
+    expect(screen.getByText("1 of 2 sites selected")).toBeTruthy();
+  });
+
+  test("sync controls save what, where, workspace and pause", async () => {
+    const { savedPolicy } = renderPanel(makeStatus());
+    fireEvent.click(await screen.findByRole("button", { name: "Open tabs" }));
+    await waitFor(() => expect(savedPolicy()?.what.openTabs).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    await waitFor(() => expect(savedPolicy()?.targets.desktop).toBe(false));
+    fireEvent.change(screen.getByLabelText("Workspace"), { target: { value: "work" } });
+    await waitFor(() => expect(savedPolicy()?.workspaceId).toBe("work"));
+
+    fireEvent.click(screen.getByRole("switch", { name: "Session sync" }));
+    await screen.findByText("Paused · Nothing leaves this browser");
+    expect(screen.queryByRole("button", { name: "Pull sessions into Tank" })).toBeNull();
+    // Earlier choices survive the pause.
+    expect(savedPolicy()).toMatchObject({ enabled: false, workspaceId: "work" });
+  });
+
+  test("a refused bring-back shows the reason", async () => {
+    renderPanel(makeStatus());
+    fireEvent.click(await screen.findByRole("button", { name: "Bring updates back" }));
+    expect(await screen.findByText("There is nothing newer to apply.")).toBeTruthy();
   });
 });

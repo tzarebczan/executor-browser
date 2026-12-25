@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
 import { BrowserTools, BrowserToolsLive } from "../src/implementation/browser-tools.ts";
 import { CdpTools } from "../src/implementation/cdp-tools.ts";
+import { inspectFrame } from "../src/implementation/cua-tools.ts";
 import { SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeMemoryStorageLayer } from "./helpers.ts";
 
@@ -137,6 +138,9 @@ function installFakeChrome() {
     },
     scripting: {
       async executeScript(options: { func: (...args: unknown[]) => unknown; args: unknown[] }) {
+        if ((options.func as unknown) === inspectFrame) {
+          return [{ frameId: 0, result: { top: true, password: false } }];
+        }
         return state.executeScript(options);
       },
     },
@@ -153,6 +157,7 @@ function makeToolsLayer() {
         state.mouseCalls.push({ action, x, y });
         return {};
       }),
+    dispatchGesture: () => Effect.succeed({}),
     dispatchKey: (_tabId, key) =>
       Effect.sync(() => {
         state.keyCalls.push(key);
@@ -1597,6 +1602,7 @@ describe("browser-tools", () => {
     const cdpLayer = Layer.succeed(CdpTools, {
       runCdpTool: () => Effect.succeed({ ok: true }),
       dispatchMouse: () => Effect.succeed({}),
+      dispatchGesture: () => Effect.succeed({}),
       dispatchKey: () => Effect.succeed({}),
       ensureAttached: () => Effect.void,
       raceDialog: (_id, run) =>
@@ -1920,6 +1926,7 @@ describe("browser-tools", () => {
           mouseCalls.push({ kind, x, y });
           return Effect.succeed({});
         },
+        dispatchGesture: () => Effect.succeed({}),
         dispatchKey: () => Effect.succeed({}),
         ensureAttached: (id) =>
           Effect.sync(() => {
@@ -2066,6 +2073,7 @@ describe("browser-tools", () => {
       const cdpLayer = Layer.succeed(CdpTools, {
         runCdpTool: () => Effect.succeed({ ok: true }),
         dispatchMouse: () => Effect.succeed({}),
+        dispatchGesture: () => Effect.succeed({}),
         dispatchKey: () => Effect.succeed({}),
         ensureAttached: () => Effect.void,
         raceDialog: (_id, run) =>

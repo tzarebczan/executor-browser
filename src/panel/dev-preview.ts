@@ -2,6 +2,7 @@ import { Effect, Layer, Match } from "effect";
 import { version } from "../../package.json";
 import { BROWSER_TOOL_NAMES } from "../contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
+import { SESSION_SYNC_DEFAULTS } from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
 
 export type DevPreset =
@@ -43,6 +44,8 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       cdpMode: "off",
       fullAccess: "session",
       sessionMinutes: 30,
+      allowSensitiveScreenshots: false,
+      sessionSync: SESSION_SYNC_DEFAULTS,
     },
     executor: {
       ok: true,
@@ -421,6 +424,49 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               notify();
               return { ok: true as const };
             },
+            DiscoverSyncSites: () => ({
+              ok: true as const,
+              sites: [
+                {
+                  origin: "https://github.com",
+                  host: "github.com",
+                  signedIn: true,
+                  open: true,
+                },
+                {
+                  origin: "https://linear.app",
+                  host: "linear.app",
+                  signedIn: true,
+                  open: false,
+                },
+                {
+                  origin: "https://news.example",
+                  host: "news.example",
+                  signedIn: false,
+                  open: true,
+                },
+              ],
+            }),
+            PushSessions: ({ origins }) => {
+              const receipt = {
+                direction: "push" as const,
+                workspaceId: state.settings.sessionSync.workspaceId,
+                origins: origins.length,
+                skipped: 0,
+                digest: `sha256:${"0".repeat(64)}`,
+                at: Date.now(),
+                targets: ["browser-tee" as const],
+              };
+              state = { ...state, syncReceipt: receipt };
+              notify();
+              return { ok: true as const, receipt };
+            },
+            ApplySessions: () => ({
+              ok: false as const,
+              error: "There is nothing newer to apply.",
+            }),
+            GetSyncKey: () => ({ ok: true as const, syncKey: "tank-sync-1.preview" }),
+            SetSyncKey: () => ({ ok: true as const }),
           }),
         );
         return response as RuntimeResponses[K];

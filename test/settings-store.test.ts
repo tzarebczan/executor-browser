@@ -207,4 +207,82 @@ describe("settings-store", () => {
       }).pipe(Effect.provide(makeStoreLayer(store)));
     },
   );
+
+  it.effect(
+    "session sync is on by default, with sensitive sites excluded and hardware checked",
+    () =>
+      Effect.gen(function* () {
+        const svc = yield* SettingsStore;
+        const { sessionSync, allowSensitiveScreenshots } = yield* svc.getSettings();
+        expect(sessionSync).toMatchObject({
+          enabled: true,
+          what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
+          targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
+          requireVerifiedHardware: true,
+          workspaceId: "default",
+        });
+        expect(sessionSync.excludedDomains).toEqual(
+          expect.arrayContaining(["chase.com", "coinbase.com", "1password.com"]),
+        );
+        expect(allowSensitiveScreenshots).toBe(false);
+      }).pipe(Effect.provide(makeStoreLayer({}))),
+  );
+
+  it.effect("workspace lists, exclusions and a pause survive other writes and a reload", () => {
+    const store: Record<string, unknown> = {};
+    return Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const { sessionSync } = yield* svc.getSettings();
+      yield* svc.setSettings({
+        sessionSync: {
+          ...sessionSync,
+          enabled: false,
+          workspaceId: "work",
+          workspaces: [
+            { id: "default", allowedDomains: [] },
+            { id: "work", allowedDomains: ["https://Corp.test/path"] },
+          ],
+          excludedDomains: ["*.Secret.test"],
+        },
+      });
+      yield* svc.setSettings({ sessionMinutes: 60 });
+      const reloaded = yield* SettingsStore.pipe(
+        Effect.flatMap((again) => again.getSettings()),
+        Effect.provide(makeStoreLayer(store)),
+      );
+      expect(reloaded.sessionSync).toMatchObject({
+        enabled: false,
+        workspaceId: "work",
+        workspaces: [
+          { id: "default", allowedDomains: [] },
+          { id: "work", allowedDomains: ["corp.test"] },
+        ],
+        excludedDomains: ["secret.test"],
+      });
+    }).pipe(Effect.provide(makeStoreLayer(store)));
+  });
+
+  it.effect("a damaged sync policy falls back to the safe defaults", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const { sessionSync } = yield* svc.getSettings();
+      expect(sessionSync.requireVerifiedHardware).toBe(true);
+      expect(sessionSync.excludedDomains).toContain("chase.com");
+      expect(sessionSync.workspaceId).toBe("default");
+      expect(sessionSync.targets.homeCvm).toBe(false);
+    }).pipe(
+      Effect.provide(
+        makeStoreLayer({
+          [SETTINGS_KEY]: {
+            sessionSync: {
+              requireVerifiedHardware: "no",
+              excludedDomains: "none",
+              workspaces: [{ id: "../x" }],
+              targets: { homeCvm: 1 },
+            },
+          },
+        }),
+      ),
+    ),
+  );
 });

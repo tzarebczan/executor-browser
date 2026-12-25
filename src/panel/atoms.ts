@@ -1,5 +1,6 @@
 import { Effect, Layer } from "effect";
 import { Atom } from "effect/reactivity";
+import { ExtensionRpcError } from "../contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
 import { ExtensionClient } from "./client.ts";
 
@@ -8,6 +9,14 @@ export interface ConnectInput {
   readonly executorApiKey?: string | undefined;
   readonly reason?: "auto" | "manual" | undefined;
 }
+
+/** An answer the background refused, as a failure with its reason. */
+const accepted = <T extends { readonly ok: true }>(
+  answer: T | { readonly ok: false; readonly error: string },
+): Effect.Effect<T, ExtensionRpcError> =>
+  answer.ok
+    ? Effect.succeed(answer)
+    : Effect.fail(new ExtensionRpcError({ message: answer.error }));
 
 export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) {
   const runtime = Atom.runtime(clientLayer);
@@ -157,6 +166,49 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
+  const discoverSyncSitesAtom = runtime.fn(() =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(yield* client.call({ _tag: "DiscoverSyncSites" }));
+      return result.sites;
+    }),
+  );
+
+  const pushSessionsAtom = runtime.fn((origins: readonly string[], get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(
+        yield* client.call({ _tag: "PushSessions", origins: [...origins] }),
+      );
+      get.refresh(statusAtom);
+      return result.receipt;
+    }),
+  );
+
+  const applySessionsAtom = runtime.fn((_: void, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(yield* client.call({ _tag: "ApplySessions" }));
+      get.refresh(statusAtom);
+      return result.receipt;
+    }),
+  );
+
+  const getSyncKeyAtom = runtime.fn(() =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(yield* client.call({ _tag: "GetSyncKey" }));
+      return result.syncKey;
+    }),
+  );
+
+  const setSyncKeyAtom = runtime.fn((syncKey: string) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      yield* accepted(yield* client.call({ _tag: "SetSyncKey", syncKey }));
+    }),
+  );
+
   const openSidePanelAtom = runtime.fn(() =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -191,6 +243,11 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     removeAgentTabAtom,
     removeActivityAtom,
     clearActivityAtom,
+    discoverSyncSitesAtom,
+    pushSessionsAtom,
+    applySessionsAtom,
+    getSyncKeyAtom,
+    setSyncKeyAtom,
     openSidePanelAtom,
     subscribeStorageAtom,
   };

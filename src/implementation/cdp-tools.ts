@@ -1,7 +1,10 @@
 import { Context, Effect, Layer } from "effect";
+import type { PointerGesture } from "./cua-tools.ts";
 import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_EVENTS = 500;
+const DRAG_STEPS = 12;
+const BUTTON_BITS = { left: 1, right: 2, middle: 4 } as const;
 const MAX_EVAL_STRING_CHARS = 512_000;
 const VALID_CONSOLE_LEVELS = new Set([
   "all",
@@ -135,6 +138,12 @@ export class CdpTools extends Context.Service<
       kind: "click" | "dblclick" | "hover",
       x: number,
       y: number,
+      scope?: CdpAccessScope,
+    ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
+    /** A click or drag at viewport coordinates, with whatever button was asked for. */
+    readonly dispatchGesture: (
+      tabId: number,
+      gesture: PointerGesture,
       scope?: CdpAccessScope,
     ) => Effect.Effect<{ readonly dialog?: OpenDialogInfo | undefined }, Error>;
     readonly dispatchKey: (
@@ -901,6 +910,74 @@ export const CdpToolsLive = Layer.effect(
       return {};
     };
 
+    const dispatchGestureImpl = async (
+      tabId: number,
+      gesture: PointerGesture,
+      scope: CdpAccessScope = {},
+    ): Promise<{ readonly dialog?: OpenDialogInfo | undefined }> => {
+      await ensureDebugger(tabId, scope);
+      const button = gesture.kind === "click" ? gesture.button : "left";
+      const send = async (type: string, at: { x: number; y: number }, clickCount: number) => {
+        const held = type === "mousePressed" || (type === "mouseMoved" && clickCount > 0);
+        const sent = await raceDialogPromise(
+          tabId,
+          sendCdp(tabId, "Input.dispatchMouseEvent", {
+            type,
+            x: at.x,
+            y: at.y,
+            button: type === "mouseMoved" && !held ? "none" : button,
+            buttons: held ? BUTTON_BITS[button] : 0,
+            ...(type === "mouseMoved" ? {} : { clickCount }),
+          }),
+        );
+        return sent.kind === "dialog" ? sent.dialog : null;
+      };
+
+      if (gesture.kind === "click") {
+        let dialog = await send("mouseMoved", gesture.at, 0);
+        for (let count = 1; !dialog && count <= gesture.clicks; count += 1) {
+          dialog =
+            (await send("mousePressed", gesture.at, count)) ??
+            (await send("mouseReleased", gesture.at, count));
+        }
+        return dialog ? { dialog } : {};
+      }
+
+      const { from, to } = gesture;
+      const before = (await send("mouseMoved", from, 0)) ?? (await send("mousePressed", from, 1));
+      if (before) return { dialog: before };
+      let released = false;
+      try {
+        for (let step = 1; step <= DRAG_STEPS; step += 1) {
+          const part = step / DRAG_STEPS;
+          const dialog = await send(
+            "mouseMoved",
+            {
+              x: Math.round(from.x + (to.x - from.x) * part),
+              y: Math.round(from.y + (to.y - from.y) * part),
+            },
+            1,
+          );
+          if (dialog) return { dialog };
+        }
+        released = true;
+        const dialog = await send("mouseReleased", to, 1);
+        return dialog ? { dialog } : {};
+      } finally {
+        // The page must not be left with a button held down.
+        if (!released) {
+          void sendCdp(tabId, "Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: to.x,
+            y: to.y,
+            button,
+            buttons: 0,
+            clickCount: 1,
+          }).catch(() => {});
+        }
+      }
+    };
+
     const dispatchKeyImpl = async (
       tabId: number,
       key: string,
@@ -960,6 +1037,11 @@ export const CdpToolsLive = Layer.effect(
       dispatchMouse: (tabId, kind, x, y, scope) =>
         Effect.tryPromise({
           try: () => dispatchMouseImpl(tabId, kind, x, y, scope),
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+      dispatchGesture: (tabId, gesture, scope) =>
+        Effect.tryPromise({
+          try: () => dispatchGestureImpl(tabId, gesture, scope),
           catch: (error) => (error instanceof Error ? error : new Error(String(error))),
         }),
       dispatchKey: (tabId, key, modifiers, scope) =>

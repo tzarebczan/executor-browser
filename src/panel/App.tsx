@@ -52,6 +52,7 @@ import { SegmentedControl } from "../ui/components/segmented.tsx";
 import { Spinner } from "../ui/components/spinner.tsx";
 import { cn } from "../ui/lib/utils.ts";
 import { deriveGlance, type ExtensionAtoms } from "./atoms.ts";
+import { SessionSyncCard } from "./SessionSyncCard.tsx";
 
 const CDP_OPTIONS: ReadonlyArray<{ readonly value: CdpMode; readonly label: string }> = [
   { value: "off", label: "Off" },
@@ -675,7 +676,7 @@ export function PanelApp({
       <header className="flex items-center justify-between gap-2 border-b border-border pb-3">
         <div className="flex items-center gap-2 font-mono text-[14px] font-medium tracking-[-0.03em]">
           <img src="./icons/icon48.png" alt="" className="size-5 rounded-[4px]" />
-          <span>executor</span>
+          <span>tank</span>
           <span className="rounded border border-border px-1.5 py-px font-sans text-[11px] font-normal text-muted-foreground">
             browser
           </span>
@@ -1389,6 +1390,14 @@ export function PanelApp({
         )}
       </section>
 
+      {live && !forceEdit && settings && (
+        <SessionSyncCard
+          atoms={atoms}
+          policy={settings.sessionSync}
+          receipt={status?.syncReceipt}
+        />
+      )}
+
       <section
         aria-label="Access controls"
         className="flex flex-col gap-4 rounded-lg border border-border bg-card p-3.5"
@@ -1553,6 +1562,21 @@ export function PanelApp({
           />
           {showWindowInCdp && renderWindowControls("How long to allow it", true)}
         </div>
+
+        <label className="flex items-start gap-2 border-t border-border pt-3.5 text-xs text-foreground">
+          <input
+            type="checkbox"
+            className="mt-0.5 accent-foreground"
+            checked={settings?.allowSensitiveScreenshots ?? false}
+            onChange={(event) => saveSettings({ allowSensitiveScreenshots: event.target.checked })}
+          />
+          <span>
+            Allow sensitive screenshots
+            <span className="block text-muted-foreground">
+              Pages with a password field in use, and excluded sites.
+            </span>
+          </span>
+        </label>
 
         {showWindowShared && renderWindowControls("How long to allow both", false)}
       </section>
