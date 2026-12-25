@@ -237,6 +237,8 @@ export const SyncErrorCode = Schema.Literals([
   "excluded",
   "not_connected",
   "unreachable",
+  /** Tank answered, but it, or what it stores in, does not work now. That is about no single site. */
+  "store_unavailable",
   "forbidden",
   "conflict",
   "not_found",

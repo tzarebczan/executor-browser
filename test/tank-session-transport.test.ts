@@ -309,6 +309,17 @@ describe("Tank's browser sessions over HTTP", () => {
       `${address}/#`,
       `${address}#z`,
       `${address}/x?y#z`,
+      // `new URL` makes the root of each of these.
+      `${address}/.`,
+      `${address}/..`,
+      `${address}/tank/..`,
+      `${address}/%2e`,
+      `${address}/tank/%2e%2e`,
+      `${address}\\`,
+      `${address}/\n.`,
+      address.replace("//", ""),
+      address.replace("//", "///"),
+      address.replace("//", "//@"),
     ]) {
       expect((await list({ address: bad })).code, bad).toBe("not_connected");
     }
@@ -354,8 +365,9 @@ describe("Tank's browser sessions over HTTP", () => {
       [413, "browser_sessions.too_large", "too_large"],
       [429, "browser_sessions.limit", "limit"],
       [429, "rate_limited", "failed"],
-      [500, "", "failed"],
-      [503, "browser_sessions.store_unavailable", "failed"],
+      [500, "", "store_unavailable"],
+      [502, "", "store_unavailable"],
+      [503, "browser_sessions.store_unavailable", "store_unavailable"],
     ];
     for (const [status, code, expected] of cases) {
       reply = { status, body: JSON.stringify({ code, message: `leak ${COOKIE}` }) };

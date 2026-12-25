@@ -207,8 +207,15 @@ const ENDS_APPLY: ReadonlySet<SyncErrorCode> = new Set([
   "changed",
   "not_connected",
   "unreachable",
+  "store_unavailable",
   "forbidden",
   "unsupported",
+  "invalid_response",
+]);
+/** After these a PUT may have been stored all the same. Every other refusal of Tank says that it was not. */
+const PUT_UNCERTAIN: ReadonlySet<SyncErrorCode> = new Set([
+  "unreachable",
+  "store_unavailable",
   "invalid_response",
 ]);
 const SKIPPED: ReadonlySet<SyncErrorCode> = new Set([
@@ -547,6 +554,8 @@ export const SessionSyncLive = Layer.effect(
           unopened: 0,
         };
         let empty = 0;
+        /** A PUT went out, and it is not known whether Tank has it. */
+        let uncertain = false;
 
         /**
          * The version sealed inside the bundle that is about to be replaced. The clock and the ledger
@@ -557,6 +566,8 @@ export const SessionSyncLive = Layer.effect(
             if (summary.keyFingerprint !== undefined && summary.keyFingerprint !== keyFingerprint) {
               return yield* unopened();
             }
+            // The capture takes a while, and the user may have withdrawn meanwhile.
+            yield* assertUnchanged(settings);
             const answer = yield* tank
               .get(id)
               .pipe(
@@ -584,6 +595,7 @@ export const SessionSyncLive = Layer.effect(
 
         const sendSite = (origin: string) =>
           Effect.gen(function* () {
+            yield* assertUnchanged(settings);
             const bundle = yield* captureBundle(origin, settings, tabs, cookies, now);
             if (isEmpty(bundle)) {
               empty += 1;
@@ -599,14 +611,23 @@ export const SessionSyncLive = Layer.effect(
               return yield* syncError("too_large", "This session is too large for Tank.");
             }
             yield* assertUnchanged(settings);
-            const answer = yield* tank.put({
-              envelope: envelopeOfSealed(sealed),
-              keyFingerprint,
-              sourceDevice: device,
-              hardwarePosture: "local",
-              // What another browser stored since the list was read is never written over.
-              expectedVersion: old?.version ?? 0,
-            });
+            const answer = yield* tank
+              .put({
+                envelope: envelopeOfSealed(sealed),
+                keyFingerprint,
+                sourceDevice: device,
+                hardwarePosture: "local",
+                // What another browser stored since the list was read is never written over.
+                expectedVersion: old?.version ?? 0,
+              })
+              .pipe(
+                // One that the transport itself refuses is `invalid`, and was never sent.
+                Effect.tapError(({ code }) =>
+                  Effect.sync(() => {
+                    uncertain = PUT_UNCERTAIN.has(code);
+                  }),
+                ),
+              );
             // Tank has it from here on, whatever fails next.
             sent.push(sealed.digest);
             yield* remember([sealed]);
@@ -643,8 +664,10 @@ export const SessionSyncLive = Layer.effect(
 
         for (const origin of allowed) {
           yield* sendSite(origin).pipe(
-            // Tank keeps what it already has, so the receipt and the user hear of it.
-            Effect.tapError(() => (sent.length > 0 ? receipt.pipe(Effect.ignore) : Effect.void)),
+            // Tank keeps what it already has, or may have, so the receipt and the user hear of it.
+            Effect.tapError(() =>
+              sent.length > 0 || uncertain ? receipt.pipe(Effect.ignore) : Effect.void,
+            ),
             Effect.mapError((error) =>
               sent.length > 0
                 ? syncError(

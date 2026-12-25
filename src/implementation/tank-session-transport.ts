@@ -53,14 +53,18 @@ const invalidRequest = () => syncError("invalid", "That is not a valid request t
 const invalidAnswer = () =>
   syncError("invalid_response", "The server's answer is not one that this extension knows.");
 
+/** A scheme, a host with or without a port, and at most one slash. */
+const ORIGIN_ONLY = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\\@\s]+\/?$/i;
+
 /**
  * The address, when it is https, or http on this computer, and nothing but an origin. Anything more is
  * refused and not cut off: a Tank under a path is not the one at the root of its host.
  */
 function tankOrigin(address: string): string | null {
-  if (!isAllowedExecutorOrigin(address)) return null;
-  const url = new URL(address.trim());
-  // Also covers an empty query or fragment, which `search` and `hash` do not show.
+  const text = address.trim();
+  // Looked at as it was typed: `new URL` makes `/tank/..` and `/%2e` the root, and then nothing shows.
+  if (!ORIGIN_ONLY.test(text) || !isAllowedExecutorOrigin(text)) return null;
+  const url = new URL(text);
   return url.href === `${url.origin}/` ? url.origin : null;
 }
 
@@ -123,7 +127,7 @@ function refusalOf(status: number, code: unknown): SessionSyncError {
     return syncError("forbidden", "This Tank does not accept requests from the extension yet.");
   }
   if (code === "browser_sessions.store_unavailable") {
-    return syncError("failed", "Tank can't read or save synced sessions right now.");
+    return syncError("store_unavailable", "Tank can't read or save synced sessions right now.");
   }
   switch (status) {
     case 401:
@@ -137,7 +141,9 @@ function refusalOf(status: number, code: unknown): SessionSyncError {
     case 413:
       return syncError("too_large", "This session is too large for Tank.");
     default:
-      return syncError("failed", `The server refused the sync (${status}).`);
+      return status >= 500
+        ? syncError("store_unavailable", `The server could not do the sync (${status}).`)
+        : syncError("failed", `The server refused the sync (${status}).`);
   }
 }
 

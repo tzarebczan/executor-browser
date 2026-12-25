@@ -1,4 +1,4 @@
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Option } from "effect";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   SESSION_BUNDLE_SCHEMA,
@@ -805,7 +805,7 @@ describe("pull into Tank", () => {
       if (world.requests.at(-1)?.method === "PUT" && (puts += 1) === 2) world.status = 503;
     };
     const error = await failure(run((sync) => push(sync, both)));
-    expect(error).toMatchObject({ code: "failed" });
+    expect(error).toMatchObject({ code: "store_unavailable" });
     expect(error.message).toContain("Sent before that: 1 of 2.");
     const receipt = await shownReceipt();
     expect(receipt).toMatchObject({ origins: 1, interrupted: 1, failed: 0 });
@@ -832,6 +832,62 @@ describe("pull into Tank", () => {
     expect(receipt).toMatchObject({ origins: 1, interrupted: 1 });
     expect(receipt).not.toHaveProperty("tooLarge");
     expect(receiptNotice(receipt)).not.toContain("too much data");
+  });
+
+  test("a first PUT whose answer can't be read leaves a receipt that says so", async () => {
+    const sites = ["https://github.com", "https://news.example"];
+    const broken = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({ pull: (stream) => stream.error(new Error("reset")) }),
+      );
+    const cases: ReadonlyArray<readonly [() => Response, string, number]> = [
+      [() => new Response("x".repeat(70_000)), "invalid_response", 1],
+      [() => Response.json({ accepted: 1 }), "invalid_response", 1],
+      [() => new Response("{"), "invalid_response", 1],
+      [broken, "unreachable", 2],
+      [() => new Response("", { status: 502 }), "store_unavailable", 2],
+    ];
+    for (const [answer, code, asked] of cases) {
+      delete world.store.sessionSyncReceipts;
+      world.requests = [];
+      world.putAnswer = answer;
+      const error = await failure(run((sync) => push(sync, sites.slice(0, asked))));
+      expect(error.code).toBe(code);
+      expect(error.message).not.toContain("Sent before that");
+      expect(countOf("PUT")).toBe(1);
+      const receipt = await shownReceipt();
+      expect(receipt).toMatchObject({ direction: "push", origins: 0, interrupted: asked });
+      expect(receipt).not.toHaveProperty("tooLarge");
+      expect(receiptNotice(receipt)).toContain("not confirmed");
+      expect(world.store.sessionSyncLedger).toBeUndefined();
+    }
+  });
+
+  test("a PUT that was never sent, or that Tank surely refused, leaves no such receipt", async () => {
+    const send = () => run((sync) => push(sync, ["https://github.com"]));
+    // The transport refuses this one itself.
+    const seal = await import("../src/contracts/tank-browser-sessions.ts");
+    const decode = vi.spyOn(seal.decodeTank, "put").mockReturnValue(Option.none());
+    expect((await failure(send())).code).toBe("invalid");
+    expect(decode).toHaveBeenCalledOnce();
+    decode.mockRestore();
+    expect(countOf("PUT")).toBe(0);
+    expect(world.store.sessionSyncReceipts).toBeUndefined();
+
+    // Too large is found before anything is sent.
+    fillPage(20, "https://big.example", 400_000, "\u20ac");
+    expect((await failure(run((sync) => push(sync, ["https://big.example"])))).code).toBe(
+      "too_large",
+    );
+    expect(countOf("PUT")).toBe(0);
+    expect(world.store.sessionSyncReceipts).toBeUndefined();
+
+    for (const status of [400, 401, 403]) {
+      world.putAnswer = () => new Response("{}", { status });
+      await failure(send());
+      expect(world.store.sessionSyncReceipts, String(status)).toBeUndefined();
+    }
+    expect(countOf("PUT")).toBe(3);
   });
 
   test("leaves out a cookie of a public suffix, and seals the others", async () => {
@@ -897,6 +953,56 @@ describe("pull into Tank", () => {
       setPolicy({ ...SESSION_SYNC_DEFAULTS });
     }
     expect(world.requests.every(({ method }) => method === "GET")).toBe(true);
+  });
+
+  test("a stored session is not fetched once the user has withdrawn", async () => {
+    const sites = ["https://github.com", "https://news.example"];
+    await run((sync) => push(sync, sites));
+    const before = world.store.settings as Record<string, unknown>;
+    const pause = () => setPolicy({ enabled: false });
+    const signIn = () => void (world.store.settings = { ...before, credentialGeneration: 1 });
+    const server = () => void (world.store.settings = { ...before, executorUrl: "https://b.test" });
+    const workspace = () => setPolicy({ workspaceId: "work" });
+    const requested = () => world.requests.map(({ method }) => method).join();
+    const attempt = async () => {
+      world.requests = [];
+      const { code } = await failure(run((sync) => push(sync, sites)));
+      world.store.settings = before;
+      return code;
+    };
+
+    // After the list, and before the first GET.
+    world.onRequest = pause;
+    expect(await attempt()).toBe("paused");
+    expect(requested()).toBe("GET");
+    world.onRequest = null;
+
+    // While the page of the first site is read.
+    const execute = chrome.scripting.executeScript;
+    for (const [change, code] of [
+      [pause, "paused"],
+      [signIn, "changed"],
+    ] as const) {
+      (chrome.scripting as { executeScript: unknown }).executeScript = async (given: never) => {
+        const result = await (execute as (given: never) => Promise<unknown>)(given);
+        change();
+        return result;
+      };
+      expect(await attempt()).toBe(code);
+      expect(requested()).toBe("GET");
+    }
+    (chrome.scripting as { executeScript: unknown }).executeScript = execute;
+
+    // Between two sites: the list, and one GET and one PUT for the first.
+    for (const change of [server, workspace]) {
+      world.onRequest = () => {
+        if (world.requests.at(-1)?.method === "PUT") change();
+      };
+      expect(await attempt()).toBe("changed");
+      expect(requested()).toBe("GET,GET,PUT");
+      expect(world.requests.every(({ url }) => url.startsWith(SERVER))).toBe(true);
+      expect(await shownReceipt()).toMatchObject({ origins: 1, interrupted: 1 });
+    }
   });
 
   test("refuses a review made for another workspace or other settings", async () => {
@@ -1308,6 +1414,31 @@ describe("apply from Tank", () => {
     const receipt = await shownReceipt();
     expect(receipt).toMatchObject({ direction: "apply", origins: 1, partial: 0, interrupted: 2 });
     expect(receiptNotice(receipt)).toContain("2 sites not reached: it stopped early.");
+  });
+
+  test("a Tank that can't read its store ends it, and is no failure of one site", async () => {
+    keep(
+      await sealed(bundleFor("https://github.com")),
+      await sealed(bundleFor("https://news.example", { ...bare, localStorage: { a: "1" } })),
+      await sealed(bundleFor("https://later.example", { ...bare, localStorage: { a: "1" } })),
+    );
+    world.onRequest = () => {
+      if (world.requests.length !== 3) return;
+      world.answer = () =>
+        Response.json({ code: "browser_sessions.store_unavailable" }, { status: 503 });
+    };
+    expect(await failure(run((sync) => apply(sync)))).toMatchObject({
+      code: "store_unavailable",
+      message: "Tank can't read or save synced sessions right now.",
+    });
+    // The list and two bundles. The third was not asked for.
+    expect(world.requests).toHaveLength(3);
+    expect(await shownReceipt()).toMatchObject({
+      origins: 1,
+      partial: 0,
+      interrupted: 2,
+      failed: 0,
+    });
   });
 
   test("measures the whole bundle in bytes before it looks at it", async () => {
