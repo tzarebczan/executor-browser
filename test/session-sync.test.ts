@@ -8,7 +8,13 @@ import {
   type SessionSyncError,
   type SessionSyncPolicy,
 } from "../src/contracts/session-sync.ts";
-import { redactSettings } from "../src/contracts/settings.ts";
+import {
+  SETTINGS_DEFAULTS,
+  redactSettings,
+  type ExtensionSettings,
+} from "../src/contracts/settings.ts";
+import { ChromeApiError } from "../src/contracts/errors.ts";
+import { ChromeStorage } from "../src/contracts/services.ts";
 import { BrowserChannel } from "../src/implementation/channel.ts";
 import { redactText } from "../src/implementation/redact.ts";
 import {
@@ -16,7 +22,7 @@ import {
   isSyncableOrigin,
   applySessionSyncPatch,
   normalizeSessionSyncPolicy,
-  policyBinding,
+  syncBinding,
 } from "../src/implementation/session-policy.ts";
 import {
   createSyncKey,
@@ -62,6 +68,12 @@ const world = {
   refusedCookies: new Set<string>(),
   /** Replaces the server's answer to a GET. */
   answer: null as (() => Response) | null,
+  /** Replaces the server's answer to a POST. */
+  pushAnswer: null as unknown,
+  onCookieSet: null as (() => void) | null,
+  onTabs: null as (() => void) | null,
+  /** Storage reads of these names fail. */
+  unreadable: new Set<string>(),
 };
 
 const asStorage = (map: Map<string, string>) => ({
@@ -84,10 +96,16 @@ function installChrome() {
       set: async (details: chrome.cookies.SetDetails) => {
         if (world.refusedCookies.has(details.name ?? "")) return null;
         world.cookiesSet.push(details);
+        world.onCookieSet?.();
         return details;
       },
     },
-    tabs: { query: async () => world.tabs },
+    tabs: {
+      query: async () => {
+        world.onTabs?.();
+        return world.tabs;
+      },
+    },
     scripting: {
       executeScript: async ({
         target,
@@ -128,7 +146,19 @@ function installChrome() {
 function run<A>(
   use: (sync: SessionSync["Service"]) => Effect.Effect<A, SessionSyncError>,
 ): Promise<A> {
-  const storage = makeMemoryStorageLayer(world.store);
+  const storage = Layer.effect(
+    ChromeStorage,
+    Effect.gen(function* () {
+      const memory = yield* ChromeStorage;
+      return {
+        ...memory,
+        get: (keys) =>
+          [keys].flat().some((key) => world.unreadable.has(key))
+            ? Effect.fail(new ChromeApiError({ api: "storage.get", message: "unreadable" }))
+            : memory.get(keys),
+      };
+    }),
+  ).pipe(Layer.provide(makeMemoryStorageLayer(world.store)));
   const settings = SettingsStoreLive.pipe(Layer.provideMerge(storage));
   const channel = Layer.effect(
     BrowserChannel,
@@ -161,6 +191,7 @@ function run<A>(
       });
     }
     const { bundles } = JSON.parse(body) as { bundles: SealedSessionBundle[] };
+    if (world.pushAnswer !== null) return Response.json(world.pushAnswer);
     world.kept.push(...bundles);
     return Response.json({ accepted: bundles.length });
   });
@@ -173,10 +204,15 @@ function run<A>(
 }
 
 /** The policy as it is stored now, which is what an up-to-date panel would show. */
-const binding = () =>
-  policyBinding(
-    normalizeSessionSyncPolicy((world.store.settings as { sessionSync?: unknown }).sessionSync),
-  );
+const binding = () => {
+  const stored = world.store.settings as Partial<ExtensionSettings>;
+  return syncBinding({
+    ...SETTINGS_DEFAULTS,
+    ...stored,
+    sessionSync: normalizeSessionSyncPolicy(stored.sessionSync),
+  });
+};
+const discover = (sync: SessionSync["Service"]) => sync.discoverSites(binding());
 const push = (sync: SessionSync["Service"], origins: readonly string[]) =>
   sync.pushSessions(binding(), origins);
 const apply = (sync: SessionSync["Service"]) => sync.applySessions(binding());
@@ -263,6 +299,10 @@ beforeEach(() => {
     cookieAccess: true,
     refusedCookies: new Set(),
     answer: null,
+    pushAnswer: null,
+    onCookieSet: null,
+    onTabs: null,
+    unreadable: new Set(),
   });
   installChrome();
 });
@@ -435,7 +475,7 @@ describe("policy", () => {
 
 describe("pull into Tank", () => {
   test("lists syncable sites and marks those that look signed in", async () => {
-    const { sites } = await run((sync) => sync.discoverSites());
+    const { sites } = await run((sync) => discover(sync));
     expect(sites).toEqual([
       { origin: "https://github.com", host: "github.com", signedIn: true, open: true },
       { origin: "https://news.example", host: "news.example", signedIn: false, open: true },
@@ -444,7 +484,7 @@ describe("pull into Tank", () => {
 
   test("a site on its own port is listed once, as its tab has it", async () => {
     world.tabs = [{ id: 1, url: "https://github.com:8443/", title: "Dev" }];
-    const { sites } = await run((sync) => sync.discoverSites());
+    const { sites } = await run((sync) => discover(sync));
     expect(sites.map(({ origin }) => origin)).toEqual(["https://github.com:8443"]);
   });
 
@@ -527,7 +567,7 @@ describe("pull into Tank", () => {
     for (const attempt of [
       run((sync) => push(sync, ["https://github.com"])),
       run((sync) => apply(sync)),
-      run((sync) => sync.discoverSites()),
+      run((sync) => discover(sync)),
     ]) {
       expect((await failure(attempt)).code).toBe("paused");
     }
@@ -548,7 +588,7 @@ describe("pull into Tank", () => {
   });
 
   test("refuses a review made for another workspace or other settings", async () => {
-    const reviewed = await run((sync) => sync.discoverSites());
+    const reviewed = await run((sync) => discover(sync));
     expect(reviewed).toMatchObject(binding());
     const send = () => run((sync) => sync.pushSessions(reviewed, ["https://github.com"]));
 
@@ -561,6 +601,59 @@ describe("pull into Tank", () => {
 
     setPolicy({ ...SESSION_SYNC_DEFAULTS });
     expect(await send()).toMatchObject({ workspaceId: "default", origins: 1 });
+  });
+
+  test("a review for another server or sign-in finds, sends and applies nothing", async () => {
+    const reviewed = binding();
+    const before = world.store.settings as Record<string, unknown>;
+    for (const change of [
+      { executorUrl: "https://other.example", credentialOrigin: "https://other.example" },
+      { credentialGeneration: 1 },
+    ]) {
+      world.store.settings = { ...before, ...change };
+      for (const attempt of [
+        run((sync) => sync.discoverSites(reviewed)),
+        run((sync) => sync.pushSessions(reviewed, ["https://github.com"])),
+        run((sync) => sync.applySessions(reviewed)),
+      ]) {
+        expect((await failure(attempt)).code, JSON.stringify(change)).toBe("changed");
+      }
+    }
+    expect(world.reads).toBe(0);
+    expect(world.requests).toEqual([]);
+    expect(JSON.stringify(reviewed)).not.toContain('"key"');
+  });
+
+  test("finding sites is bound to the workspace and policy, also while it reads", async () => {
+    const reviewed = binding();
+    for (const change of [{ workspaceId: "work" }, { excludedDomains: [] }]) {
+      setPolicy({ ...SESSION_SYNC_DEFAULTS, ...change });
+      expect((await failure(run((sync) => sync.discoverSites(reviewed)))).code).toBe("changed");
+    }
+    expect(world.reads).toBe(0);
+    setPolicy({ ...SESSION_SYNC_DEFAULTS });
+    world.onTabs = () => setPolicy({ excludedDomains: ["github.com"] });
+    expect((await failure(run((sync) => sync.discoverSites(reviewed)))).code).toBe("changed");
+  });
+
+  test("an answer without what was asked for is an error, not an empty answer", async () => {
+    const send = () => run((sync) => push(sync, ["https://github.com"]));
+    for (const body of [null, [], "ok", {}, { targets: {} }, { targets: [{ surface: 1 }] }]) {
+      world.answer = () => Response.json(body);
+      expect((await failure(send())).code, JSON.stringify(body)).toBe("invalid_response");
+    }
+    world.answer = () => new Response("<html>");
+    expect((await failure(send())).code).toBe("invalid_response");
+    expect(world.reads).toBe(0);
+    world.answer = () => Response.json({ targets: [] });
+    expect((await failure(send())).code).toBe("no_target");
+
+    world.answer = null;
+    world.pushAnswer = {};
+    expect((await failure(send())).code).toBe("invalid_response");
+    world.pushAnswer = { accepted: 0 };
+    expect((await failure(send())).code).toBe("failed");
+    expect(world.store.sessionSyncLedger).toBeUndefined();
   });
 
   test("keeps the key it began with when the key is replaced during a push", async () => {
@@ -584,7 +677,7 @@ describe("pull into Tank", () => {
   test("without Chrome's cookie permission it says so, and works with cookies switched off", async () => {
     world.cookieAccess = false;
     for (const attempt of [
-      run((sync) => sync.discoverSites()),
+      run((sync) => discover(sync)),
       run((sync) => push(sync, ["https://github.com"])),
       run((sync) => apply(sync)),
     ]) {
@@ -594,7 +687,7 @@ describe("pull into Tank", () => {
     expect(world.kept).toEqual([]);
 
     setPolicy({ what: { ...SESSION_SYNC_DEFAULTS.what, cookiesAndAuth: false } });
-    const { sites } = await run((sync) => sync.discoverSites());
+    const { sites } = await run((sync) => discover(sync));
     expect(sites.map(({ host }) => host)).toEqual(["github.com", "news.example"]);
     expect(await run((sync) => push(sync, ["https://github.com"]))).toMatchObject({ origins: 1 });
   });
@@ -627,6 +720,54 @@ describe("pull into Tank", () => {
     for (const { body } of posts) {
       expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(1_000_000);
     }
+  });
+
+  test("sends a bundle of exactly the most bytes, and not one more", async () => {
+    const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+    const origin = "https://exact.example";
+    setPolicy({ what: { ...SESSION_SYNC_DEFAULTS.what, openTabs: false } });
+    // Two bytes for most characters, so that the page stays under its own limit.
+    const fill = (size: number) => {
+      const wide = 300_000;
+      world.pages.set(origin, {
+        local: new Map([["blob", "\u00e9".repeat(wide) + "x".repeat(size - 2 * wide)]]),
+        session: new Map(),
+      });
+    };
+    const sizeFor = async (size: number) => {
+      fill(size);
+      world.kept = [];
+      await run((sync) => push(sync, [origin]));
+      return bytes(world.kept[0]);
+    };
+    world.tabs = [{ id: 40, url: `${origin}/`, title: "" }];
+    const base = await sizeFor(670_000);
+    let size = 670_000 + Math.floor(((900_000 - base) * 3) / 4) - 4;
+    // Base64 takes 4 characters for 3 bytes, so one more byte adds one or two.
+    let reached = await sizeFor(size);
+    while (reached < 899_999) reached = await sizeFor((size += 1));
+    if (reached === 899_999) reached = await sizeFor((size += 1));
+    if (reached !== 900_000) throw new Error(`the test can't reach the limit: ${reached}`);
+    expect(world.kept).toHaveLength(1);
+
+    fill(size + 1);
+    expect((await failure(run((sync) => push(sync, [origin])))).code).toBe("too_large");
+  });
+
+  test("a receipt is not written over those that can't be read just then", async () => {
+    await run((sync) => push(sync, ["https://github.com"]));
+    const kept = { ...(world.store.sessionSyncReceipts as object), later: { version: 9 } };
+    world.store.sessionSyncReceipts = kept;
+    setPolicy({ workspaceId: "work" });
+    world.unreadable.add("sessionSyncReceipts");
+    expect((await failure(run((sync) => push(sync, ["https://github.com"])))).code).toBe("failed");
+    expect(world.store.sessionSyncReceipts).toEqual(kept);
+    // To be shown, nothing is as good as unreadable.
+    expect(await run((sync) => sync.receipts())).toEqual({});
+
+    world.unreadable.clear();
+    await run((sync) => push(sync, ["https://github.com"]));
+    expect(world.store.sessionSyncReceipts).toMatchObject({ ...kept, work: { origins: 1 } });
   });
 
   test("keeps one receipt for each workspace", async () => {
@@ -692,7 +833,7 @@ describe("apply from Tank", () => {
       [work, "wrong_workspace"],
       [bank, "excluded"],
       [{ ...good, ciphertext: 5 }, "invalid_bundle"],
-      [{ ...good, ciphertext: "A".repeat(900_001) }, "invalid_bundle"],
+      [{ ...good, ciphertext: "A".repeat(900_001) }, "too_large"],
       [{ ...good, keyId: "k".repeat(129) }, "invalid_bundle"],
     ];
     for (const [bundle, code] of cases) {
@@ -769,6 +910,92 @@ describe("apply from Tank", () => {
     world.kept = [tabsOnly];
     expect((await failure(run((sync) => apply(sync)))).code).toBe("nothing_to_restore");
     expect(world.store.sessionSyncLedger).toBeUndefined();
+  });
+
+  test("a session with tabs or database names beside its cookies is not used up", async () => {
+    const extras = {
+      openTabs: [{ url: "https://github.com/", title: "" }],
+      indexedDb: [{ name: "db", version: 1 }],
+    };
+    world.kept = [
+      await sealed(bundleFor("https://github.com", { ...extras, localStorage: { a: "1" } })),
+    ];
+    const what = { cookiesAndAuth: true, siteStorage: true, openTabs: false, indexedDb: false };
+    for (const wanted of [{ openTabs: true }, { indexedDb: true }]) {
+      setPolicy({ what: { ...what, ...wanted } });
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        expect(await run((sync) => apply(sync))).toMatchObject({ origins: 0, partial: 1 });
+      }
+      expect(world.store.sessionSyncLedger).toBeUndefined();
+    }
+    // What the user has switched off is not missed.
+    setPolicy({ what });
+    expect(await run((sync) => apply(sync))).toMatchObject({ origins: 1, partial: 0 });
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("stale");
+  });
+
+  test("stops before the next cookie or storage write once the user changes anything", async () => {
+    const bundle = bundleFor("https://github.com", { localStorage: { theme: "dark" } });
+    const third = { ...second, name: "third" };
+    world.kept = [
+      await sealed({ ...bundle, cookies: [...bundle.cookies, second, third] }),
+      await sealed(bundleFor("https://news.example", { ...bare, localStorage: { a: "1" } })),
+    ];
+    const before = world.store.settings as Record<string, unknown>;
+    const changes: ReadonlyArray<readonly [() => void, string]> = [
+      [() => setPolicy({ enabled: false }), "paused"],
+      [() => setPolicy({ excludedDomains: ["github.com"] }), "changed"],
+      [() => setPolicy({ workspaceId: "work" }), "changed"],
+      [() => void (world.store.settings = { ...before, credentialGeneration: 5 }), "changed"],
+      [() => void (world.store.settings = { ...before, executorUrl: "https://b.test" }), "changed"],
+    ];
+    for (const [change, code] of changes) {
+      world.cookiesSet = [];
+      world.onCookieSet = change;
+      expect((await failure(run((sync) => apply(sync)))).code).toBe(code);
+      expect(world.cookiesSet.map(({ name }) => name)).toEqual(["user_session"]);
+      world.store.settings = before;
+
+      // Between the search for a tab and the write into it.
+      world.onCookieSet = null;
+      world.onTabs = change;
+      expect((await failure(run((sync) => apply(sync)))).code).toBe(code);
+      world.onTabs = null;
+      world.store.settings = before;
+    }
+    expect(world.pages.get("https://github.com")?.local.has("theme")).toBe(false);
+    expect(world.pages.has("https://news.example")).toBe(false);
+    expect(world.store.sessionSyncLedger).toBeUndefined();
+    expect(world.store.sessionSyncReceipts).toBeUndefined();
+  });
+
+  test("measures the whole bundle in bytes before it looks at it", async () => {
+    const good = await sealed(bundleFor("https://github.com"));
+    const size = JSON.stringify({ ...good, note: "" }).length;
+    const attempt = (note: unknown) =>
+      run((sync) => sync.applySealedSessionBundle({ ...good, note }));
+    expect((await failure(attempt("x".repeat(900_001 - size)))).code).toBe("too_large");
+    // Fewer characters than the limit, but more bytes.
+    expect((await failure(attempt("\u20ac".repeat(300_000)))).code).toBe("too_large");
+    expect((await failure(attempt(1n))).code).toBe("invalid_bundle");
+    expect((await failure(run((sync) => sync.applySealedSessionBundle(undefined)))).code).toBe(
+      "invalid_bundle",
+    );
+    world.kept = [{ ...good, note: "x".repeat(900_001 - size) } as never];
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
+    expect(world.cookiesSet).toEqual([]);
+    expect(await attempt("x".repeat(900_000 - size))).toMatchObject({ outcome: "applied" });
+  });
+
+  test("tells a malformed answer from an empty one", async () => {
+    for (const body of [null, [], {}, { bundles: null }, { bundles: { 0: "x" } }]) {
+      world.answer = () => Response.json(body);
+      expect((await failure(run((sync) => apply(sync)))).code, JSON.stringify(body)).toBe(
+        "invalid_response",
+      );
+    }
+    world.answer = () => Response.json({ bundles: [] });
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("stale");
   });
 
   test("names what went wrong, and says stale only when all is up to date", async () => {

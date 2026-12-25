@@ -861,6 +861,21 @@ export const CdpToolsLive = Layer.effect(
       }
     };
 
+    /** An abort ends the wait. The work goes on, and its failure is no longer anyone's concern. */
+    const untilAborted = async <T>(work: Promise<T>, signal: AbortSignal): Promise<T> => {
+      let stop = () => {};
+      const aborted = new Promise<never>((_resolve, reject) => {
+        stop = () => reject(new Error("The gesture was interrupted"));
+        if (signal.aborted) stop();
+        else signal.addEventListener("abort", stop, { once: true });
+      });
+      try {
+        return await Promise.race([work, aborted]);
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
+    };
+
     /** A dialog, or null once the page took the event. An abort ends the wait for either. */
     const sendMouse = async (
       tabId: number,
@@ -868,20 +883,11 @@ export const CdpToolsLive = Layer.effect(
       signal: AbortSignal,
     ): Promise<DialogRecord | null> => {
       signal.throwIfAborted();
-      let stop = () => {};
-      const aborted = new Promise<never>((_resolve, reject) => {
-        stop = () => reject(new Error("The gesture was interrupted"));
-        signal.addEventListener("abort", stop, { once: true });
-      });
-      try {
-        const sent = await Promise.race([
-          raceDialogPromise(tabId, sendCdp(tabId, "Input.dispatchMouseEvent", params)),
-          aborted,
-        ]);
-        return sent.kind === "dialog" ? sent.dialog : null;
-      } finally {
-        signal.removeEventListener("abort", stop);
-      }
+      const sent = await untilAborted(
+        raceDialogPromise(tabId, sendCdp(tabId, "Input.dispatchMouseEvent", params)),
+        signal,
+      );
+      return sent.kind === "dialog" ? sent.dialog : null;
     };
 
     /**
@@ -926,15 +932,18 @@ export const CdpToolsLive = Layer.effect(
           return sendMouse(tabId, event("mouseMoved", BUTTON_BITS[button]), signal);
         });
         if (interrupted) return interrupted;
-        const settled = await raceDialogPromise(tabId, release());
+        const settled = await untilAborted(raceDialogPromise(tabId, release()), signal);
         return settled.kind === "dialog" ? settled.dialog : null;
       } finally {
         if (pressed && !released) {
-          // A release that a dialog holds back is still on its way; only a failed one is repeated.
+          // A release that is still on its way is waited for; only a failed one is repeated, and
+          // never after the wait, when the button may already be down for another gesture.
+          let waiting = true;
           await settleWithin(
-            releasing ? releasing.catch(() => release()) : release(),
+            releasing ? releasing.catch(() => (waiting ? release() : undefined)) : release(),
             RELEASE_TIMEOUT_MS,
           );
+          waiting = false;
         }
       }
     };

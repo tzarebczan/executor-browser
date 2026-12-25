@@ -25,6 +25,7 @@ import {
   implicitRole,
   inspectFrame,
   parseVisualAction,
+  readViewport,
   screenshotRefusal,
   toViewportPoint,
   withResolvedRef,
@@ -1498,6 +1499,16 @@ export const BrowserToolsLive = Layer.effect(
         };
       });
 
+    /** The size of the page, without a look at what is on it. */
+    const viewportOf = (tabId: number) =>
+      Effect.tryPromise({
+        try: () => chrome.scripting.executeScript({ target: { tabId }, func: readViewport }),
+        catch: () => null,
+      }).pipe(
+        Effect.map((frames) => frames[0]?.result ?? null),
+        Effect.catch(() => Effect.succeed(null)),
+      );
+
     /** The answers of every frame, or null when the page can't be looked at. */
     const inspectPage = (tabId: number, points: readonly Point[] = []) =>
       Effect.gen(function* () {
@@ -2340,9 +2351,9 @@ export const BrowserToolsLive = Layer.effect(
         const space = action.tool === "hotkey" ? "css" : (action.input.space ?? "css");
         const unseen = { ok: false, error: "Could not look at the page first" };
         const points: Point[] = [];
-        let viewport: FrameFacts["viewport"] | undefined;
+        let viewport: FrameFacts["viewport"] | null = null;
         if (action.points.length > 0) {
-          viewport = (yield* inspectPage(tab.id))?.find((frame) => frame?.top)?.viewport;
+          viewport = yield* viewportOf(tab.id);
           if (!viewport) return unseen;
           for (const point of action.points) {
             const placed = toViewportPoint(point, space, viewport);

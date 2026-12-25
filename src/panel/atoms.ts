@@ -167,10 +167,10 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
-  const discoverSyncSitesAtom = runtime.fn(() =>
+  const discoverSyncSitesAtom = runtime.fn((binding: SyncBinding) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      return yield* accepted(yield* client.call({ _tag: "DiscoverSyncSites" }));
+      return yield* accepted(yield* client.call({ _tag: "DiscoverSyncSites", ...binding }));
     }),
   );
 

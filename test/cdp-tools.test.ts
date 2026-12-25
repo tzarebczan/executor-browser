@@ -819,6 +819,36 @@ describe("cdp-tools buffer isolation", () => {
     expect(Date.now() - startedAt).toBeLessThan(2_000);
   });
 
+  test("an interrupted wait for the release ends soon, and sends no second one", async () => {
+    for (const gesture of gestures) {
+      let fail = () => {};
+      const seen = recordMouse((event) =>
+        event.type === "mouseReleased"
+          ? new Promise((_resolve, reject) => {
+              fail = () => reject(new Error("too late"));
+            })
+          : {},
+      );
+      const releases = () => seen.filter(({ type }) => type === "mouseReleased").length;
+      const startedAt = Date.now();
+      const outcome = await Effect.runPromise(
+        CdpTools.pipe(
+          Effect.flatMap((cdp) => cdp.dispatchGesture(39, gesture, scope)),
+          Effect.timeoutOption(50),
+          Effect.provide(CdpToolsLive),
+        ),
+      );
+      expect(outcome._tag).toBe("None");
+      // One bounded wait of 250 ms for the release, not the 500 ms given to a stuck gesture.
+      expect(Date.now() - startedAt).toBeLessThan(480);
+      expect(releases()).toBe(1);
+      // By now the button may be down for another gesture.
+      fail();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(releases()).toBe(1);
+    }
+  });
+
   test("dispatchMouse and dispatchKey race synchronous JS dialogs and return dialog info immediately", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {

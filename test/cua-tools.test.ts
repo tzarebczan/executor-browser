@@ -9,7 +9,9 @@ import {
   actionToolCall,
   inspectFrame,
   parseHotkey,
+  readViewport,
   refIndex,
+  screenshotRefusal,
   toViewportPoint,
 } from "../src/implementation/cua-tools.ts";
 import { SettingsStoreLive } from "../src/implementation/settings-store.ts";
@@ -33,6 +35,8 @@ const world = {
   /** The points that each look at the page asked about. */
   inspected: [] as unknown[],
   onInspect: null as (() => void) | null,
+  /** Whether each script that looks at the page ran in all of its frames. */
+  looks: [] as Array<readonly ["viewport" | "page", boolean]>,
 };
 
 const child = (patch: Record<string, unknown> = {}) => ({
@@ -129,13 +133,18 @@ function installChrome() {
     },
     scripting: {
       executeScript: async ({
+        target,
         func,
-        args,
+        args = [],
       }: {
+        target: { tabId: number; allFrames?: boolean };
         func: (...args: unknown[]) => unknown;
-        args: unknown[];
+        args?: unknown[];
       }) => {
         const inspecting = (func as unknown) === inspectFrame;
+        if (inspecting || (func as unknown) === readViewport) {
+          world.looks.push([inspecting ? "page" : "viewport", target.allFrames === true]);
+        }
         if (inspecting && !world.inspectable) throw new Error("no access");
         if (inspecting) {
           world.inspected.push(args[0]);
@@ -212,6 +221,7 @@ beforeEach(() => {
   Object.assign(world, {
     size: { width: 800, height: 600 },
     inspected: [],
+    looks: [],
     onInspect: null,
     store: { executorAgentGroupId: 11, executorAgentGroupMigrated: true },
     url: "https://example.test/",
@@ -353,14 +363,19 @@ describe("coordinate input needs Developer tools", () => {
   test("looks at exactly the pixels that it then presses", async () => {
     settings({ cdpMode: "always" });
     await once("clickAt", { x: 799.6, y: 40.5 });
-    expect(world.inspected).toEqual([[], [{ x: 799, y: 40 }]]);
+    expect(world.inspected).toEqual([[{ x: 799, y: 40 }]]);
+    // The size needs no look at the whole page, so that is done once.
+    expect(world.looks).toEqual([
+      ["viewport", false],
+      ["page", true],
+    ]);
     expect(mouse()[1]).toMatchObject({ type: "mousePressed", x: 799, y: 40 });
 
     world.inspected = [];
     world.sent = [];
     const drag = { fromX: 0.3333, fromY: 0.5, toX: 1, toY: 1, space: "normalized" };
     expect((await once("drag", drag)).ok).toBe(true);
-    const [from, to] = world.inspected[1] as [Result, Result];
+    const [from, to] = world.inspected[0] as [Result, Result];
     expect([from, to]).toEqual([
       { x: 266, y: 300 },
       { x: 799, y: 599 },
@@ -373,9 +388,7 @@ describe("coordinate input needs Developer tools", () => {
     settings({ cdpMode: "always" });
     world.onInspect = () => {
       world.onInspect = null;
-      queueMicrotask(() => {
-        Object.defineProperty(win, "innerWidth", { value: 400, configurable: true });
-      });
+      Object.defineProperty(win, "innerWidth", { value: 400, configurable: true });
     };
     expect(await once("clickAt", { x: 700, y: 5 })).toMatchObject({
       ok: false,
@@ -531,9 +544,16 @@ describe("screenshots", () => {
     await blockedEverywhere();
     world.childFrames = [child({ childFrames: 1 }), child()];
     expect((await once("screenshot")).ok).toBe(true);
+    // The user's setting is about what a page shows, not about what nobody could look at.
     settings({ allowSensitiveScreenshots: true });
-    world.childFrames = [];
+    for (const childFrames of [[], [null], [child({ childFrames: 1 })]]) {
+      world.childFrames = childFrames;
+      expect(await once("screenshot")).toMatchObject({ ok: false, code: "SCREENSHOT_BLOCKED" });
+    }
+    world.childFrames = [child()];
     expect((await once("screenshot")).ok).toBe(true);
+    world.inspectable = false;
+    expect(await once("screenshot")).toMatchObject({ ok: false, code: "SCREENSHOT_BLOCKED" });
   });
 
   test("notice frames and password fields in open and closed shadow roots", async () => {
@@ -574,6 +594,38 @@ describe("screenshots", () => {
     }
     settings();
     expect((await once("screenshot")).ok).toBe(true);
+  });
+
+  test("checks completeness, then protected servers, then the setting, then the rest", () => {
+    const viewport = { width: 1, height: 1, scale: 1 };
+    const frame = (patch: Result = {}) => ({
+      ...child({ viewport }),
+      top: true,
+      blocked: false,
+      excluded: false,
+      ...patch,
+    });
+    const refusal = (frames: Parameters<typeof screenshotRefusal>[0]["frames"], excluded = false) =>
+      [false, true].map((allowSensitive) =>
+        screenshotRefusal({ frames, excluded, allowSensitive }),
+      );
+    const unchecked = expect.stringContaining("Could not check every part");
+    const guarded = expect.stringContaining("protected Executor or Tank page");
+    for (const frames of [null, [], [null], [frame({ childFrames: 1, blocked: true })]]) {
+      expect(refusal(frames, true)).toEqual([unchecked, unchecked]);
+    }
+    const everything = { blocked: true, excluded: true, password: true };
+    expect(refusal([frame(everything)], true)).toEqual([guarded, guarded]);
+    expect(refusal([frame()], true)).toEqual([expect.stringContaining("excluded list"), null]);
+    expect(refusal([frame({ excluded: true })])).toEqual([
+      expect.stringContaining("excluded list"),
+      null,
+    ]);
+    expect(refusal([frame({ password: true })])).toEqual([
+      expect.stringContaining("password field"),
+      null,
+    ]);
+    expect(refusal([frame()])).toEqual([null, null]);
   });
 
   test("only the user's own setting lifts the refusal, never an argument", async () => {

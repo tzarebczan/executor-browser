@@ -151,10 +151,20 @@ export const policyRevision = (policy: SessionSyncPolicy): string =>
     policy.excludedDomains,
   ]);
 
-export const policyBinding = (policy: SessionSyncPolicy): SyncBinding => ({
-  workspaceId: policy.workspaceId,
-  policyRevision: policyRevision(policy),
+export const syncBinding = (
+  settings: Pick<ExtensionSettings, "executorUrl" | "credentialGeneration" | "sessionSync">,
+): SyncBinding => ({
+  executorUrl: settings.executorUrl,
+  credentialGeneration: settings.credentialGeneration,
+  workspaceId: settings.sessionSync.workspaceId,
+  policyRevision: policyRevision(settings.sessionSync),
 });
+
+export const sameBinding = (a: SyncBinding, b: SyncBinding): boolean =>
+  a.executorUrl === b.executorUrl &&
+  a.credentialGeneration === b.credentialGeneration &&
+  a.workspaceId === b.workspaceId &&
+  a.policyRevision === b.policyRevision;
 
 /** The domain itself and everything under it. */
 export const isExcludedUrl = (url: string | undefined, excluded: readonly string[]): boolean =>

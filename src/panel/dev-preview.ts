@@ -13,7 +13,8 @@ import {
   eligibleTargets,
   policyAllows,
   normalizeSessionSyncPolicy,
-  policyBinding,
+  sameBinding,
+  syncBinding,
 } from "../implementation/session-policy.ts";
 import { isSyncKey } from "../implementation/session-seal.ts";
 import { ExtensionClient } from "./client.ts";
@@ -39,6 +40,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
   const base: ExtensionStatus = {
     settings: {
       executorUrl: "https://app.executor.sh",
+      credentialGeneration: 1,
       hasApiKey: false,
       authMethod: "oauth",
       hasCredential: true,
@@ -352,17 +354,20 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
     for (const listener of listeners) listener();
   };
 
-  /** Why a sync can't start, as the background would say it. */
-  const syncRefusal = (binding?: SyncBinding) => {
-    const { sessionSync } = state.settings;
-    if (!sessionSync.enabled) return refuse("Session sync is paused.");
-    if (binding && binding.policyRevision !== policyBinding(sessionSync).policyRevision) {
-      return refuse("Sync settings changed. Review and try again.");
-    }
-    return preset === "sync-unsupported"
-      ? refuse("This server does not support session sync yet.")
-      : null;
+  /** Why nothing may start under these settings, as the background would say it. */
+  const settingsRefusal = (binding: SyncBinding) => {
+    if (!state.settings.sessionSync.enabled) return refuse("Session sync is paused.");
+    return sameBinding(binding, syncBinding(state.settings))
+      ? null
+      : refuse("Sync settings changed. Review and try again.");
   };
+
+  /** Sending and bringing back also need the server; finding sites does not. */
+  const syncRefusal = (binding: SyncBinding) =>
+    settingsRefusal(binding) ??
+    (preset === "sync-unsupported"
+      ? refuse("This server does not support session sync yet.")
+      : null);
 
   const keepReceipt = (receipt: SyncReceipt) => {
     state = {
@@ -503,12 +508,12 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               notify();
               return { ok: true as const };
             },
-            DiscoverSyncSites: () => {
+            DiscoverSyncSites: (binding) => {
               const { sessionSync } = state.settings;
               return (
-                (sessionSync.enabled ? null : syncRefusal()) ?? {
+                settingsRefusal(binding) ?? {
                   ok: true as const,
-                  ...policyBinding(sessionSync),
+                  ...syncBinding(state.settings),
                   sites:
                     preset === "sync-empty"
                       ? []

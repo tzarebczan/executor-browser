@@ -249,6 +249,13 @@ export function toViewportPoint(
 // ---------------------------------------------------------------------------
 // Looking at a page before a picture or a blind press
 
+/** Runs in the top frame only, to place a point before the whole page is looked at. */
+export const readViewport = (): Viewport => ({
+  width: window.innerWidth,
+  height: window.innerHeight,
+  scale: window.devicePixelRatio || 1,
+});
+
 /** What a frame says about itself. It holds no text from the page. */
 export interface FrameReport {
   readonly top: boolean;
@@ -342,9 +349,9 @@ export function inspectFrame(points: readonly Point[]): FrameReport {
 }
 
 /** Whether every frame of the page has answered. */
-export function coversEveryFrame(
-  frames: readonly (FrameReport | null)[] | null,
-): frames is readonly FrameReport[] {
+export function coversEveryFrame<T extends FrameReport>(
+  frames: readonly (T | null)[] | null,
+): frames is readonly T[] {
   if (!frames || frames.filter((frame) => frame?.top).length !== 1) return false;
   const inside = frames.reduce((sum, frame) => sum + (frame?.childFrames ?? Number.NaN), 0);
   return frames.length === inside + 1;
@@ -353,11 +360,15 @@ export function coversEveryFrame(
 export function screenshotRefusal(input: {
   readonly frames: readonly (FrameFacts | null)[] | null;
   readonly excluded: boolean;
-  /** The user's own setting. It never covers a protected server. */
+  /** The user's own setting. It covers neither a protected server nor a frame nobody could check. */
   readonly allowSensitive: boolean;
 }): string | null {
   const { frames, excluded, allowSensitive } = input;
-  if (frames?.some((frame) => frame?.blocked)) {
+  // A frame that did not answer might be a protected server, so this comes before the setting.
+  if (!coversEveryFrame(frames)) {
+    return "Could not check every part of this page, so no screenshot was taken.";
+  }
+  if (frames.some((frame) => frame.blocked)) {
     return "Screenshots are off: this page shows a protected Executor or Tank page.";
   }
   if (allowSensitive) return null;
@@ -365,13 +376,11 @@ export function screenshotRefusal(input: {
   if (excluded) {
     return `Screenshots are off for this site: it is on the excluded list. ${allow}`;
   }
-  if (frames?.some((frame) => frame?.excluded)) {
+  if (frames.some((frame) => frame.excluded)) {
     return `Screenshots are off: this page shows a site on the excluded list. ${allow}`;
   }
-  if (frames?.some((frame) => frame?.password)) {
+  if (frames.some((frame) => frame.password)) {
     return `Screenshots are off while a password field is in use. ${allow}`;
   }
-  return coversEveryFrame(frames)
-    ? null
-    : `Could not check every part of this page, so no screenshot was taken. ${allow}`;
+  return null;
 }

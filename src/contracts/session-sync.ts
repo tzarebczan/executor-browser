@@ -103,6 +103,10 @@ export type SessionSyncPatch = typeof SessionSyncPatch.Type;
 
 /** What the user was looking at when they pressed a button. The background refuses any other. */
 export const SyncBinding = Schema.Struct({
+  /** The server that sessions go to and come from. */
+  executorUrl: Schema.String,
+  /** Grows with every other sign-in or key. It tells nothing about the credential itself. */
+  credentialGeneration: Schema.Number,
   workspaceId: Schema.String,
   policyRevision: Schema.String,
 });
@@ -220,7 +224,7 @@ export const SyncReceipt = Schema.Struct({
   workspaceId: Schema.String,
   /** Sites that were sent, or restored in full. */
   origins: Schema.Number,
-  /** Restored in part. They are offered again. */
+  /** Restored in part, or with data that Chrome can't take back. They are offered again. */
   partial: Schema.Number,
   /** Waiting for a tab of the site. They are offered again. */
   deferred: Schema.Number,
@@ -265,6 +269,7 @@ export const SyncErrorCode = Schema.Literals([
   "changed",
   "invalid",
   "invalid_bundle",
+  "invalid_response",
   "no_cookie_access",
   "cookie_failed",
   "storage_failed",

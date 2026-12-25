@@ -1391,11 +1391,7 @@ export function PanelApp({
       </section>
 
       {live && !forceEdit && settings && (
-        <SessionSyncCard
-          atoms={atoms}
-          policy={settings.sessionSync}
-          receipts={status?.receiptsByWorkspace}
-        />
+        <SessionSyncCard atoms={atoms} settings={settings} receipts={status?.receiptsByWorkspace} />
       )}
 
       <section
@@ -1573,7 +1569,8 @@ export function PanelApp({
           <span>
             Allow sensitive screenshots
             <span className="block text-muted-foreground">
-              Pages with a password field in use, and excluded sites.
+              Pages with a password field in use, and excluded sites. Never the paired server, or a
+              page that can&apos;t be checked in full.
             </span>
           </span>
         </label>

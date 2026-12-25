@@ -14,8 +14,9 @@ import {
   type SyncTargetKey,
   type SyncWhat,
 } from "../contracts/session-sync.ts";
+import type { RedactedSettings } from "../contracts/settings.ts";
 import { normalizeHosts } from "../implementation/access-policy.ts";
-import { policyAllows, policyBinding } from "../implementation/session-policy.ts";
+import { policyAllows, sameBinding, syncBinding } from "../implementation/session-policy.ts";
 import { receiptOf } from "../implementation/session-sync-receipt.ts";
 import { Button } from "../ui/components/button.tsx";
 import { Input } from "../ui/components/input.tsx";
@@ -63,7 +64,8 @@ function receiptNotice(receipt: SyncReceipt): string {
         ]
       : [
           `Brought ${plural(origins)} back into Chrome.`,
-          partial > 0 && `${plural(partial)} only in part. Try again to finish.`,
+          partial > 0 &&
+            `${plural(partial)} only in part. Open tabs and database names can't be put back; anything else may work on another try.`,
           deferred > 0 && `${plural(deferred)} must be open in a tab first.`,
           failed > 0 && `${plural(failed)} could not be restored.`,
         ];
@@ -113,11 +115,13 @@ function DomainList({
   label,
   placeholder,
   domains,
+  disabled,
   onChange,
 }: {
   readonly label: string;
   readonly placeholder: string;
   readonly domains: readonly string[];
+  readonly disabled: boolean;
   readonly onChange: (change: DomainChange) => void;
 }) {
   const id = useId();
@@ -139,6 +143,7 @@ function DomainList({
         placeholder={placeholder}
         autoComplete="off"
         spellCheck={false}
+        disabled={disabled}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={add}
@@ -160,6 +165,7 @@ function DomainList({
               <button
                 type="button"
                 aria-label={`Remove ${domain}`}
+                disabled={disabled}
                 onClick={() => onChange({ remove: [domain] })}
                 className="text-muted-foreground hover:text-foreground"
               >
@@ -212,15 +218,24 @@ interface Notice {
   readonly bad: boolean;
 }
 
+/** What a notice speaks about. Under another workspace, server or sign-in it says nothing. */
+const scopeOf = (settings: RedactedSettings): string =>
+  JSON.stringify([
+    settings.executorUrl,
+    settings.credentialGeneration,
+    settings.sessionSync.workspaceId,
+  ]);
+
 export function SessionSyncCard({
   atoms,
-  policy,
+  settings,
   receipts,
 }: {
   readonly atoms: ExtensionAtoms;
-  readonly policy: SessionSyncPolicy;
+  readonly settings: RedactedSettings;
   readonly receipts: SyncReceipts | null | undefined;
 }) {
+  const policy = settings.sessionSync;
   const patchPolicy = useAtomSet(atoms.patchSessionSyncAtom, { mode: "promiseExit" });
   const requestCookieAccess = useAtomSet(atoms.requestCookieAccessAtom, { mode: "promiseExit" });
   const discover = useAtomSet(atoms.discoverSyncSitesAtom, { mode: "promiseExit" });
@@ -231,24 +246,28 @@ export function SessionSyncCard({
 
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [notice, setNotice] = useState<(Notice & { readonly scope: string }) | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
   const [operation, setOperation] = useState<Operation | null>(null);
   const [saves, setSaves] = useState(0);
   const running = useRef(false);
   const lastSave = useRef<Promise<unknown>>(Promise.resolve());
 
-  const binding = policyBinding(policy);
-  const latestPolicy = useRef(policy);
+  const binding = syncBinding(settings);
+  const scope = scopeOf(settings);
+  const what = JSON.stringify(policy.what);
+  const latest = useRef(settings);
   useEffect(() => {
-    latestPolicy.current = policy;
-  }, [policy]);
+    latest.current = settings;
+  }, [settings]);
 
   // What was found under other settings is dropped as soon as those settings stop allowing it.
-  const [reviewed, setReviewed] = useState(binding);
-  if (reviewed.policyRevision !== binding.policyRevision) {
-    setReviewed(binding);
-    if (!policy.enabled || reviewed.workspaceId !== binding.workspaceId) {
+  const [reviewed, setReviewed] = useState({ binding, scope, what });
+  if (!sameBinding(reviewed.binding, binding)) {
+    setReviewed({ binding, scope, what });
+    if (reviewed.scope !== scope) setNotice(null);
+    // Which sites are found, and which look signed in, depends on the kinds of data.
+    if (!policy.enabled || reviewed.scope !== scope || reviewed.what !== what) {
       setSites(null);
       setSelected(new Set());
     } else {
@@ -271,11 +290,16 @@ export function SessionSyncCard({
   const save = (patch: SessionSyncPatch) => {
     setSaves((count) => count + 1);
     lastSave.current = lastSave.current.then(async () => {
-      const exit = await patchPolicy(patch);
-      if (Exit.isFailure(exit)) {
-        setNotice({ text: `Not saved. ${failureText(exit)}`, bad: true });
+      const failed = (text: string) =>
+        setNotice({ text, bad: true, scope: scopeOf(latest.current) });
+      try {
+        const exit = await patchPolicy(patch);
+        if (Exit.isFailure(exit)) failed(`Not saved. ${failureText(exit)}`);
+      } catch {
+        failed("Not saved. Try again.");
+      } finally {
+        setSaves((count) => count - 1);
       }
-      setSaves((count) => count - 1);
     });
   };
 
@@ -285,14 +309,17 @@ export function SessionSyncCard({
   };
 
   /** Runs one sync operation; a second one can't start before it ends. */
-  const run = async (name: Operation, work: () => Promise<Notice | null>) => {
+  const run = async (
+    name: Operation,
+    work: () => Promise<(Notice & { readonly scope?: string }) | null>,
+  ) => {
     if (running.current) return;
     running.current = true;
     setOperation(name);
     setNotice(null);
     try {
       const outcome = await work();
-      if (outcome) setNotice(outcome);
+      if (outcome) setNotice({ scope, ...outcome });
     } finally {
       running.current = false;
       setOperation(null);
@@ -315,14 +342,15 @@ export function SessionSyncCard({
     run("review", async () => {
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
-      const exit = await discover();
+      const exit = await discover(binding);
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
-      const now = policyBinding(latestPolicy.current);
-      if (
-        exit.value.workspaceId !== now.workspaceId ||
-        exit.value.policyRevision !== now.policyRevision
-      ) {
-        return { text: "Sync settings changed meanwhile. Review the sites again.", bad: true };
+      if (!sameBinding(exit.value, syncBinding(latest.current))) {
+        return {
+          text: "Sync settings changed meanwhile. Review the sites again.",
+          bad: true,
+          // It is about the change itself, so it belongs to what is shown now.
+          scope: scopeOf(latest.current),
+        };
       }
       setSites(exit.value.sites);
       setSelected(new Set());
@@ -339,12 +367,16 @@ export function SessionSyncCard({
   const handlePush = () =>
     run("push", async () => {
       const refusal = await cookieRefusal();
-      if (refusal) return refusal;
+      if (refusal) {
+        // The sites were found with access to cookies that is gone now.
+        closeDrawer();
+        return refusal;
+      }
       const exit = await push({ ...binding, origins: [...selected] });
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       closeDrawer();
       const text = receiptNotice(exit.value);
-      return text ? { text, bad: false } : null;
+      return text ? { text, bad: exit.value.failed > 0 } : null;
     });
 
   const handleApply = () =>
@@ -412,7 +444,7 @@ export function SessionSyncCard({
           role="switch"
           aria-checked={policy.enabled}
           aria-label="Session sync"
-          disabled={policy.problem !== undefined}
+          disabled={busy || policy.problem !== undefined}
           onClick={() => {
             setNotice(null);
             save({ enabled: !policy.enabled });
@@ -500,6 +532,7 @@ export function SessionSyncCard({
                   type="button"
                   aria-label={`Always exclude ${site.host}`}
                   title="Always exclude"
+                  disabled={busy}
                   onClick={() => save({ excludedDomains: { add: [site.host] } })}
                   className="rounded p-0.5 text-muted-foreground hover:text-foreground"
                 >
@@ -540,7 +573,7 @@ export function SessionSyncCard({
         </div>
       )}
 
-      {notice && (
+      {notice?.scope === scope && (
         <p
           role={notice.bad ? "alert" : "status"}
           className={cn("text-xs", notice.bad ? "text-destructive" : "text-muted-foreground")}
@@ -569,6 +602,7 @@ export function SessionSyncCard({
                   key={key}
                   title={title}
                   pressed={policy.what[key]}
+                  disabled={busy}
                   onToggle={() => save({ what: { [key]: !policy.what[key] } })}
                 >
                   {label}
@@ -585,6 +619,7 @@ export function SessionSyncCard({
                   key={key}
                   title={title}
                   pressed={policy.targets[key]}
+                  disabled={busy}
                   onToggle={() => save({ targets: { [key]: !policy.targets[key] } })}
                 >
                   {label}
@@ -596,6 +631,7 @@ export function SessionSyncCard({
                 type="checkbox"
                 className="mt-0.5 accent-foreground"
                 checked={policy.requireVerifiedHardware}
+                disabled={busy}
                 onChange={(event) => save({ requireVerifiedHardware: event.target.checked })}
               />
               <span>
@@ -613,6 +649,7 @@ export function SessionSyncCard({
               label="Only these sites in this workspace"
               placeholder="Any site that is not excluded"
               domains={workspace?.allowedDomains ?? []}
+              disabled={busy}
               onChange={(change) =>
                 save({ allowedDomains: { workspaceId: policy.workspaceId, ...change } })
               }
@@ -624,12 +661,14 @@ export function SessionSyncCard({
               label="Excluded sites"
               placeholder="Add a domain…"
               domains={policy.excludedDomains}
+              disabled={busy}
               onChange={(excludedDomains) => save({ excludedDomains })}
             />
             {missingSensitive.length > 0 && (
               <button
                 type="button"
                 className="self-start text-[11px] text-muted-foreground hover:text-foreground"
+                disabled={busy}
                 onClick={() => save({ excludedDomains: { add: missingSensitive } })}
               >
                 Exclude banking, crypto & passwords

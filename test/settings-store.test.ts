@@ -6,7 +6,9 @@ import {
   SETTINGS_KEY,
   activeAuthMethod,
   activeBearerToken,
+  redactSettings,
 } from "../src/contracts/settings.ts";
+import { sameBinding, syncBinding } from "../src/implementation/session-policy.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
 import { makeMemoryStorageLayer } from "./helpers.ts";
 
@@ -331,6 +333,30 @@ describe("settings-store", () => {
         expect.arrayContaining(["one.test", "two.test", "irs.gov"]),
       );
       expect(sessionSync.excludedDomains).not.toContain("chase.com");
+    }).pipe(Effect.provide(makeStoreLayer({}))),
+  );
+
+  it.effect("what the panel is shown tells one sign-in from the next, and no secret", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const shown = (secret: string, credentialGeneration: number) =>
+        svc
+          .setSettings({
+            executorUrl: "https://tank.example",
+            executorApiKey: secret,
+            credentialGeneration,
+          })
+          .pipe(Effect.map(redactSettings));
+      const first = yield* shown("secret-one", 1);
+      const second = yield* shown("secret-two", 2);
+      expect(sameBinding(syncBinding(first), syncBinding(first))).toBe(true);
+      expect(sameBinding(syncBinding(first), syncBinding(second))).toBe(false);
+      expect(JSON.stringify([first, second, syncBinding(second)])).not.toContain("secret-");
+
+      // A change of policy keeps the sign-in, and still makes another binding.
+      const patched = redactSettings(yield* svc.patchSessionSync({ what: { openTabs: false } }));
+      expect(patched.credentialGeneration).toBe(2);
+      expect(sameBinding(syncBinding(second), syncBinding(patched))).toBe(false);
     }).pipe(Effect.provide(makeStoreLayer({}))),
   );
 });

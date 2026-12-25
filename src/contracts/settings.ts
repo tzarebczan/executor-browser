@@ -42,7 +42,7 @@ export const ExtensionSettings = Schema.Struct({
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
-  /** Lets an agent take pictures of password fields and excluded sites. */
+  /** Lets an agent take pictures of password fields and excluded sites, and of nothing else. */
   allowSensitiveScreenshots: Schema.Boolean,
   sessionSync: SessionSyncPolicy,
 });
@@ -50,6 +50,8 @@ export type ExtensionSettings = typeof ExtensionSettings.Type;
 
 export const RedactedSettings = Schema.Struct({
   executorUrl: Schema.String,
+  /** Tells one sign-in from the next without showing any of it. */
+  credentialGeneration: Schema.Number,
   hasApiKey: Schema.Boolean,
   authMethod: AuthMethod,
   hasCredential: Schema.Boolean,
@@ -69,7 +71,7 @@ export const RedactedSettings = Schema.Struct({
   cdpMode: CdpMode,
   fullAccess: FullAccessMode,
   sessionMinutes: Schema.Number,
-  /** Lets an agent take pictures of password fields and excluded sites. */
+  /** Lets an agent take pictures of password fields and excluded sites, and of nothing else. */
   allowSensitiveScreenshots: Schema.Boolean,
   sessionSync: SessionSyncPolicy,
 });
@@ -170,6 +172,7 @@ export const redactSettings = (settings: ExtensionSettings): RedactedSettings =>
   const hasApiKey = settings.executorApiKey.length > 0;
   return {
     executorUrl: settings.executorUrl,
+    credentialGeneration: settings.credentialGeneration,
     hasApiKey,
     authMethod: method,
     hasCredential: method !== "none",

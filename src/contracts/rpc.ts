@@ -114,7 +114,7 @@ export const RuntimeRequest = Schema.Union([
     id: Schema.String,
   }),
   Schema.Struct({ _tag: Schema.Literal("ClearActivity") }),
-  Schema.Struct({ _tag: Schema.Literal("DiscoverSyncSites") }),
+  Schema.Struct({ _tag: Schema.Literal("DiscoverSyncSites"), ...SyncBinding.fields }),
   Schema.Struct({ _tag: Schema.Literal("PatchSessionSync"), patch: SessionSyncPatch }),
   Schema.Struct({
     _tag: Schema.Literal("PushSessions"),

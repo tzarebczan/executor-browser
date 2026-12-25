@@ -1255,7 +1255,8 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* settingsStore.clearActivity();
           return { ok: true as const };
         }),
-      DiscoverSyncSites: () => answerSync((sync) => sync.discoverSites()),
+      DiscoverSyncSites: ({ _tag, ...binding }) =>
+        answerSync((sync) => sync.discoverSites(binding)),
       PatchSessionSync: ({ patch }) =>
         SettingsStore.pipe(
           Effect.flatMap((store) => store.patchSessionSync(patch)),
@@ -1264,17 +1265,13 @@ const handleRequest = (request: RuntimeRequest) =>
             Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
           ),
         ),
-      PushSessions: ({ origins, workspaceId, policyRevision }) =>
+      PushSessions: ({ _tag, origins, ...binding }) =>
         answerSync((sync) =>
-          sync
-            .pushSessions({ workspaceId, policyRevision }, origins)
-            .pipe(Effect.map((receipt) => ({ receipt }))),
+          sync.pushSessions(binding, origins).pipe(Effect.map((receipt) => ({ receipt }))),
         ),
-      ApplySessions: ({ workspaceId, policyRevision }) =>
+      ApplySessions: ({ _tag, ...binding }) =>
         answerSync((sync) =>
-          sync
-            .applySessions({ workspaceId, policyRevision })
-            .pipe(Effect.map((receipt) => ({ receipt }))),
+          sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       GetSyncKey: () =>
         answerSync((sync) => sync.getSyncKey().pipe(Effect.map((syncKey) => ({ syncKey })))),
