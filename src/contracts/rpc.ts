@@ -21,6 +21,7 @@ import {
   SyncBinding,
   SyncReceipts,
   type SyncDiscovery,
+  type SyncErrorCode,
   type SyncReceipt,
 } from "./session-sync.ts";
 import { RedactedSettings } from "./settings.ts";
@@ -127,8 +128,10 @@ export const RuntimeRequest = Schema.Union([
 ]);
 export type RuntimeRequest = typeof RuntimeRequest.Type;
 
-/** The panel's client turns `ok: false` into a failure that carries `error`. */
-type OrRefused<T> = ({ readonly ok: true } & T) | { readonly ok: false; readonly error: string };
+/** The panel's client turns `ok: false` into a failure that carries `error` and `code`. */
+type OrRefused<T> =
+  | ({ readonly ok: true } & T)
+  | { readonly ok: false; readonly error: string; readonly code?: SyncErrorCode };
 
 export interface RuntimeResponses {
   readonly GetStatus: ExtensionStatus;

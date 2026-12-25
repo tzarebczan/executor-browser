@@ -2,7 +2,7 @@ import { Effect, Layer } from "effect";
 import { Atom } from "effect/reactivity";
 import { ExtensionRpcError } from "../contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
-import type { SessionSyncPatch, SyncBinding } from "../contracts/session-sync.ts";
+import type { SessionSyncPatch, SyncBinding, SyncErrorCode } from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
 
 export interface ConnectInput {
@@ -13,11 +13,16 @@ export interface ConnectInput {
 
 /** An answer the background refused, as a failure with its reason. */
 const accepted = <T extends { readonly ok: true }>(
-  answer: T | { readonly ok: false; readonly error: string },
+  answer: T | { readonly ok: false; readonly error: string; readonly code?: SyncErrorCode },
 ): Effect.Effect<T, ExtensionRpcError> =>
   answer.ok
     ? Effect.succeed(answer)
-    : Effect.fail(new ExtensionRpcError({ message: answer.error }));
+    : Effect.fail(
+        new ExtensionRpcError({
+          message: answer.error,
+          ...(answer.code !== undefined ? { code: answer.code } : {}),
+        }),
+      );
 
 export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) {
   const runtime = Atom.runtime(clientLayer);

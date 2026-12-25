@@ -814,7 +814,9 @@ const answerSync = <A extends object>(
   SessionSync.pipe(
     Effect.flatMap(run),
     Effect.map((value) => ({ ok: true as const, ...value })),
-    Effect.catch((error) => Effect.succeed({ ok: false as const, error: error.message })),
+    Effect.catch((error) =>
+      Effect.succeed({ ok: false as const, error: error.message, code: error.code }),
+    ),
   );
 
 const handleRequest = (request: RuntimeRequest) =>

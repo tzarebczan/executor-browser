@@ -1,14 +1,22 @@
 import { Effect, Option, Schema } from "effect";
 import { SYNC_RECEIPTS_KEY, SyncReceipt, type SyncReceipts } from "../contracts/session-sync.ts";
+import { ChromeApiError } from "../contracts/errors.ts";
 import { ChromeStorage } from "../contracts/services.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(SyncReceipt);
 
-/** What is stored, as it is. It fails when it can't be read, so that nobody writes over it. */
+/** What is stored, as it is. It fails when that can't be read or is no collection, so that nobody writes over it. */
 const storedReceipts = Effect.gen(function* () {
   const storage = yield* ChromeStorage;
   const raw = (yield* storage.get(SYNC_RECEIPTS_KEY))[SYNC_RECEIPTS_KEY];
-  return (raw !== null && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (raw === undefined) return {};
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return yield* new ChromeApiError({
+      api: "storage.get",
+      message: "The stored sync receipts are damaged.",
+    });
+  }
+  return raw as Record<string, unknown>;
 });
 
 /** The last receipt of each workspace, to be shown. One that can't be read is left out. */

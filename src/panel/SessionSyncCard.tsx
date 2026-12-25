@@ -72,8 +72,21 @@ function receiptNotice(receipt: SyncReceipt): string {
   return parts.filter(Boolean).join(" ");
 }
 
+const errorOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
+  Exit.isFailure(exit) ? Option.getOrNull(Cause.findErrorOption(exit.cause)) : null;
+
+const lostCookieAccess = (exit: Exit.Exit<unknown, unknown>): boolean => {
+  const error = errorOf(exit);
+  return (
+    error !== null &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "no_cookie_access"
+  );
+};
+
 const failureText = (exit: Exit.Exit<unknown, unknown>): string => {
-  const error = Exit.isFailure(exit) ? Option.getOrNull(Cause.findErrorOption(exit.cause)) : null;
+  const error = errorOf(exit);
   return error !== null && typeof error === "object" && "message" in error
     ? String(error.message)
     : "That did not work. Try again.";
@@ -288,10 +301,11 @@ export function SessionSyncCard({
 
   /** One at a time, so that each answer belongs to its own change. */
   const save = (patch: SessionSyncPatch) => {
+    // A failure belongs to where the change was made, not to what is shown once it is known.
+    const saveScope = scope;
     setSaves((count) => count + 1);
     lastSave.current = lastSave.current.then(async () => {
-      const failed = (text: string) =>
-        setNotice({ text, bad: true, scope: scopeOf(latest.current) });
+      const failed = (text: string) => setNotice({ text, bad: true, scope: saveScope });
       try {
         const exit = await patchPolicy(patch);
         if (Exit.isFailure(exit)) failed(`Not saved. ${failureText(exit)}`);
@@ -330,12 +344,19 @@ export function SessionSyncCard({
   const cookieRefusal = async (): Promise<Notice | null> => {
     if (!policy.what.cookiesAndAuth) return null;
     const exit = await requestCookieAccess();
-    return Exit.isSuccess(exit) && exit.value
-      ? null
-      : {
-          text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Cookies & sign-ins under Sync controls. Everything else keeps working.",
-          bad: true,
-        };
+    if (Exit.isSuccess(exit) && exit.value) return null;
+    // Sites on review were found with access to cookies that is gone now.
+    closeDrawer();
+    return {
+      text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Cookies & sign-ins under Sync controls. Everything else keeps working.",
+      bad: true,
+    };
+  };
+
+  /** The background may find the access to cookies gone after Chrome had just confirmed it. */
+  const syncFailure = (exit: Exit.Exit<unknown, unknown>): Notice => {
+    if (lostCookieAccess(exit)) closeDrawer();
+    return { text: failureText(exit), bad: true };
   };
 
   const handleReview = () =>
@@ -343,7 +364,7 @@ export function SessionSyncCard({
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await discover(binding);
-      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      if (Exit.isFailure(exit)) return syncFailure(exit);
       if (!sameBinding(exit.value, syncBinding(latest.current))) {
         return {
           text: "Sync settings changed meanwhile. Review the sites again.",
@@ -367,13 +388,9 @@ export function SessionSyncCard({
   const handlePush = () =>
     run("push", async () => {
       const refusal = await cookieRefusal();
-      if (refusal) {
-        // The sites were found with access to cookies that is gone now.
-        closeDrawer();
-        return refusal;
-      }
+      if (refusal) return refusal;
       const exit = await push({ ...binding, origins: [...selected] });
-      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      if (Exit.isFailure(exit)) return syncFailure(exit);
       closeDrawer();
       const text = receiptNotice(exit.value);
       return text ? { text, bad: exit.value.failed > 0 } : null;
@@ -385,7 +402,7 @@ export function SessionSyncCard({
       if (refusal) return refusal;
       const exit = await apply(binding);
       return Exit.isFailure(exit)
-        ? { text: failureText(exit), bad: true }
+        ? syncFailure(exit)
         : { text: receiptNotice(exit.value), bad: exit.value.failed > 0 };
     });
 

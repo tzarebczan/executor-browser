@@ -59,5 +59,7 @@ export class ExtensionRpcError extends Schema.TaggedError<ExtensionRpcError>()(
   "ExtensionRpcError",
   {
     message: Schema.String,
+    /** Why the background refused, where it says so. */
+    code: Schema.optionalKey(Schema.String),
   },
 ) {}

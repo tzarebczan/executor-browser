@@ -560,7 +560,7 @@ describe("pull into Tank", () => {
       throw new Error(`cookie user_session=${SECRETS[0]}`);
     };
     const error = await failure(run((sync) => push(sync, ["https://github.com"])));
-    expect(error.code).toBe("failed");
+    expect(error.code).toBe("no_cookie_access");
     expect(String(error) + JSON.stringify(error)).not.toContain(SECRETS[0]);
 
     setPolicy({ enabled: false });
@@ -770,6 +770,18 @@ describe("pull into Tank", () => {
     expect(world.store.sessionSyncReceipts).toMatchObject({ ...kept, work: { origins: 1 } });
   });
 
+  test.each([["text"], [[{ version: 9 }]], [7], [null]])(
+    "damaged receipts (%j) are shown as none and never written over",
+    async (damaged) => {
+      world.store.sessionSyncReceipts = damaged;
+      expect(await run((sync) => sync.receipts())).toEqual({});
+      expect((await failure(run((sync) => push(sync, ["https://github.com"])))).code).toBe(
+        "failed",
+      );
+      expect(world.store.sessionSyncReceipts).toEqual(damaged);
+    },
+  );
+
   test("keeps one receipt for each workspace", async () => {
     await run((sync) => push(sync, ["https://github.com"]));
     setPolicy({ workspaceId: "work" });
@@ -856,6 +868,29 @@ describe("apply from Tank", () => {
 
   const bare = { cookies: [] };
   const second = { ...bundleFor("https://github.com").cookies[0]!, name: "second" };
+
+  test("storage of a site is one unit: a change stops the next site, not the rest of this one", async () => {
+    const stored = { ...bare, localStorage: { a: "1", b: "2" }, sessionStorage: { c: "3" } };
+    world.tabs.push({ id: 9, url: "https://later.example/", title: "Later" });
+    world.kept = [
+      await sealed(bundleFor("https://github.com", stored)),
+      await sealed(bundleFor("https://later.example", stored)),
+    ];
+    const local = new Map<string, string>();
+    const session = new Map<string, string>();
+    const set = local.set.bind(local);
+    local.set = (key, value) => {
+      setPolicy({ enabled: false });
+      return set(key, value);
+    };
+    world.pages.set("https://github.com", { local, session });
+
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("paused");
+    expect(Object.fromEntries([...local, ...session])).toEqual({ a: "1", b: "2", c: "3" });
+    expect(world.pages.has("https://later.example")).toBe(false);
+    // Only what is back in full is used up.
+    expect(Object.keys(world.store.sessionSyncLedger as object)).toHaveLength(1);
+  });
 
   test("storage without an open tab waits, and is applied once the tab is there", async () => {
     world.kept = [

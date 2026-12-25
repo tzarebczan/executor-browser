@@ -25,7 +25,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
       try: async () => {
         const response = (await chrome.runtime.sendMessage(request)) as
           | RuntimeResponses[K]
-          | { ok?: false; error?: string }
+          | { ok?: false; error?: string; code?: string }
           | undefined;
         if (response === undefined) {
           throw new Error("Extension service worker did not respond");
@@ -40,14 +40,20 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           !("verdict" in response) &&
           !("invalid" in response)
         ) {
-          throw new Error(String((response as { error?: unknown }).error ?? "Request failed"));
+          const { error, code } = response as { error?: unknown; code?: unknown };
+          throw new ExtensionRpcError({
+            message: String(error ?? "Request failed"),
+            ...(typeof code === "string" ? { code } : {}),
+          });
         }
         return response as RuntimeResponses[K];
       },
       catch: (error) =>
-        new ExtensionRpcError({
-          message: error instanceof Error ? error.message : String(error),
-        }),
+        error instanceof ExtensionRpcError
+          ? error
+          : new ExtensionRpcError({
+              message: error instanceof Error ? error.message : String(error),
+            }),
     }),
   requestCookieAccess: () =>
     Effect.tryPromise({

@@ -50,8 +50,8 @@ const FORGERY_COOKIE = /csrf|xsrf/i;
 const syncError = (code: SyncErrorCode, message: string) => new SessionSyncError({ code, message });
 
 /** Chrome's own error can quote a cookie's name, so it is replaced and never passed on. */
-const chromeCall = <T>(run: () => Promise<T>, message: string) =>
-  Effect.tryPromise({ try: run, catch: () => syncError("failed", message) });
+const chromeCall = <T>(run: () => Promise<T>, message: string, code: SyncErrorCode = "failed") =>
+  Effect.tryPromise({ try: run, catch: () => syncError(code, message) });
 
 const sealCall = <T>(run: () => Promise<T>) =>
   Effect.tryPromise({
@@ -331,7 +331,11 @@ export const SessionSyncLive = Layer.effect(
       settings.sessionSync.what.cookiesAndAuth
         ? assertCookieAccess.pipe(
             Effect.andThen(
-              chromeCall(() => chrome.cookies.getAll({}), "Chrome did not give access to cookies."),
+              chromeCall(
+                () => chrome.cookies.getAll({}),
+                "Chrome did not give access to cookies.",
+                "no_cookie_access",
+              ),
             ),
           )
         : Effect.succeed([] as chrome.cookies.Cookie[]);
@@ -756,7 +760,7 @@ export const SessionSyncLive = Layer.effect(
         });
         if (cookies.length === 0 && !hasStorage) return result("unsupported");
 
-        // The user may withdraw at any time, so every single write asks again.
+        // The user may withdraw at any time, so every cookie, and the storage as a whole, asks again.
         const restored = yield* Effect.forEach(cookies, (cookie) =>
           assertUnchanged(settings).pipe(Effect.andThen(restoreCookie(cookie))),
         );

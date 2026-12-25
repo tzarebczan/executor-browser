@@ -157,6 +157,8 @@ function makeTestHarness(initial: ExtensionStatus) {
       changed();
     },
     cookieAccess: true,
+    /** The background finds the access to cookies gone, although Chrome had just confirmed it. */
+    cookiesLost: false,
     cookieQuestions: 0,
     discoveredUnder: null as SyncBinding | null,
     /** A change made elsewhere, such as in a second window. */
@@ -182,6 +184,16 @@ function makeTestHarness(initial: ExtensionStatus) {
         const early = gate ? syncBinding(current.settings) : null;
         if (gate) yield* Effect.promise(() => gate);
         if (request._tag === "DiscoverSyncSites" && early) control.discoveredUnder = early;
+        if (
+          control.cookiesLost &&
+          ["DiscoverSyncSites", "PushSessions", "ApplySessions"].includes(request._tag)
+        ) {
+          return {
+            ok: false,
+            error: "Chrome has not allowed access to cookies.",
+            code: "no_cookie_access",
+          } as RuntimeResponses[K];
+        }
         const result = Match.value(request as RuntimeRequest).pipe(
           Match.tagsExhaustive({
             GetStatus: () => current,
@@ -1263,6 +1275,76 @@ describe("panel UI", () => {
     await screen.findByText(/did not allow access to cookies/);
     expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
     expect(calls.some(({ _tag }) => _tag === "PushSessions")).toBe(false);
+  });
+
+  test("a review is dropped on every way to learn that cookies are out of reach", async () => {
+    const { control } = renderPanel(makeStatus());
+    const review = () => screen.queryByRole("group", { name: "Review sites" });
+    for (const [lose, action] of [
+      [() => (control.cookieAccess = false), "Bring updates back"],
+      [() => (control.cookiesLost = true), "Bring updates back"],
+      [() => (control.cookiesLost = true), "Sync 2 sites"],
+    ] as const) {
+      await press("Pull sessions into Tank");
+      await press("Select signed-in (2)");
+      expect(review()).toBeTruthy();
+      lose();
+      await press(action);
+      expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
+      expect(review()).toBeNull();
+
+      // Finding sites is refused in the same way, and leaves no review behind.
+      await press("Pull sessions into Tank");
+      expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
+      expect(review()).toBeNull();
+      control.cookieAccess = true;
+      control.cookiesLost = false;
+      await waitFor(() => expect(isDisabled("Pull sessions into Tank")).toBe(false));
+    }
+  });
+
+  test("a failure for another reason keeps the review", async () => {
+    renderPanel(makeStatus());
+    await press("Pull sessions into Tank");
+    await press("Select signed-in (2)");
+    await press("Bring updates back");
+    await screen.findByText("There is nothing newer to apply.");
+    expect(screen.getByText("2 of 3 sites selected")).toBeTruthy();
+  });
+
+  test("the live client passes on why the background refused", async () => {
+    const scope = globalThis as unknown as { chrome?: unknown };
+    const before = scope.chrome;
+    scope.chrome = {
+      runtime: {
+        sendMessage: async () => ({ ok: false, error: "No cookies.", code: "no_cookie_access" }),
+      },
+    };
+    try {
+      const error = await Effect.runPromise(
+        ExtensionClient.pipe(
+          Effect.flatMap((client) => client.call({ _tag: "GetSyncKey" })),
+          Effect.flip,
+          Effect.provide(ExtensionClientLive),
+        ),
+      );
+      expect(error).toMatchObject({ message: "No cookies.", code: "no_cookie_access" });
+    } finally {
+      scope.chrome = before;
+    }
+  });
+
+  test("a save that fails after a switch is not said in the other workspace", async () => {
+    const { control } = renderPanel(makeStatus());
+    const held = gate();
+    control.gates.PatchSessionSync = held.promise;
+    control.saveError = "Chrome could not save that setting.";
+    await press("Open tabs");
+    control.patchElsewhere({ workspaceId: "work" });
+    await waitFor(() => expect(workspacePicker().value).toBe("work"));
+    held.open();
+    await waitFor(() => expect(isDisabled("Pull sessions into Tank")).toBe(false));
+    expect(screen.queryByText(/Not saved/)).toBeNull();
   });
 
   test("what happened in one workspace is not said in another", async () => {
