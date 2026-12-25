@@ -1,18 +1,22 @@
 import { Clock, Context, Duration, Effect, Layer, Option, Schema, Semaphore } from "effect";
 import {
+  MAX_BUNDLE_BYTES,
   SESSION_BUNDLE_SCHEMA,
   SESSION_PUSH_SCHEMA,
   SESSION_SYNC_PATH,
   SYNC_KEY_STORAGE_KEY,
   SYNC_LEDGER_KEY,
-  SYNC_RECEIPT_KEY,
+  SYNC_RECEIPTS_KEY,
   SealedSessionBundle,
   SessionSyncError,
   SyncTargetReport,
   type PortableCookie,
   type SessionBundle,
+  type SyncBinding,
+  type SyncDiscovery,
   type SyncErrorCode,
   type SyncReceipt,
+  type SyncReceipts,
   type SyncSite,
   type SyncSurface,
 } from "../contracts/session-sync.ts";
@@ -20,7 +24,12 @@ import { ChromeStorage, HttpFetch } from "../contracts/services.ts";
 import { activeBearerToken, type ExtensionSettings } from "../contracts/settings.ts";
 import { BrowserChannel } from "./channel.ts";
 import { isAllowedExecutorOrigin } from "./discovery.ts";
-import { eligibleTargets, isSyncableOrigin } from "./session-policy.ts";
+import {
+  eligibleTargets,
+  isSyncableOrigin,
+  policyBinding,
+  policyRevision,
+} from "./session-policy.ts";
 import {
   createSyncKey,
   isSyncKey,
@@ -28,14 +37,19 @@ import {
   sealSessionBundle,
   sha256Digest,
 } from "./session-seal.ts";
-import { readSyncReceipt } from "./session-sync-receipt.ts";
+import { readSyncReceipts } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_SITES = 300;
 const MAX_STORAGE_CHARS = 512_000;
-const MAX_BATCH_CHARS = 1_000_000;
+const MAX_REQUEST_BYTES = 1_000_000;
 const MAX_BATCH_BUNDLES = 20;
+/** An answer without bundles is a few short records. */
+const MAX_ANSWER_BYTES = 64_000;
+const MAX_BUNDLES_ANSWER_BYTES = 32_000_000;
+const MAX_OFFERED = 1_000;
+const MAX_TARGETS = 50;
 const AUTH_COOKIE = /sess|sid\b|auth|token|jwt|login|logged|user|account|remember|identity/i;
 const FORGERY_COOKIE = /csrf|xsrf/i;
 
@@ -53,6 +67,41 @@ const sealCall = <T>(run: () => Promise<T>) =>
         ? error
         : syncError("failed", "The session could not be sealed or opened."),
   });
+
+const byteLength = (text: string): number => new TextEncoder().encode(text).length;
+
+/** The text of an answer, or null as soon as it is larger than `limit`. */
+async function readBounded(
+  response: Response,
+  limit: number,
+  signal: AbortSignal,
+): Promise<string | null> {
+  if (Number(response.headers.get("content-length") ?? 0) > limit) {
+    await response.body?.cancel();
+    return null;
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const cancel = () => void reader.cancel().catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let text = "";
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
 
 const bareDomain = (domain: string): string => domain.replace(/^\./, "").toLowerCase();
 
@@ -157,26 +206,50 @@ const ledgerKey = (workspaceId: string, origin: string) => `${workspaceId} ${ori
 
 export interface AppliedSession {
   readonly origin: string;
+  /**
+   * `applied`: all that was asked for is back. `partial`: some of it is. `deferred`: it needs an
+   * open tab of the site. `unsupported`: it holds nothing that Chrome can take back. Only `applied`
+   * uses up the bundle's version; the others may be tried again.
+   */
+  readonly outcome: "applied" | "partial" | "deferred" | "unsupported";
   readonly cookies: number;
   readonly failedCookies: number;
-  /** False when the site has no open tab to write its storage through. */
-  readonly storageRestored: boolean;
+  readonly storage: StorageOutcome | "none";
 }
+
+type StorageOutcome = "restored" | "no_tab" | "failed";
+
+/** The failure to show when nothing was applied: the first of these that happened. */
+const APPLY_FAILURES: ReadonlyArray<readonly [SyncErrorCode, string]> = [
+  ["tampered", "The synced sessions were changed on the way."],
+  ["wrong_key", "Tank uses another sync key. Use the same key here."],
+  ["wrong_workspace", "The synced sessions belong to another workspace."],
+  ["invalid_bundle", "The server sent something that is not a sealed session."],
+  ["cookie_failed", "Chrome did not take the cookies."],
+  ["storage_failed", "The site's storage could not be restored."],
+  ["failed", "The synced sessions could not be applied."],
+  ["deferred", "Open the site in a tab first, then try again."],
+  ["excluded", "The synced sites are excluded here."],
+  ["nothing_to_restore", "The synced sessions hold nothing that can be put back into Chrome."],
+];
+const SKIPPED: ReadonlySet<SyncErrorCode> = new Set(["stale", "excluded", "nothing_to_restore"]);
 
 export class SessionSync extends Context.Service<
   SessionSync,
   {
     /** Sites this browser could sync now. It reads cookie names, and gives back none. */
-    readonly discoverSites: () => Effect.Effect<readonly SyncSite[], SessionSyncError>;
+    readonly discoverSites: () => Effect.Effect<SyncDiscovery, SessionSyncError>;
+    /** Refused when the policy is no longer the one in `binding`. */
     readonly pushSessions: (
+      binding: SyncBinding,
       origins: readonly string[],
     ) => Effect.Effect<SyncReceipt, SessionSyncError>;
     /** Fetches what Tank has for this workspace and applies what is newer. */
-    readonly applySessions: () => Effect.Effect<SyncReceipt, SessionSyncError>;
+    readonly applySessions: (binding: SyncBinding) => Effect.Effect<SyncReceipt, SessionSyncError>;
     readonly applySealedSessionBundle: (
       sealed: unknown,
     ) => Effect.Effect<AppliedSession, SessionSyncError>;
-    readonly lastReceipt: () => Effect.Effect<SyncReceipt | null>;
+    readonly receipts: () => Effect.Effect<SyncReceipts>;
     readonly getSyncKey: () => Effect.Effect<string, SessionSyncError>;
     readonly setSyncKey: (syncKey: string) => Effect.Effect<void, SessionSyncError>;
   }
@@ -189,6 +262,7 @@ export const SessionSyncLive = Layer.effect(
     const http = yield* HttpFetch;
     const settingsStore = yield* SettingsStore;
     const channel = yield* BrowserChannel;
+    // One operation at a time, so that the policy and key it began with stay the ones it uses.
     const lock = yield* Semaphore.make(1);
 
     const stored = <A, E>(effect: Effect.Effect<A, E>) =>
@@ -198,6 +272,9 @@ export const SessionSyncLive = Layer.effect(
 
     const activeSettings = Effect.gen(function* () {
       const settings = yield* stored(settingsStore.getSettings());
+      if (settings.sessionSync.problem) {
+        return yield* syncError("paused", "Pick a workspace before you turn session sync back on.");
+      }
       if (!settings.sessionSync.enabled) {
         return yield* syncError("paused", "Session sync is paused.");
       }
@@ -233,12 +310,33 @@ export const SessionSyncLive = Layer.effect(
       });
 
     const openTabs = chromeCall(() => chrome.tabs.query({}), "Chrome did not list the open tabs.");
-    const allCookies = chromeCall(
-      () => chrome.cookies.getAll({}),
-      "Chrome did not give access to cookies.",
+    const assertCookieAccess = chromeCall(
+      () => chrome.permissions.contains({ permissions: ["cookies"] }),
+      "Chrome did not say whether cookies may be read.",
+    ).pipe(
+      Effect.flatMap((granted) =>
+        granted
+          ? Effect.void
+          : syncError(
+              "no_cookie_access",
+              "Chrome has not allowed access to cookies. Allow it, or turn off Cookies & sign-ins.",
+            ),
+      ),
     );
+    /** Chrome's cookies, or none while the user has them switched off. */
+    const wantedCookies = (settings: ExtensionSettings) =>
+      settings.sessionSync.what.cookiesAndAuth
+        ? assertCookieAccess.pipe(
+            Effect.andThen(
+              chromeCall(() => chrome.cookies.getAll({}), "Chrome did not give access to cookies."),
+            ),
+          )
+        : Effect.succeed([] as chrome.cookies.Cookie[]);
 
-    const request = (settings: ExtensionSettings, init: { query?: string; body?: string }) =>
+    const request = (
+      settings: ExtensionSettings,
+      init: { query?: string; body?: string; maxAnswer?: number },
+    ) =>
       Effect.gen(function* () {
         const bearer = activeBearerToken(settings);
         if (!settings.executorUrl || !bearer || !isAllowedExecutorOrigin(settings.executorUrl)) {
@@ -267,9 +365,17 @@ export const SessionSyncLive = Layer.effect(
           if (!response.ok) {
             return yield* syncError("failed", `The server refused the sync (${response.status}).`);
           }
-          const body: unknown = yield* Effect.tryPromise({
-            try: () => response.json(),
-            catch: () => syncError("failed", "The server's answer could not be read."),
+          const unreadable = () => syncError("failed", "The server's answer could not be read.");
+          const text = yield* Effect.tryPromise({
+            try: (signal) => readBounded(response, init.maxAnswer ?? MAX_ANSWER_BYTES, signal),
+            catch: unreadable,
+          });
+          if (text === null) {
+            return yield* syncError("too_large", "The server's answer is too large to be read.");
+          }
+          const body: unknown = yield* Effect.try({
+            try: () => JSON.parse(text),
+            catch: unreadable,
           });
           return (body !== null && typeof body === "object" ? body : {}) as Record<string, unknown>;
         });
@@ -294,6 +400,20 @@ export const SessionSyncLive = Layer.effect(
       return fresh.settings;
     });
 
+    /** The user pressed the button under one policy; under another they may not have. */
+    const connectedFor = (binding: SyncBinding) =>
+      Effect.gen(function* () {
+        const settings = yield* connected;
+        const now = policyBinding(settings.sessionSync);
+        if (
+          now.workspaceId !== binding.workspaceId ||
+          now.policyRevision !== binding.policyRevision
+        ) {
+          return yield* syncError("changed", "Sync settings changed. Review and try again.");
+        }
+        return settings;
+      });
+
     /** The user may pause, exclude a site or switch servers while a sync runs. */
     const assertUnchanged = (before: ExtensionSettings) =>
       Effect.gen(function* () {
@@ -301,7 +421,7 @@ export const SessionSyncLive = Layer.effect(
         if (
           now.credentialGeneration !== before.credentialGeneration ||
           now.executorUrl !== before.executorUrl ||
-          JSON.stringify(now.sessionSync) !== JSON.stringify(before.sessionSync)
+          policyRevision(now.sessionSync) !== policyRevision(before.sessionSync)
         ) {
           return yield* syncError("changed", "Settings changed during the sync. Try again.");
         }
@@ -310,12 +430,7 @@ export const SessionSyncLive = Layer.effect(
     const discoverSites = () =>
       Effect.gen(function* () {
         const settings = yield* activeSettings;
-        const [tabs, cookies] = yield* Effect.all([
-          openTabs,
-          settings.sessionSync.what.cookiesAndAuth
-            ? allCookies
-            : Effect.succeed([] as chrome.cookies.Cookie[]),
-        ]);
+        const [tabs, cookies] = yield* Effect.all([openTabs, wantedCookies(settings)]);
         const signedIn = cookies.filter(looksSignedIn);
         const open = new Set(tabs.map(originOfTab).filter(Boolean));
         // A cookie does not say which port its site uses, so an open tab knows better.
@@ -327,7 +442,7 @@ export const SessionSyncLive = Layer.effect(
             .filter((host) => !openHosts.has(host))
             .map((host) => `https://${host}`),
         ]);
-        return [...origins]
+        const sites = [...origins]
           .filter((origin) => isSyncableOrigin(origin, settings))
           .map((origin): SyncSite => {
             const { hostname, host } = new URL(origin);
@@ -345,6 +460,7 @@ export const SessionSyncLive = Layer.effect(
               a.host.localeCompare(b.host),
           )
           .slice(0, MAX_SITES);
+        return { ...policyBinding(settings.sessionSync), sites };
       });
 
     const readStorage = (
@@ -402,10 +518,16 @@ export const SessionSyncLive = Layer.effect(
       (bundle.openTabs?.length ?? 0) === 0 &&
       (bundle.indexedDb?.length ?? 0) === 0;
 
+    const readReceipts = readSyncReceipts.pipe(Effect.provideService(ChromeStorage, storage));
+
     const saveReceipt = (receipt: SyncReceipt) =>
       Effect.gen(function* () {
-        yield* stored(storage.set({ [SYNC_RECEIPT_KEY]: receipt }));
-        const sites = `${receipt.origins} site${receipt.origins === 1 ? "" : "s"}`;
+        const receipts = yield* readReceipts;
+        yield* stored(
+          storage.set({ [SYNC_RECEIPTS_KEY]: { ...receipts, [receipt.workspaceId]: receipt } }),
+        );
+        const restored = receipt.origins + receipt.partial;
+        const sites = `${restored} site${restored === 1 ? "" : "s"}`;
         yield* settingsStore
           .pushActivity({
             kind: "sync",
@@ -418,8 +540,20 @@ export const SessionSyncLive = Layer.effect(
         return receipt;
       });
 
-    const digestOfAll = (bundles: readonly SealedSessionBundle[]) =>
-      sealCall(() => sha256Digest(JSON.stringify(bundles.map(({ digest }) => digest))));
+    const digestOfAll = (digests: readonly string[]) =>
+      sealCall(() => sha256Digest(JSON.stringify(digests)));
+
+    const pushBody = (
+      settings: ExtensionSettings,
+      targets: readonly SyncSurface[],
+      bundles: readonly SealedSessionBundle[],
+    ) =>
+      JSON.stringify({
+        schema: SESSION_PUSH_SCHEMA,
+        workspaceId: settings.sessionSync.workspaceId,
+        targets,
+        bundles,
+      });
 
     const sendBatch = (
       settings: ExtensionSettings,
@@ -428,23 +562,16 @@ export const SessionSyncLive = Layer.effect(
     ) =>
       Effect.gen(function* () {
         yield* assertUnchanged(settings);
-        const answer = yield* request(settings, {
-          body: JSON.stringify({
-            schema: SESSION_PUSH_SCHEMA,
-            workspaceId: settings.sessionSync.workspaceId,
-            targets,
-            bundles,
-          }),
-        });
+        const answer = yield* request(settings, { body: pushBody(settings, targets, bundles) });
         if (answer.accepted !== bundles.length) {
           return yield* syncError("failed", "The server did not keep every session.");
         }
         yield* remember(bundles);
       });
 
-    const pushSessions = (origins: readonly string[]) =>
+    const pushSessions = (binding: SyncBinding, origins: readonly string[]) =>
       Effect.gen(function* () {
-        const settings = yield* connected;
+        const settings = yield* connectedFor(binding);
         const policy = settings.sessionSync;
         const wanted = [...new Set(origins)];
         const allowed = wanted
@@ -459,7 +586,9 @@ export const SessionSyncLive = Layer.effect(
         });
         const targets = eligibleTargets(
           policy,
-          Option.getOrElse(decodeTargets(answer.targets), () => []),
+          Array.isArray(answer.targets) && answer.targets.length <= MAX_TARGETS
+            ? Option.getOrElse(decodeTargets(answer.targets), () => [])
+            : [],
         );
         if (targets.length === 0) {
           return yield* syncError(
@@ -471,21 +600,21 @@ export const SessionSyncLive = Layer.effect(
         }
 
         const syncKey = yield* getSyncKey();
-        const [tabs, cookies] = yield* Effect.all([
-          openTabs,
-          policy.what.cookiesAndAuth ? allCookies : Effect.succeed([] as chrome.cookies.Cookie[]),
-        ]);
+        const [tabs, cookies] = yield* Effect.all([openTabs, wantedCookies(settings)]);
         const now = yield* Clock.currentTimeMillis;
         const ledger = yield* readLedger;
-        const sent: SealedSessionBundle[] = [];
+        const envelopeBytes = byteLength(pushBody(settings, targets, []));
+        // Digests only: a sealed bundle is let go of once the server has it.
+        const sent: string[] = [];
+        let tooLarge = 0;
         let batch: SealedSessionBundle[] = [];
-        let batchChars = 0;
+        let batchBytes = envelopeBytes;
         const flush = Effect.gen(function* () {
           if (batch.length === 0) return;
           yield* sendBatch(settings, targets, batch);
-          sent.push(...batch);
+          sent.push(...batch.map(({ digest }) => digest));
           batch = [];
-          batchChars = 0;
+          batchBytes = envelopeBytes;
         });
         for (const origin of allowed) {
           const bundle = yield* captureBundle(origin, settings, tabs, cookies, now);
@@ -494,24 +623,32 @@ export const SessionSyncLive = Layer.effect(
           const sealed = yield* sealCall(() =>
             sealSessionBundle(syncKey, bundle, Math.max(now, last + 1)),
           );
-          if (
-            batch.length >= MAX_BATCH_BUNDLES ||
-            (batch.length > 0 && batchChars + sealed.ciphertext.length > MAX_BATCH_CHARS)
-          ) {
+          // One more for the comma between two bundles.
+          const bytes = byteLength(JSON.stringify(sealed)) + 1;
+          if (bytes > MAX_BUNDLE_BYTES || envelopeBytes + bytes > MAX_REQUEST_BYTES) {
+            tooLarge += 1;
+            continue;
+          }
+          if (batch.length >= MAX_BATCH_BUNDLES || batchBytes + bytes > MAX_REQUEST_BYTES) {
             yield* flush;
           }
           batch.push(sealed);
-          batchChars += sealed.ciphertext.length;
+          batchBytes += bytes;
         }
         yield* flush;
         if (sent.length === 0) {
-          return yield* syncError("failed", "These sites have nothing to sync.");
+          return yield* tooLarge > 0
+            ? syncError("too_large", "These sites hold too much data to sync.")
+            : syncError("failed", "These sites have nothing to sync.");
         }
         return yield* saveReceipt({
           direction: "push",
           workspaceId: policy.workspaceId,
           origins: sent.length,
-          skipped: wanted.length - sent.length,
+          partial: 0,
+          deferred: 0,
+          skipped: wanted.length - sent.length - tooLarge,
+          failed: tooLarge,
           digest: yield* digestOfAll(sent),
           at: now,
           targets,
@@ -542,7 +679,7 @@ export const SessionSyncLive = Layer.effect(
       Effect.gen(function* () {
         const tabs = yield* openTabs;
         const tab = tabs.find((candidate) => originOfTab(candidate) === bundle.origin);
-        if (tab?.id == null) return false;
+        if (tab?.id == null) return "no_tab" as const;
         const frames = yield* chromeCall(
           () =>
             chrome.scripting.executeScript({
@@ -552,19 +689,19 @@ export const SessionSyncLive = Layer.effect(
             }),
           "The site's storage could not be restored.",
         );
-        return frames[0]?.result === true;
-      }).pipe(Effect.catch(() => Effect.succeed(false)));
+        const written = frames[0]?.result;
+        // False: the tab has moved to another site since it was found.
+        return written === true ? "restored" : written === false ? "no_tab" : "failed";
+      }).pipe(Effect.catch(() => Effect.succeed<StorageOutcome>("failed")));
 
-    const applyOne = (raw: unknown) =>
+    const applyOne = (settings: ExtensionSettings, syncKey: string, raw: unknown) =>
       Effect.gen(function* () {
-        const settings = yield* activeSettings;
         const policy = settings.sessionSync;
         const sealed = Option.getOrNull(decodeSealed(raw));
-        if (!sealed) return yield* syncError("invalid", "That is not a sealed session.");
+        if (!sealed) return yield* syncError("invalid_bundle", "That is not a sealed session.");
         if (!isSyncableOrigin(sealed.origin, settings)) {
           return yield* syncError("excluded", "That site may not be synced.");
         }
-        const syncKey = yield* getSyncKey();
         const bundle = yield* sealCall(() =>
           openSessionBundle(syncKey, sealed, policy.workspaceId),
         );
@@ -584,75 +721,115 @@ export const SessionSyncLive = Layer.effect(
                 (cookie.expires === null || cookie.expires * 1000 > now),
             )
           : [];
-        const restored = yield* Effect.forEach(cookies, restoreCookie);
         const hasStorage =
           policy.what.siteStorage &&
           Object.keys(bundle.localStorage).length + Object.keys(bundle.sessionStorage).length > 0;
-        const storageRestored = hasStorage ? yield* restoreStorage(bundle) : false;
-        const done = restored.filter(Boolean).length;
-        if (cookies.length > 0 && done === 0 && !storageRestored) {
-          return yield* syncError("failed", "Chrome did not take the session.");
-        }
-        yield* remember([sealed]);
-        return {
-          sealed,
+        const result = (
+          outcome: AppliedSession["outcome"],
+          done = 0,
+          stored: AppliedSession["storage"] = "none",
+        ) => ({
+          digest: sealed.digest,
           applied: {
             origin: bundle.origin,
+            outcome,
             cookies: done,
             failedCookies: cookies.length - done,
-            storageRestored,
+            storage: stored,
           } satisfies AppliedSession,
-        };
+        });
+        if (cookies.length === 0 && !hasStorage) return result("unsupported");
+
+        const restored = yield* Effect.forEach(cookies, restoreCookie);
+        const done = restored.filter(Boolean).length;
+        const page = hasStorage ? yield* restoreStorage(bundle) : "none";
+        if (done === cookies.length && (page === "none" || page === "restored")) {
+          yield* remember([sealed]);
+          return result("applied", done, page);
+        }
+        if (done > 0 || page === "restored") return result("partial", done, page);
+        if (cookies.length > 0) {
+          return yield* syncError("cookie_failed", "Chrome did not take the cookies.");
+        }
+        if (page === "no_tab") return result("deferred", done, page);
+        return yield* syncError("storage_failed", "The site's storage could not be restored.");
       });
 
-    const applySessions = () =>
+    const applySessions = (binding: SyncBinding) =>
       Effect.gen(function* () {
-        const settings = yield* connected;
-        const { workspaceId } = settings.sessionSync;
+        const settings = yield* connectedFor(binding);
+        const { workspaceId, what } = settings.sessionSync;
+        if (what.cookiesAndAuth) yield* assertCookieAccess;
         const answer = yield* request(settings, {
           query: `?workspaceId=${encodeURIComponent(workspaceId)}&include=bundles`,
+          maxAnswer: MAX_BUNDLES_ANSWER_BYTES,
         });
-        const offered = Array.isArray(answer.bundles) ? answer.bundles.slice(0, MAX_SITES) : [];
-        const applied: SealedSessionBundle[] = [];
+        const offered = Array.isArray(answer.bundles) ? answer.bundles : [];
+        if (offered.length > MAX_OFFERED) {
+          return yield* syncError("too_large", "The server offers more sessions than can be read.");
+        }
+        const syncKey = yield* getSyncKey();
+        const count = { applied: 0, partial: 0, deferred: 0, skipped: 0, failed: 0 };
+        const digests: string[] = [];
         const refused = new Set<SyncErrorCode>();
         for (const raw of offered) {
           yield* assertUnchanged(settings);
-          const outcome = yield* applyOne(raw).pipe(
-            Effect.catch((error) => {
-              refused.add(error.code);
-              return Effect.succeed(null);
-            }),
+          const outcome = yield* applyOne(settings, syncKey, raw).pipe(
+            Effect.catch((error) => Effect.succeed(error.code)),
           );
-          if (outcome) applied.push(outcome.sealed);
+          if (typeof outcome === "string") {
+            refused.add(outcome);
+            count[SKIPPED.has(outcome) ? "skipped" : "failed"] += 1;
+          } else if (outcome.applied.outcome === "unsupported") {
+            refused.add("nothing_to_restore");
+            count.skipped += 1;
+          } else {
+            count[outcome.applied.outcome] += 1;
+            if (outcome.applied.outcome === "deferred") refused.add("deferred");
+            else digests.push(outcome.digest);
+          }
         }
-        if (applied.length === 0) {
-          return yield* refused.has("tampered")
-            ? syncError(
-                "tampered",
-                "The synced sessions were changed on the way. Nothing was applied.",
-              )
-            : refused.has("wrong_key")
-              ? syncError("wrong_key", "Tank uses another sync key. Use the same key here.")
-              : syncError("stale", "There is nothing newer to apply.");
+        if (digests.length === 0) {
+          // A bundle that can never be restored does not make the others less up to date.
+          if (refused.has("stale")) refused.delete("nothing_to_restore");
+          const failure = APPLY_FAILURES.find(([code]) => refused.has(code));
+          if (!failure) return yield* syncError("stale", "There is nothing newer to apply.");
+          const [code, reason] = failure;
+          const tally = [
+            [count.failed, "failed"],
+            [count.deferred, "waiting for an open tab"],
+            [count.skipped, "skipped"],
+          ].flatMap(([many, what]) => (many ? [`${many} ${what}`] : []));
+          return yield* syncError(code, `${reason} Nothing was applied: ${tally.join(", ")}.`);
         }
         return yield* saveReceipt({
           direction: "apply",
           workspaceId,
-          origins: applied.length,
-          skipped: offered.length - applied.length,
-          digest: yield* digestOfAll(applied),
+          origins: count.applied,
+          partial: count.partial,
+          deferred: count.deferred,
+          skipped: count.skipped,
+          failed: count.failed,
+          digest: yield* digestOfAll(digests),
           at: yield* Clock.currentTimeMillis,
           targets: [],
         });
       });
 
+    const applySealedSessionBundle = (raw: unknown) =>
+      Effect.gen(function* () {
+        const settings = yield* activeSettings;
+        if (settings.sessionSync.what.cookiesAndAuth) yield* assertCookieAccess;
+        const { applied } = yield* applyOne(settings, yield* getSyncKey(), raw);
+        return applied;
+      });
+
     return {
-      discoverSites,
-      pushSessions: (origins) => lock.withPermits(1)(pushSessions(origins)),
-      applySessions: () => lock.withPermits(1)(applySessions()),
-      applySealedSessionBundle: (sealed) =>
-        lock.withPermits(1)(applyOne(sealed).pipe(Effect.map(({ applied }) => applied))),
-      lastReceipt: () => readSyncReceipt.pipe(Effect.provideService(ChromeStorage, storage)),
+      discoverSites: () => lock.withPermits(1)(discoverSites()),
+      pushSessions: (binding, origins) => lock.withPermits(1)(pushSessions(binding, origins)),
+      applySessions: (binding) => lock.withPermits(1)(applySessions(binding)),
+      applySealedSessionBundle: (sealed) => lock.withPermits(1)(applySealedSessionBundle(sealed)),
+      receipts: () => readReceipts,
       getSyncKey: () => lock.withPermits(1)(getSyncKey()),
       setSyncKey: (syncKey) =>
         lock.withPermits(1)(

@@ -1,13 +1,29 @@
 import { Effect, Option, Schema } from "effect";
-import { SYNC_RECEIPT_KEY, SyncReceipt } from "../contracts/session-sync.ts";
+import { SYNC_RECEIPTS_KEY, SyncReceipt, type SyncReceipts } from "../contracts/session-sync.ts";
 import { ChromeStorage } from "../contracts/services.ts";
 
 const decodeReceipt = Schema.decodeUnknownOption(SyncReceipt);
 
-export const readSyncReceipt = Effect.gen(function* () {
+/** The last receipt of each workspace. One that can't be read is left out. */
+export const readSyncReceipts = Effect.gen(function* () {
   const storage = yield* ChromeStorage;
   const stored = yield* storage
-    .get(SYNC_RECEIPT_KEY)
+    .get(SYNC_RECEIPTS_KEY)
     .pipe(Effect.catch(() => Effect.succeed<Record<string, unknown>>({})));
-  return Option.getOrNull(decodeReceipt(stored[SYNC_RECEIPT_KEY]));
+  const raw = stored[SYNC_RECEIPTS_KEY];
+  return Object.fromEntries(
+    Object.entries(raw !== null && typeof raw === "object" ? raw : {}).flatMap(
+      ([workspaceId, value]) => {
+        const receipt = Option.getOrNull(decodeReceipt(value));
+        return receipt?.workspaceId === workspaceId ? [[workspaceId, receipt] as const] : [];
+      },
+    ),
+  ) as SyncReceipts;
 });
+
+/** Never another workspace's receipt, and never something inherited by the object. */
+export const receiptOf = (
+  receipts: SyncReceipts | null | undefined,
+  workspaceId: string,
+): SyncReceipt | null =>
+  receipts && Object.hasOwn(receipts, workspaceId) ? (receipts[workspaceId] ?? null) : null;

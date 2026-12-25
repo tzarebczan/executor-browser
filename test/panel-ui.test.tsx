@@ -5,11 +5,22 @@ import { Effect, Layer, Match } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/contracts/rpc.ts";
-import { SESSION_SYNC_DEFAULTS } from "../src/contracts/session-sync.ts";
+import {
+  SESSION_SYNC_DEFAULTS,
+  type SessionSyncPatch,
+  type SyncBinding,
+} from "../src/contracts/session-sync.ts";
+import {
+  applySessionSyncPatch,
+  normalizeSessionSyncPolicy,
+  policyBinding,
+} from "../src/implementation/session-policy.ts";
+import { createSyncKey } from "../src/implementation/session-seal.ts";
 import { OptionsApp } from "../src/options/OptionsApp.tsx";
 import { PanelApp } from "../src/panel/App.tsx";
 import { createExtensionAtoms, deriveGlance } from "../src/panel/atoms.ts";
 import { ExtensionClient, ExtensionClientLive } from "../src/panel/client.ts";
+import { createDevPreviewLayer, type DevPreset } from "../src/panel/dev-preview.ts";
 
 afterEach(() => {
   cleanup();
@@ -110,13 +121,45 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
   };
 }
 
+const emptyReceipt = {
+  direction: "push" as const,
+  workspaceId: "default",
+  origins: 0,
+  partial: 0,
+  deferred: 0,
+  skipped: 0,
+  failed: 0,
+  digest: `sha256:${"0".repeat(64)}`,
+  at: 1,
+  targets: ["browser-tee" as const],
+};
+
 function makeTestHarness(initial: ExtensionStatus) {
   let current = initial;
+  let changed = () => {};
   const calls: RuntimeRequest[] = [];
+  const control = {
+    /** Holds back the answer to a request until it settles. */
+    gates: {} as Partial<Record<RuntimeRequest["_tag"], Promise<void>>>,
+    saveError: "",
+    cookieAccess: true,
+    cookieQuestions: 0,
+    discoveredUnder: null as SyncBinding | null,
+    /** A change made elsewhere, such as in a second window. */
+    patchElsewhere: (patch: SessionSyncPatch) => {
+      const sessionSync = applySessionSyncPatch(current.settings.sessionSync, patch);
+      current = { ...current, settings: { ...current.settings, sessionSync } };
+      changed();
+    },
+  };
   const layer = Layer.succeed(ExtensionClient, {
     call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         calls.push(request);
+        const gate = control.gates[request._tag];
+        const early = gate ? policyBinding(current.settings.sessionSync) : null;
+        if (gate) yield* Effect.promise(() => gate);
+        if (request._tag === "DiscoverSyncSites" && early) control.discoveredUnder = early;
         const result = Match.value(request as RuntimeRequest).pipe(
           Match.tagsExhaustive({
             GetStatus: () => current,
@@ -203,8 +246,15 @@ function makeTestHarness(initial: ExtensionStatus) {
               current = { ...current, activity: [] };
               return { ok: true as const };
             },
+            PatchSessionSync: ({ patch }) => {
+              if (control.saveError) return { ok: false as const, error: control.saveError };
+              const sessionSync = applySessionSyncPatch(current.settings.sessionSync, patch);
+              current = { ...current, settings: { ...current.settings, sessionSync } };
+              return { ok: true as const };
+            },
             DiscoverSyncSites: () => ({
               ok: true as const,
+              ...(control.discoveredUnder ?? policyBinding(current.settings.sessionSync)),
               sites: [
                 {
                   origin: "https://github.com",
@@ -226,17 +276,16 @@ function makeTestHarness(initial: ExtensionStatus) {
                 },
               ],
             }),
-            PushSessions: ({ origins }) => {
+            PushSessions: ({ origins, workspaceId }) => {
               const receipt = {
-                direction: "push" as const,
-                workspaceId: current.settings.sessionSync.workspaceId,
+                ...emptyReceipt,
+                workspaceId,
                 origins: origins.length,
-                skipped: 0,
-                digest: `sha256:${"0".repeat(64)}`,
-                at: Date.now(),
-                targets: ["browser-tee" as const],
               };
-              current = { ...current, syncReceipt: receipt };
+              current = {
+                ...current,
+                receiptsByWorkspace: { ...current.receiptsByWorkspace, [workspaceId]: receipt },
+              };
               return { ok: true as const, receipt };
             },
             ApplySessions: () => ({
@@ -249,12 +298,25 @@ function makeTestHarness(initial: ExtensionStatus) {
         );
         return result as RuntimeResponses[K];
       }),
+    requestCookieAccess: () =>
+      Effect.sync(() => {
+        control.cookieQuestions += 1;
+        return control.cookieAccess;
+      }),
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
-    onStorageChange: () => () => undefined,
+    onStorageChange: (listener) => {
+      changed = listener;
+      return () => undefined;
+    },
   });
 
-  return { atoms: createExtensionAtoms(layer), calls };
+  return {
+    atoms: createExtensionAtoms(layer),
+    calls,
+    control,
+    policy: () => current.settings.sessionSync,
+  };
 }
 
 describe("panel UI", () => {
@@ -595,6 +657,7 @@ describe("panel UI", () => {
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
               DiscoverSyncSites: () => ({ ok: true as const, sites: [] }),
+              PatchSessionSync: () => ({ ok: true as const }),
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
               GetSyncKey: () => ({ ok: false as const, error: "unused" }),
@@ -603,6 +666,7 @@ describe("panel UI", () => {
           );
           return result as RuntimeResponses[K];
         }),
+      requestCookieAccess: () => Effect.succeed(true),
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
       onStorageChange: (listener) => {
@@ -722,6 +786,7 @@ describe("panel UI", () => {
               RemoveActivity: () => ({ ok: true as const, activity: [] }),
               ClearActivity: () => ({ ok: true as const }),
               DiscoverSyncSites: () => ({ ok: true as const, sites: [] }),
+              PatchSessionSync: () => ({ ok: true as const }),
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
               GetSyncKey: () => ({ ok: false as const, error: "unused" }),
@@ -730,6 +795,7 @@ describe("panel UI", () => {
           );
           return result as RuntimeResponses[K];
         }),
+      requestCookieAccess: () => Effect.succeed(true),
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
       onStorageChange: (listener) => {
@@ -934,16 +1000,20 @@ describe("panel UI", () => {
         <PanelApp atoms={harness.atoms} autoBoot={false} />
       </RegistryProvider>,
     );
-    const savedPolicy = () =>
-      harness.calls
-        .flatMap((call) =>
-          call._tag === "SaveSettings" && call.settings.sessionSync
-            ? [call.settings.sessionSync]
-            : [],
-        )
-        .at(-1);
-    return { ...harness, savedPolicy };
+    return harness;
   };
+  const press = async (name: string) =>
+    fireEvent.click(await screen.findByRole("button", { name }));
+  const gate = () => {
+    let open = () => {};
+    const promise = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { promise, open: () => open() };
+  };
+  const isDisabled = (name: string) =>
+    (screen.getByRole("button", { name }) as HTMLButtonElement).disabled;
+  const workspacePicker = () => screen.getByLabelText("Workspace") as HTMLSelectElement;
 
   test("session sync is on once paired, says that nothing was sent, and is absent before pairing", async () => {
     renderPanel(makeStatus());
@@ -963,53 +1033,269 @@ describe("panel UI", () => {
     expect(screen.queryByRole("switch", { name: "Session sync" })).toBeNull();
   });
 
-  test("pulling sends only the reviewed sites and then shows the count", async () => {
-    const { calls } = renderPanel(makeStatus());
-    fireEvent.click(await screen.findByRole("button", { name: "Pull sessions into Tank" }));
+  test("nothing is selected until the user says so, and the last step tells what goes where", async () => {
+    const { calls, policy } = renderPanel(makeStatus());
+    await press("Pull sessions into Tank");
     const github = await screen.findByRole("button", { name: "github.com" });
-    expect(github.getAttribute("aria-pressed")).toBe("true");
+    expect(github.getAttribute("aria-pressed")).toBe("false");
+    expect(isDisabled("Sync 0 sites")).toBe(true);
+    const summary = screen.getByLabelText("What will be sent").textContent;
+    expect(summary).toContain("Browser-TEE, Desktop, This browser (verified hardware only)");
+    expect(summary).toContain("Default");
+    expect(summary).toContain("Cookies & sign-ins, Open tabs, Site storage");
+
+    await press("Select signed-in (2)");
+    expect(screen.getByText("2 of 3 sites selected")).toBeTruthy();
     expect(screen.getByRole("button", { name: "news.example" }).getAttribute("aria-pressed")).toBe(
       "false",
     );
     expect(calls.some((call) => call._tag === "PushSessions")).toBe(false);
 
     fireEvent.click(github);
-    fireEvent.click(screen.getByRole("button", { name: "Sync selected" }));
+    await press("Sync 1 site");
     await screen.findByText("Synced · 1 site · End-to-end encrypted");
     expect(calls.find((call) => call._tag === "PushSessions")).toEqual({
       _tag: "PushSessions",
+      ...policyBinding(policy()),
       origins: ["https://linear.app"],
     });
   });
 
-  test("excluding a site in the review saves it and drops it from the selection", async () => {
-    const { savedPolicy } = renderPanel(makeStatus());
-    fireEvent.click(await screen.findByRole("button", { name: "Pull sessions into Tank" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Always exclude github.com" }));
-    await waitFor(() => expect(savedPolicy()?.excludedDomains).toContain("github.com"));
-    expect(screen.queryByRole("button", { name: "github.com" })).toBeNull();
-    expect(screen.getByText("1 of 2 sites selected")).toBeTruthy();
+  test("a review that ends under other settings is thrown away", async () => {
+    for (const patch of [{ workspaceId: "work" }, { excludedDomains: { add: ["github.com"] } }]) {
+      const { calls, control } = renderPanel(makeStatus());
+      const held = gate();
+      control.gates.DiscoverSyncSites = held.promise;
+      await press("Pull sessions into Tank");
+      await waitFor(() => expect(calls.at(-1)?._tag).toBe("DiscoverSyncSites"));
+      control.patchElsewhere(patch);
+      await waitFor(() => {
+        if (patch.workspaceId) expect(workspacePicker().value).toBe("work");
+        else expect(screen.getByLabelText("Remove github.com")).toBeTruthy();
+      });
+      held.open();
+      await screen.findByText("Sync settings changed meanwhile. Review the sites again.");
+      expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+      cleanup();
+    }
   });
 
-  test("sync controls save what, where, workspace and pause", async () => {
-    const { savedPolicy } = renderPanel(makeStatus());
-    fireEvent.click(await screen.findByRole("button", { name: "Open tabs" }));
-    await waitFor(() => expect(savedPolicy()?.what.openTabs).toBe(false));
-    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
-    await waitFor(() => expect(savedPolicy()?.targets.desktop).toBe(false));
-    fireEvent.change(screen.getByLabelText("Workspace"), { target: { value: "work" } });
-    await waitFor(() => expect(savedPolicy()?.workspaceId).toBe("work"));
+  test("a changed list or workspace takes away what it no longer allows", async () => {
+    const { control } = renderPanel(makeStatus());
+    await press("Pull sessions into Tank");
+    await press("Select signed-in (2)");
+    await press("Always exclude github.com");
+    await screen.findByText("1 of 2 sites selected");
+    expect(screen.queryByRole("button", { name: "github.com" })).toBeNull();
 
+    control.patchElsewhere({ allowedDomains: { workspaceId: "default", add: ["news.example"] } });
+    await screen.findByText("0 of 1 site selected");
+    // Allowing a site again does not select it again.
+    control.patchElsewhere({
+      allowedDomains: { workspaceId: "default", remove: ["news.example"] },
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Remove news.example")).toBeNull());
+    expect(screen.getByText("0 of 1 site selected")).toBeTruthy();
+
+    control.patchElsewhere({ workspaceId: "work" });
+    await screen.findByRole("button", { name: "Pull sessions into Tank" });
+  });
+
+  test("sync controls save only what was changed, on top of changes made elsewhere", async () => {
+    const { calls, control, policy } = renderPanel(makeStatus());
+    await screen.findByRole("button", { name: "Open tabs" });
+    // The panel does not know of this one when the click comes.
+    const held = gate();
+    control.gates.GetStatus = held.promise;
+    control.patchElsewhere({
+      requireVerifiedHardware: false,
+      excludedDomains: { add: ["x.test"] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open tabs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove chase.com" }));
+    await waitFor(() => expect(policy().excludedDomains).not.toContain("chase.com"));
+    held.open();
+    delete control.gates.GetStatus;
+    expect(policy()).toMatchObject({
+      requireVerifiedHardware: false,
+      what: { cookiesAndAuth: true, openTabs: false },
+      targets: { browserTee: true, desktop: false },
+    });
+    expect(policy().excludedDomains).toContain("x.test");
+    expect(calls.filter((call) => call._tag === "PatchSessionSync")).toEqual([
+      { _tag: "PatchSessionSync", patch: { what: { openTabs: false } } },
+      { _tag: "PatchSessionSync", patch: { targets: { desktop: false } } },
+      { _tag: "PatchSessionSync", patch: { excludedDomains: { remove: ["chase.com"] } } },
+    ]);
+
+    await waitFor(() => expect(workspacePicker().disabled).toBe(false));
+    fireEvent.change(workspacePicker(), { target: { value: "work" } });
+    await waitFor(() => expect(policy().workspaceId).toBe("work"));
     fireEvent.click(screen.getByRole("switch", { name: "Session sync" }));
     await screen.findByText("Paused · Nothing leaves this browser");
     expect(screen.queryByRole("button", { name: "Pull sessions into Tank" })).toBeNull();
-    // Earlier choices survive the pause.
-    expect(savedPolicy()).toMatchObject({ enabled: false, workspaceId: "work" });
+    expect(policy()).toMatchObject({ enabled: false, workspaceId: "work" });
+  });
+
+  test("a setting that could not be saved is not passed over", async () => {
+    const { control, policy } = renderPanel(makeStatus());
+    control.saveError = "Chrome could not save that setting.";
+    fireEvent.click(await screen.findByLabelText(/Only sync to verified hardware/));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Not saved. Chrome could not save that setting.",
+    );
+    expect(policy().requireVerifiedHardware).toBe(true);
+  });
+
+  test("one operation at a time: the others are off until it ends", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    await press("Pull sessions into Tank");
+    await press("Select signed-in (2)");
+    const key = screen.getByLabelText("Sync key from another browser") as HTMLInputElement;
+    fireEvent.change(key, { target: { value: "tank-sync-1.other" } });
+    expect(isDisabled("Use")).toBe(false);
+
+    const held = gate();
+    control.gates.PushSessions = held.promise;
+    await press("Sync 2 sites");
+    await waitFor(() => expect(workspacePicker().disabled).toBe(true));
+    for (const name of ["Use", "Bring updates back", "Copy sync key", "Cancel"]) {
+      expect(isDisabled(name), name).toBe(true);
+    }
+    expect(key.disabled).toBe(true);
+    // A form can still be sent with the Enter key.
+    fireEvent.submit(key.form!);
+    expect(calls.some((call) => call._tag === "SetSyncKey")).toBe(false);
+
+    held.open();
+    await screen.findByText("Synced · 2 sites · End-to-end encrypted");
+    expect(workspacePicker().disabled).toBe(false);
+    expect(isDisabled("Bring updates back")).toBe(false);
+  });
+
+  test("asks Chrome for cookies on a click, only when they are wanted, and takes a no", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    await screen.findByRole("button", { name: "Pull sessions into Tank" });
+    expect(control.cookieQuestions).toBe(0);
+    control.cookieAccess = false;
+    for (const name of ["Pull sessions into Tank", "Bring updates back"]) {
+      await press(name);
+      expect((await screen.findByRole("alert")).textContent).toContain(
+        "Chrome did not allow access to cookies.",
+      );
+    }
+    expect(control.cookieQuestions).toBe(2);
+    expect(calls.some(({ _tag }) => _tag === "DiscoverSyncSites" || _tag === "ApplySessions")).toBe(
+      false,
+    );
+    // The rest of the panel is not affected.
+    expect(screen.getByText("Connected")).toBeTruthy();
+
+    await press("Cookies & sign-ins");
+    await waitFor(() => expect(isDisabled("Pull sessions into Tank")).toBe(false));
+    await press("Pull sessions into Tank");
+    await screen.findByRole("group", { name: "Review sites" });
+    expect(control.cookieQuestions).toBe(2);
+  });
+
+  test("shows only the receipt of the workspace in use", async () => {
+    const { control } = renderPanel(
+      makeStatus({ receiptsByWorkspace: { default: { ...emptyReceipt, origins: 4 } } }),
+    );
+    await screen.findByText("Synced · 4 sites · End-to-end encrypted");
+    control.patchElsewhere({ workspaceId: "work" });
+    await screen.findByText("Ready · Nothing sent yet");
+  });
+
+  test("settings that can't be read ask for a workspace before sync can be on again", async () => {
+    const base = makeStatus();
+    const sessionSync = normalizeSessionSyncPolicy({
+      ...SESSION_SYNC_DEFAULTS,
+      workspaceId: "gone",
+    });
+    const { policy } = renderPanel(makeStatus({ settings: { ...base.settings, sessionSync } }));
+    await screen.findByText("Paused · Pick a workspace");
+    const toggle = screen.getByRole("switch", { name: "Session sync" }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    fireEvent.change(workspacePicker(), { target: { value: "personal" } });
+    await screen.findByText("Paused · Nothing leaves this browser");
+    expect(policy()).toMatchObject({ enabled: false, workspaceId: "personal" });
+    fireEvent.click(toggle);
+    await screen.findByText("Ready · Nothing sent yet");
   });
 
   test("a refused bring-back shows the reason", async () => {
     renderPanel(makeStatus());
-    fireEvent.click(await screen.findByRole("button", { name: "Bring updates back" }));
+    await press("Bring updates back");
     expect(await screen.findByText("There is nothing newer to apply.")).toBeTruthy();
+  });
+
+  const renderPreview = (preset: DevPreset) => {
+    const preview = createDevPreviewLayer(preset);
+    render(
+      <RegistryProvider>
+        <PanelApp atoms={createExtensionAtoms(preview.layer)} autoBoot={false} />
+      </RegistryProvider>,
+    );
+  };
+  const useKey = async (syncKey: string) => {
+    fireEvent.change(await screen.findByLabelText("Sync key from another browser"), {
+      target: { value: syncKey },
+    });
+    await press("Use");
+  };
+
+  test("the preview plays through workspaces, exclusions, bring-back and a replaced key", async () => {
+    renderPreview("connected");
+    await press("Bring updates back");
+    await screen.findByText("Brought 2 sites back into Chrome.");
+    await press("Bring updates back");
+    await screen.findByText("There is nothing newer to apply.");
+
+    fireEvent.change(workspacePicker(), { target: { value: "work" } });
+    await screen.findByText("Ready · Nothing sent yet");
+    await useKey("nonsense");
+    await screen.findByText("That is not a sync key.");
+    await useKey(createSyncKey());
+    await screen.findByText("This browser now uses that sync key.");
+    await press("Bring updates back");
+    await screen.findByText("Tank uses another sync key. Use the same key here.");
+
+    await press("Pull sessions into Tank");
+    await press("Always exclude github.com");
+    await screen.findByText("0 of 2 sites selected");
+    await waitFor(() => expect(isDisabled("Cancel")).toBe(false));
+    await press("Cancel");
+    await waitFor(() => expect(isDisabled("Pull sessions into Tank")).toBe(false));
+    await press("Pull sessions into Tank");
+    await press("Select signed-in (1)");
+    expect(screen.queryByRole("button", { name: "github.com" })).toBeNull();
+    await press("Sync 1 site");
+    await screen.findByText("Synced · 1 site · End-to-end encrypted");
+    // Tank now has sessions under the new key.
+    await press("Bring updates back");
+    await screen.findByText("Brought 2 sites back into Chrome.");
+  });
+
+  test("the preview shows an old server, no sites, a part, no cookies and damaged settings", async () => {
+    renderPreview("sync-unsupported");
+    await press("Bring updates back");
+    await screen.findByText("This server does not support session sync yet.");
+    cleanup();
+    renderPreview("sync-empty");
+    await press("Pull sessions into Tank");
+    await screen.findByText("No sites to sync. Excluded sites are not listed.");
+    cleanup();
+    renderPreview("sync-partial");
+    await press("Bring updates back");
+    await screen.findByText("Updated · 1 site · 1 only in part · End-to-end encrypted");
+    cleanup();
+    renderPreview("sync-no-cookies");
+    await press("Pull sessions into Tank");
+    await screen.findByText(/did not allow access to cookies/);
+    cleanup();
+    renderPreview("sync-damaged");
+    await screen.findByText("Paused · Pick a workspace");
   });
 });

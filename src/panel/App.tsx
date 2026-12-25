@@ -1394,7 +1394,7 @@ export function PanelApp({
         <SessionSyncCard
           atoms={atoms}
           policy={settings.sessionSync}
-          receipt={status?.syncReceipt}
+          receipts={status?.receiptsByWorkspace}
         />
       )}
 

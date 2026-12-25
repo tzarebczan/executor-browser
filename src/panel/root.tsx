@@ -14,6 +14,11 @@ const PRESETS: ReadonlyArray<{ readonly id: DevPreset; readonly label: string }>
   { id: "unsupported", label: "No browser control" },
   { id: "timed-session", label: "Timed window" },
   { id: "wide-open", label: "Wide open" },
+  { id: "sync-unsupported", label: "Sync: no server" },
+  { id: "sync-empty", label: "Sync: no sites" },
+  { id: "sync-partial", label: "Sync: in part" },
+  { id: "sync-no-cookies", label: "Sync: no cookies" },
+  { id: "sync-damaged", label: "Sync: damaged" },
 ];
 
 const liveAtoms = createExtensionAtoms(ExtensionClientLive);

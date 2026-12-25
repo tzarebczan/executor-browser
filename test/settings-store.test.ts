@@ -262,27 +262,75 @@ describe("settings-store", () => {
     }).pipe(Effect.provide(makeStoreLayer(store)));
   });
 
-  it.effect("a damaged sync policy falls back to the safe defaults", () =>
+  const damaged = () => ({
+    [SETTINGS_KEY]: {
+      sessionSync: {
+        enabled: true,
+        requireVerifiedHardware: "no",
+        excludedDomains: "none",
+        workspaces: [{ id: "../x" }],
+        targets: { homeCvm: 1 },
+      },
+    },
+  });
+
+  it.effect("a damaged sync policy is switched off until a workspace is picked", () =>
     Effect.gen(function* () {
       const svc = yield* SettingsStore;
       const { sessionSync } = yield* svc.getSettings();
-      expect(sessionSync.requireVerifiedHardware).toBe(true);
+      expect(sessionSync).toMatchObject({
+        enabled: false,
+        problem: "malformed_policy",
+        workspaceId: "",
+        requireVerifiedHardware: true,
+        targets: { homeCvm: false },
+      });
       expect(sessionSync.excludedDomains).toContain("chase.com");
-      expect(sessionSync.workspaceId).toBe("default");
-      expect(sessionSync.targets.homeCvm).toBe(false);
-    }).pipe(
-      Effect.provide(
-        makeStoreLayer({
-          [SETTINGS_KEY]: {
-            sessionSync: {
-              requireVerifiedHardware: "no",
-              excludedDomains: "none",
-              workspaces: [{ id: "../x" }],
-              targets: { homeCvm: 1 },
-            },
-          },
-        }),
-      ),
-    ),
+
+      // An unrelated write must not turn it into a valid policy.
+      yield* svc.setSettings({ sessionMinutes: 60 });
+      yield* svc.patchSessionSync({ enabled: true });
+      expect((yield* svc.getSettings()).sessionSync).toEqual(sessionSync);
+
+      yield* svc.patchSessionSync({ workspaceId: "work" });
+      const { sessionSync: picked } = yield* svc.patchSessionSync({ enabled: true });
+      expect(picked).toMatchObject({ enabled: true, workspaceId: "work" });
+      expect(picked.problem).toBeUndefined();
+    }).pipe(Effect.provide(makeStoreLayer(damaged()))),
+  );
+
+  it.effect("changes to the sync policy made at the same time are all kept", () =>
+    Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      yield* Effect.all(
+        [
+          svc.patchSessionSync({ requireVerifiedHardware: false }),
+          svc.patchSessionSync({ excludedDomains: { add: ["one.test"] } }),
+          svc.patchSessionSync({ excludedDomains: { add: ["two.test"], remove: ["chase.com"] } }),
+          svc.patchSessionSync({ what: { openTabs: false } }),
+          svc.patchSessionSync({ what: { indexedDb: true }, targets: { desktop: false } }),
+          svc.patchSessionSync({ allowedDomains: { workspaceId: "work", add: ["corp.test"] } }),
+          svc.setSettings({ sessionMinutes: 60 }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const { sessionSync, sessionMinutes } = yield* svc.getSettings();
+      expect(sessionMinutes).toBe(60);
+      expect(sessionSync).toMatchObject({
+        enabled: true,
+        requireVerifiedHardware: false,
+        what: { cookiesAndAuth: true, openTabs: false, siteStorage: true, indexedDb: true },
+        targets: { browserTee: true, desktop: false },
+        workspaces: [
+          { id: "default", allowedDomains: [] },
+          { id: "personal", allowedDomains: [] },
+          { id: "work", allowedDomains: ["corp.test"] },
+        ],
+      });
+      expect(sessionSync.excludedDomains).toEqual(
+        expect.arrayContaining(["one.test", "two.test", "irs.gov"]),
+      );
+      expect(sessionSync.excludedDomains).not.toContain("chase.com");
+    }).pipe(Effect.provide(makeStoreLayer({}))),
   );
 });

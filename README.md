@@ -106,7 +106,7 @@ The dotted `tools.browser.user.<connection>` address in the side panel is a disp
 | `drag`                       | `fromX`, `fromY`, `toX`, `toY`, `space?` | Required            |
 | `hotkey`                     | `keys`, modifiers first                  | Required            |
 
-`clickAt`, `drag` and `hotkey` are also tools of their own. Coordinates are CSS pixels of the viewport, or 0 to 1 with `space: "normalized"`, which fits a screenshot at any pixel density. The tab must be in front.
+`clickAt`, `drag` and `hotkey` are also tools of their own. Coordinates are CSS pixels of the viewport, from 0 up to but not including its width and height, or 0 to 1 with `space: "normalized"`, which fits a screenshot at any pixel density. The tab must be in front.
 
 The browser channel in current Executor releases accepts only the tool names and arguments it knows. `act`, `clickAt`, `drag`, `hotkey`, `session.sync.status`, `ref` and `snapshotId` work once the server lists them.
 
@@ -119,8 +119,8 @@ The browser channel in current Executor releases accepts only the tool names and
 | **Sites in the group**    | Optional domain allowlist chips            | Any site in group |
 | **Timed window**          | `15 min` · `30 min` · `1 hour` · `2 hours` | `30 min`          |
 
-- **Screenshots** are refused while a password field is focused or filled in, and on sites excluded from session sync. Only **Allow sensitive screenshots** in the side panel lifts this, never an argument from an agent.
-- **`cookies` permission:** used only by session sync, and only after you press its buttons.
+- **Screenshots** are refused while a password field is focused or filled in, on sites excluded from session sync (also when one is embedded in another page), and when any frame of the page can't be checked. Only **Allow sensitive screenshots** in the side panel lifts this, never an argument from an agent. A page that embeds the paired server is always refused.
+- **`cookies` permission:** optional. Chrome asks for it the first time you press a session sync button while **Cookies & sign-ins** is on. Everything else works without it, and you can take it back in Chrome's extension settings.
 - No `externally_connectable`, no web-page messaging, and no local native messaging host.
 - No remote scripts, stylesheets, or CDN fonts. Geist Sans and Geist Mono are vendored locally.
 - Navigation is restricted to `http:` and `https:` URLs, and access policy is enforced inside the extension on every tool call.

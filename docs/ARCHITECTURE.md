@@ -33,11 +33,11 @@ By default, automation stays in the **tab group created and owned by the extensi
 
 The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to Executor as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
 
-Every screenshot first checks all frames for a password field in use and the site against the exclusion list, and is refused when either applies or the check fails.
+Every screenshot first asks each frame for its origin, whether a password field is in use, and how many frames it holds. It is refused when a field is in use, when the site or an embedded page is on the exclusion list, or when a frame did not answer. An embedded page of the paired server is refused even with **Allow sensitive screenshots** on. `access-policy.ts` alone decides which servers are protected, for tools, screenshots and sync.
 
 ## Session sync
 
-`SessionSync` captures, seals and applies sessions on request from the side panel. See [SESSION-SYNC.md](SESSION-SYNC.md).
+`SessionSync` captures, seals and applies sessions on request from the side panel, one operation at a time. The panel sends the workspace and the policy it showed with each request, and a request made under another policy is refused. Settings are changed by partial updates that are merged with the stored policy. See [SESSION-SYNC.md](SESSION-SYNC.md).
 
 ## Security notes
 

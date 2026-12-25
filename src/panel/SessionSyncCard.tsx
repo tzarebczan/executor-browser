@@ -1,18 +1,22 @@
-import { useAtom, useAtomSet } from "@effect/atom-react";
+import { useAtomSet } from "@effect/atom-react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Cause, Exit, Option } from "effect";
-import { AsyncResult } from "effect/reactivity";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   SENSITIVE_DOMAINS,
+  type DomainChange,
+  type SessionSyncPatch,
   type SessionSyncPolicy,
   type SyncReceipt,
+  type SyncReceipts,
   type SyncSite,
   type SyncTargetKey,
   type SyncWhat,
 } from "../contracts/session-sync.ts";
 import { normalizeHosts } from "../implementation/access-policy.ts";
+import { policyAllows, policyBinding } from "../implementation/session-policy.ts";
+import { receiptOf } from "../implementation/session-sync-receipt.ts";
 import { Button } from "../ui/components/button.tsx";
 import { Input } from "../ui/components/input.tsx";
 import { cn } from "../ui/lib/utils.ts";
@@ -34,11 +38,36 @@ const WHERE: ReadonlyArray<readonly [SyncTargetKey, string, string]> = [
 
 const plural = (count: number) => `${count} site${count === 1 ? "" : "s"}`;
 
-export function syncStatusLine(enabled: boolean, receipt: SyncReceipt | null | undefined): string {
-  if (!enabled) return "Paused · Nothing leaves this browser";
+const workspaceName = (id: string) => id.charAt(0).toUpperCase() + id.slice(1);
+
+export function syncStatusLine(
+  policy: Pick<SessionSyncPolicy, "enabled" | "problem" | "workspaceId">,
+  receipts: SyncReceipts | null | undefined,
+): string {
+  if (policy.problem) return "Paused · Pick a workspace";
+  if (!policy.enabled) return "Paused · Nothing leaves this browser";
+  const receipt = receiptOf(receipts, policy.workspaceId);
   if (!receipt) return "Ready · Nothing sent yet";
   const verb = receipt.direction === "push" ? "Synced" : "Updated";
-  return `${verb} · ${plural(receipt.origins)} · End-to-end encrypted`;
+  const partly = receipt.partial > 0 ? ` · ${receipt.partial} only in part` : "";
+  return `${verb} · ${plural(receipt.origins)}${partly} · End-to-end encrypted`;
+}
+
+function receiptNotice(receipt: SyncReceipt): string {
+  const { direction, origins, partial, deferred, skipped, failed } = receipt;
+  const parts =
+    direction === "push"
+      ? [
+          skipped > 0 && `${plural(skipped)} left out: excluded, or with nothing to sync.`,
+          failed > 0 && `${plural(failed)} left out: too much data.`,
+        ]
+      : [
+          `Brought ${plural(origins)} back into Chrome.`,
+          partial > 0 && `${plural(partial)} only in part. Try again to finish.`,
+          deferred > 0 && `${plural(deferred)} must be open in a tab first.`,
+          failed > 0 && `${plural(failed)} could not be restored.`,
+        ];
+  return parts.filter(Boolean).join(" ");
 }
 
 const failureText = (exit: Exit.Exit<unknown, unknown>): string => {
@@ -52,9 +81,11 @@ function Chip({
   pressed,
   onToggle,
   title,
+  disabled,
   children,
 }: {
   readonly pressed: boolean;
+  readonly disabled?: boolean;
   readonly onToggle: () => void;
   readonly title?: string | undefined;
   readonly children: ReactNode;
@@ -64,6 +95,7 @@ function Chip({
       type="button"
       aria-pressed={pressed}
       title={title}
+      disabled={disabled}
       onClick={onToggle}
       className={cn(
         "max-w-full truncate rounded-md border px-2 py-1 text-[11px] transition-colors",
@@ -86,7 +118,7 @@ function DomainList({
   readonly label: string;
   readonly placeholder: string;
   readonly domains: readonly string[];
-  readonly onChange: (domains: readonly string[]) => void;
+  readonly onChange: (change: DomainChange) => void;
 }) {
   const id = useId();
   const [draft, setDraft] = useState("");
@@ -94,7 +126,7 @@ function DomainList({
     const added = normalizeHosts(draft);
     if (added.length === 0) return;
     setDraft("");
-    onChange([...new Set([...added, ...domains])]);
+    onChange({ add: added });
   };
   return (
     <div className="flex flex-col gap-1.5">
@@ -128,7 +160,7 @@ function DomainList({
               <button
                 type="button"
                 aria-label={`Remove ${domain}`}
-                onClick={() => onChange(domains.filter((item) => item !== domain))}
+                onClick={() => onChange({ remove: [domain] })}
                 className="text-muted-foreground hover:text-foreground"
               >
                 <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={2} aria-hidden />
@@ -141,51 +173,161 @@ function DomainList({
   );
 }
 
+function WorkspacePicker({
+  policy,
+  disabled,
+  onPick,
+}: {
+  readonly policy: SessionSyncPolicy;
+  readonly disabled: boolean;
+  readonly onPick: (workspaceId: string) => void;
+}) {
+  return (
+    <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+      <span>Workspace</span>
+      <select
+        value={policy.workspaceId}
+        disabled={disabled}
+        onChange={(event) => onPick(event.target.value)}
+        className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+      >
+        {policy.problem && (
+          <option value="" disabled>
+            Pick one
+          </option>
+        )}
+        {policy.workspaces.map(({ id }) => (
+          <option key={id} value={id}>
+            {workspaceName(id)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+type Operation = "review" | "push" | "apply" | "key";
+interface Notice {
+  readonly text: string;
+  readonly bad: boolean;
+}
+
 export function SessionSyncCard({
   atoms,
   policy,
-  receipt,
+  receipts,
 }: {
   readonly atoms: ExtensionAtoms;
   readonly policy: SessionSyncPolicy;
-  readonly receipt: SyncReceipt | null | undefined;
+  readonly receipts: SyncReceipts | null | undefined;
 }) {
-  const saveSettings = useAtomSet(atoms.saveSettingsAtom);
-  const [discovering, discover] = useAtom(atoms.discoverSyncSitesAtom, { mode: "promiseExit" });
-  const [pushing, push] = useAtom(atoms.pushSessionsAtom, { mode: "promiseExit" });
-  const [applying, apply] = useAtom(atoms.applySessionsAtom, { mode: "promiseExit" });
+  const patchPolicy = useAtomSet(atoms.patchSessionSyncAtom, { mode: "promiseExit" });
+  const requestCookieAccess = useAtomSet(atoms.requestCookieAccessAtom, { mode: "promiseExit" });
+  const discover = useAtomSet(atoms.discoverSyncSitesAtom, { mode: "promiseExit" });
+  const push = useAtomSet(atoms.pushSessionsAtom, { mode: "promiseExit" });
+  const apply = useAtomSet(atoms.applySessionsAtom, { mode: "promiseExit" });
   const getSyncKey = useAtomSet(atoms.getSyncKeyAtom, { mode: "promiseExit" });
   const setSyncKey = useAtomSet(atoms.setSyncKeyAtom, { mode: "promiseExit" });
 
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [notice, setNotice] = useState<{ readonly text: string; readonly bad: boolean } | null>(
-    null,
-  );
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [saves, setSaves] = useState(0);
+  const running = useRef(false);
+  const lastSave = useRef<Promise<unknown>>(Promise.resolve());
 
-  const save = (patch: Partial<SessionSyncPolicy>) =>
-    saveSettings({ sessionSync: { ...policy, ...patch } });
+  const binding = policyBinding(policy);
+  const latestPolicy = useRef(policy);
+  useEffect(() => {
+    latestPolicy.current = policy;
+  }, [policy]);
+
+  // What was found under other settings is dropped as soon as those settings stop allowing it.
+  const [reviewed, setReviewed] = useState(binding);
+  if (reviewed.policyRevision !== binding.policyRevision) {
+    setReviewed(binding);
+    if (!policy.enabled || reviewed.workspaceId !== binding.workspaceId) {
+      setSites(null);
+      setSelected(new Set());
+    } else {
+      setSites((current) => current?.filter(({ origin }) => policyAllows(origin, policy)) ?? null);
+      setSelected(
+        (current) => new Set([...current].filter((origin) => policyAllows(origin, policy))),
+      );
+    }
+  }
+
+  const busy = operation !== null;
+  const blocked = busy || saves > 0;
+  const signedIn = (sites ?? []).filter((site) => site.signedIn);
   const workspace = policy.workspaces.find(({ id }) => id === policy.workspaceId);
   const missingSensitive = SENSITIVE_DOMAINS.filter(
     (domain) => !policy.excludedDomains.includes(domain),
   );
+
+  /** One at a time, so that each answer belongs to its own change. */
+  const save = (patch: SessionSyncPatch) => {
+    setSaves((count) => count + 1);
+    lastSave.current = lastSave.current.then(async () => {
+      const exit = await patchPolicy(patch);
+      if (Exit.isFailure(exit)) {
+        setNotice({ text: `Not saved. ${failureText(exit)}`, bad: true });
+      }
+      setSaves((count) => count - 1);
+    });
+  };
 
   const closeDrawer = () => {
     setSites(null);
     setSelected(new Set());
   };
 
-  const handleReview = async () => {
+  /** Runs one sync operation; a second one can't start before it ends. */
+  const run = async (name: Operation, work: () => Promise<Notice | null>) => {
+    if (running.current) return;
+    running.current = true;
+    setOperation(name);
     setNotice(null);
-    const exit = await discover();
-    if (Exit.isFailure(exit)) {
-      setNotice({ text: failureText(exit), bad: true });
-      return;
+    try {
+      const outcome = await work();
+      if (outcome) setNotice(outcome);
+    } finally {
+      running.current = false;
+      setOperation(null);
     }
-    setSites(exit.value);
-    setSelected(new Set(exit.value.filter((site) => site.signedIn).map(({ origin }) => origin)));
   };
+
+  /** Chrome shows its question only right after a click, so nothing may be awaited before this. */
+  const cookieRefusal = async (): Promise<Notice | null> => {
+    if (!policy.what.cookiesAndAuth) return null;
+    const exit = await requestCookieAccess();
+    return Exit.isSuccess(exit) && exit.value
+      ? null
+      : {
+          text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Cookies & sign-ins under Sync controls. Everything else keeps working.",
+          bad: true,
+        };
+  };
+
+  const handleReview = () =>
+    run("review", async () => {
+      const refusal = await cookieRefusal();
+      if (refusal) return refusal;
+      const exit = await discover();
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      const now = policyBinding(latestPolicy.current);
+      if (
+        exit.value.workspaceId !== now.workspaceId ||
+        exit.value.policyRevision !== now.policyRevision
+      ) {
+        return { text: "Sync settings changed meanwhile. Review the sites again.", bad: true };
+      }
+      setSites(exit.value.sites);
+      setSelected(new Set());
+      return null;
+    });
 
   const toggleSite = (origin: string) =>
     setSelected((current) => {
@@ -194,64 +336,64 @@ export function SessionSyncCard({
       return next;
     });
 
-  const excludeSite = (site: SyncSite) => {
-    const [domain] = normalizeHosts(site.host);
-    if (!domain) return;
-    save({ excludedDomains: [...new Set([domain, ...policy.excludedDomains])] });
-    const under = ({ host }: SyncSite) => {
-      const name = host.split(":")[0]!;
-      return name === domain || name.endsWith(`.${domain}`);
-    };
-    const gone = new Set((sites ?? []).filter(under).map(({ origin }) => origin));
-    setSites((current) => current?.filter(({ origin }) => !gone.has(origin)) ?? null);
-    setSelected((current) => new Set([...current].filter((origin) => !gone.has(origin))));
-  };
+  const handlePush = () =>
+    run("push", async () => {
+      const refusal = await cookieRefusal();
+      if (refusal) return refusal;
+      const exit = await push({ ...binding, origins: [...selected] });
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      closeDrawer();
+      const text = receiptNotice(exit.value);
+      return text ? { text, bad: false } : null;
+    });
 
-  const handlePush = async () => {
-    setNotice(null);
-    const exit = await push([...selected]);
-    if (Exit.isFailure(exit)) {
-      setNotice({ text: failureText(exit), bad: true });
-      return;
-    }
-    closeDrawer();
-    const { skipped } = exit.value;
-    if (skipped > 0) setNotice({ text: `${plural(skipped)} had nothing to sync.`, bad: false });
-  };
-
-  const handleApply = async () => {
-    setNotice(null);
-    const exit = await apply();
-    setNotice(
-      Exit.isFailure(exit)
+  const handleApply = () =>
+    run("apply", async () => {
+      const refusal = await cookieRefusal();
+      if (refusal) return refusal;
+      const exit = await apply(binding);
+      return Exit.isFailure(exit)
         ? { text: failureText(exit), bad: true }
-        : { text: `Brought ${plural(exit.value.origins)} back into Chrome.`, bad: false },
-    );
-  };
+        : { text: receiptNotice(exit.value), bad: exit.value.failed > 0 };
+    });
 
-  const handleCopyKey = async () => {
-    const exit = await getSyncKey();
-    if (Exit.isFailure(exit)) {
-      setNotice({ text: failureText(exit), bad: true });
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(exit.value);
-      setNotice({ text: "Sync key copied. Paste it in Tank, and nowhere else.", bad: false });
-    } catch {
-      setNotice({ text: "Could not copy the sync key.", bad: true });
-    }
-  };
+  const handleCopyKey = () =>
+    run("key", async () => {
+      const exit = await getSyncKey();
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      try {
+        await navigator.clipboard.writeText(exit.value);
+        return { text: "Sync key copied. Paste it in Tank, and nowhere else.", bad: false };
+      } catch {
+        return { text: "Could not copy the sync key.", bad: true };
+      }
+    });
 
-  const handleUseKey = async () => {
-    const exit = await setSyncKey(keyDraft);
-    setKeyDraft("");
-    setNotice(
-      Exit.isFailure(exit)
+  const handleUseKey = () =>
+    run("key", async () => {
+      const exit = await setSyncKey(keyDraft);
+      setKeyDraft("");
+      return Exit.isFailure(exit)
         ? { text: failureText(exit), bad: true }
-        : { text: "This browser now uses that sync key.", bad: false },
-    );
-  };
+        : { text: "This browser now uses that sync key.", bad: false };
+    });
+
+  const labelsOf = <K extends string>(
+    rows: ReadonlyArray<readonly [K, string, string]>,
+    flags: Readonly<Record<K, boolean>>,
+  ) =>
+    rows
+      .filter(([key]) => flags[key])
+      .map(([, label]) => label)
+      .join(", ") || "Nothing";
+
+  const picker = (
+    <WorkspacePicker
+      policy={policy}
+      disabled={blocked}
+      onPick={(workspaceId) => save({ workspaceId })}
+    />
+  );
 
   return (
     <section
@@ -262,7 +404,7 @@ export function SessionSyncCard({
         <div className="min-w-0">
           <h2 className="text-xs font-medium text-foreground">Session sync</h2>
           <p id="syncStatus" role="status" className="mt-1 text-xs text-muted-foreground">
-            {syncStatusLine(policy.enabled, receipt)}
+            {syncStatusLine(policy, receipts)}
           </p>
         </div>
         <button
@@ -270,8 +412,8 @@ export function SessionSyncCard({
           role="switch"
           aria-checked={policy.enabled}
           aria-label="Session sync"
+          disabled={policy.problem !== undefined}
           onClick={() => {
-            closeDrawer();
             setNotice(null);
             save({ enabled: !policy.enabled });
           }}
@@ -292,12 +434,23 @@ export function SessionSyncCard({
         </button>
       </div>
 
+      {policy.problem && (
+        <div className="flex flex-col gap-2 rounded-md border border-border bg-muted p-3">
+          <p role="alert" className="text-xs text-destructive">
+            The saved sync settings could not be read, so session sync is off. Pick a workspace,
+            check its sites and the excluded sites, then turn it on again.
+          </p>
+          {picker}
+        </div>
+      )}
+
       {policy.enabled && sites === null && (
         <Button
           type="button"
           size="sm"
           className="w-full"
-          loading={AsyncResult.isWaiting(discovering)}
+          disabled={blocked}
+          loading={operation === "review"}
           onClick={() => void handleReview()}
         >
           Pull sessions into Tank
@@ -310,16 +463,34 @@ export function SessionSyncCard({
           aria-label="Review sites"
           className="flex flex-col gap-2.5 rounded-md border border-border bg-muted p-3"
         >
-          <p className="text-xs text-foreground">
-            {sites.length === 0
-              ? "No sites to sync. Excluded sites are not listed."
-              : `${selected.size} of ${plural(sites.length)} selected`}
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-foreground">
+              {sites.length === 0
+                ? "No sites to sync. Excluded sites are not listed."
+                : `${selected.size} of ${plural(sites.length)} selected`}
+            </p>
+            {signedIn.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={busy}
+                onClick={() =>
+                  setSelected(
+                    (current) => new Set([...current, ...signedIn.map(({ origin }) => origin)]),
+                  )
+                }
+              >
+                Select signed-in ({signedIn.length})
+              </Button>
+            )}
+          </div>
           <div className="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto">
             {sites.map((site) => (
               <span key={site.origin} className="inline-flex max-w-full items-center gap-0.5">
                 <Chip
                   pressed={selected.has(site.origin)}
+                  disabled={busy}
                   onToggle={() => toggleSite(site.origin)}
                   title={site.signedIn ? "Looks signed in" : "Open in a tab"}
                 >
@@ -329,7 +500,7 @@ export function SessionSyncCard({
                   type="button"
                   aria-label={`Always exclude ${site.host}`}
                   title="Always exclude"
-                  onClick={() => excludeSite(site)}
+                  onClick={() => save({ excludedDomains: { add: [site.host] } })}
                   className="rounded p-0.5 text-muted-foreground hover:text-foreground"
                 >
                   <HugeiconsIcon icon={Cancel01Icon} size={11} strokeWidth={2} aria-hidden />
@@ -337,18 +508,32 @@ export function SessionSyncCard({
               </span>
             ))}
           </div>
+          <dl
+            aria-label="What will be sent"
+            className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground"
+          >
+            <dt>To</dt>
+            <dd className="text-foreground">
+              {labelsOf(WHERE, policy.targets)}
+              {policy.requireVerifiedHardware && " (verified hardware only)"}
+            </dd>
+            <dt>Workspace</dt>
+            <dd className="text-foreground">{workspaceName(policy.workspaceId)}</dd>
+            <dt>Data</dt>
+            <dd className="text-foreground">{labelsOf(WHAT, policy.what)}</dd>
+          </dl>
           <div className="flex gap-2">
             <Button
               type="button"
               size="sm"
               className="flex-1"
-              disabled={selected.size === 0}
-              loading={AsyncResult.isWaiting(pushing)}
+              disabled={blocked || selected.size === 0}
+              loading={operation === "push"}
               onClick={() => void handlePush()}
             >
-              Sync selected
+              Sync {plural(selected.size)}
             </Button>
-            <Button type="button" variant="outline" size="sm" onClick={closeDrawer}>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={closeDrawer}>
               Cancel
             </Button>
           </div>
@@ -384,7 +569,7 @@ export function SessionSyncCard({
                   key={key}
                   title={title}
                   pressed={policy.what[key]}
-                  onToggle={() => save({ what: { ...policy.what, [key]: !policy.what[key] } })}
+                  onToggle={() => save({ what: { [key]: !policy.what[key] } })}
                 >
                   {label}
                 </Chip>
@@ -400,9 +585,7 @@ export function SessionSyncCard({
                   key={key}
                   title={title}
                   pressed={policy.targets[key]}
-                  onToggle={() =>
-                    save({ targets: { ...policy.targets, [key]: !policy.targets[key] } })
-                  }
+                  onToggle={() => save({ targets: { [key]: !policy.targets[key] } })}
                 >
                   {label}
                 </Chip>
@@ -416,42 +599,22 @@ export function SessionSyncCard({
                 onChange={(event) => save({ requireVerifiedHardware: event.target.checked })}
               />
               <span>
-                Sign-ins only to verified hardware
+                Only sync to verified hardware
                 <span className="block text-[11px] text-muted-foreground">
-                  Desktop and other ordinary machines get none while this is on.
+                  Desktop and other ordinary machines get nothing while this is on.
                 </span>
               </span>
             </label>
           </div>
 
           <div className="flex flex-col gap-2.5">
-            <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-              <span>Workspace</span>
-              <select
-                value={policy.workspaceId}
-                onChange={(event) => {
-                  closeDrawer();
-                  save({ workspaceId: event.target.value });
-                }}
-                className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-              >
-                {policy.workspaces.map(({ id }) => (
-                  <option key={id} value={id}>
-                    {id.charAt(0).toUpperCase() + id.slice(1)}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {!policy.problem && picker}
             <DomainList
               label="Only these sites in this workspace"
               placeholder="Any site that is not excluded"
               domains={workspace?.allowedDomains ?? []}
-              onChange={(allowedDomains) =>
-                save({
-                  workspaces: policy.workspaces.map((item) =>
-                    item.id === policy.workspaceId ? { ...item, allowedDomains } : item,
-                  ),
-                })
+              onChange={(change) =>
+                save({ allowedDomains: { workspaceId: policy.workspaceId, ...change } })
               }
             />
           </div>
@@ -467,9 +630,7 @@ export function SessionSyncCard({
               <button
                 type="button"
                 className="self-start text-[11px] text-muted-foreground hover:text-foreground"
-                onClick={() =>
-                  save({ excludedDomains: [...policy.excludedDomains, ...missingSensitive] })
-                }
+                onClick={() => save({ excludedDomains: { add: missingSensitive } })}
               >
                 Exclude banking, crypto & passwords
               </button>
@@ -485,6 +646,7 @@ export function SessionSyncCard({
                 type="button"
                 variant="outline"
                 size="xs"
+                disabled={busy}
                 onClick={() => void handleCopyKey()}
               >
                 Copy sync key
@@ -493,8 +655,8 @@ export function SessionSyncCard({
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={!policy.enabled}
-                loading={AsyncResult.isWaiting(applying)}
+                disabled={!policy.enabled || blocked}
+                loading={operation === "apply"}
                 onClick={() => void handleApply()}
               >
                 Bring updates back
@@ -513,10 +675,11 @@ export function SessionSyncCard({
                 placeholder="Use a key from another browser"
                 autoComplete="off"
                 className="h-7 text-xs"
+                disabled={busy}
                 value={keyDraft}
                 onChange={(event) => setKeyDraft(event.target.value)}
               />
-              <Button type="submit" variant="outline" size="xs" disabled={!keyDraft.trim()}>
+              <Button type="submit" variant="outline" size="xs" disabled={busy || !keyDraft.trim()}>
                 Use
               </Button>
             </form>

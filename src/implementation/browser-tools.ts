@@ -28,13 +28,14 @@ import {
   screenshotRefusal,
   toViewportPoint,
   withResolvedRef,
+  type FrameFacts,
   type Point,
   type PointerGesture,
   type VisualTool,
 } from "./cua-tools.ts";
 import { redactUrl } from "./redact.ts";
 import { isExcludedUrl } from "./session-policy.ts";
-import { readSyncReceipt } from "./session-sync-receipt.ts";
+import { readSyncReceipts, receiptOf } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 
 const GROUP_TITLE_DEFAULT = "Executor";
@@ -330,9 +331,7 @@ export const BrowserToolsLive = Layer.effect(
         .filter((tab): tab is chrome.tabs.Tab & { id: number } => {
           if (tab.id == null) return false;
           if (!/^https?:/i.test(String(tab.url ?? ""))) return false;
-          if (
-            isExecutorOrigin(tab.url, state.settings.executorUrl, state.settings.knownExecutorUrls)
-          ) {
+          if (isExecutorOrigin(tab.url, state.settings)) {
             return false;
           }
           if (
@@ -405,11 +404,7 @@ export const BrowserToolsLive = Layer.effect(
               access.settings.allowedHosts,
               access.settings.allowedHostsConfigured === true,
             )) ||
-            isExecutorOrigin(
-              landed,
-              access.settings.executorUrl,
-              access.settings.knownExecutorUrls,
-            ))
+            isExecutorOrigin(landed, access.settings))
         ) {
           return `restricted://${accessHostLabel(landed)}`;
         }
@@ -501,10 +496,7 @@ export const BrowserToolsLive = Layer.effect(
         const accessState = yield* getAccessState;
         const frameAllowedHosts = effectiveAllowedHosts(accessState.settings);
         const restrictFrames = frameAllowedHosts.length > 0;
-        const blocked = blockedOriginDescriptors(
-          accessState.settings.executorUrl,
-          accessState.settings.knownExecutorUrls,
-        );
+        const blocked = blockedOriginDescriptors(accessState.settings);
         const maxNodes = Math.min(1000, Math.max(1, Number(options.maxNodes) || 200));
         const snapshotId = options.remember === false ? 0 : nextSnapshotId++;
         const frames = yield* Effect.tryPromise({
@@ -1088,10 +1080,7 @@ export const BrowserToolsLive = Layer.effect(
         if (typeRestrictFrames && frameId != null && frameId !== 0) {
           return { ok: false, error: "Frames are unavailable while a site allowlist is set" };
         }
-        const typeBlocked = blockedOriginDescriptors(
-          typeAccess.settings.executorUrl,
-          typeAccess.settings.knownExecutorUrls,
-        );
+        const typeBlocked = blockedOriginDescriptors(typeAccess.settings);
 
         const shouldWatchNav = Boolean(args.submit);
         if (shouldWatchNav) {
@@ -1336,7 +1325,7 @@ export const BrowserToolsLive = Layer.effect(
           return { ok: false, error: "Only http(s) URLs are allowed" };
         }
         const access = yield* getAccessState;
-        if (isExecutorOrigin(url, access.settings.executorUrl, access.settings.knownExecutorUrls)) {
+        if (isExecutorOrigin(url, access.settings)) {
           return {
             ok: false,
             error: "Cannot navigate to the Executor server itself.",
@@ -1385,11 +1374,7 @@ export const BrowserToolsLive = Layer.effect(
                 typeof candidate === "string" && candidate.length > 0,
             );
             const landedRestricted = rawCandidates.some((candidate) =>
-              isExecutorOrigin(
-                candidate,
-                access.settings.executorUrl,
-                access.settings.knownExecutorUrls,
-              ),
+              isExecutorOrigin(candidate, access.settings),
             );
             if (!landedRestricted) return null;
             if (targetTabId != null) {
@@ -1514,31 +1499,40 @@ export const BrowserToolsLive = Layer.effect(
       });
 
     /** The answers of every frame, or null when the page can't be looked at. */
-    const inspectPage = (tabId: number, points: readonly Point[] = [], space = "css") =>
+    const inspectPage = (tabId: number, points: readonly Point[] = []) =>
       Effect.gen(function* () {
-        const { settings } = yield* getAccessState;
-        const blocked = blockedOriginDescriptors(settings.executorUrl, settings.knownExecutorUrls);
+        const settings = yield* settingsStore.getSettings();
         const frames = yield* Effect.tryPromise({
           try: () =>
             chrome.scripting.executeScript({
               target: { tabId, allFrames: true },
-              args: [[...points], space, blocked],
+              args: [[...points]],
               func: inspectFrame,
             }),
           catch: () => null,
         }).pipe(Effect.catch(() => Effect.succeed(null)));
-        return frames?.map((frame) => frame.result ?? null) ?? null;
+        return (
+          frames?.map(({ result }): FrameFacts | null =>
+            result
+              ? {
+                  ...result,
+                  blocked: isExecutorOrigin(result.origin, settings),
+                  excluded: isExcludedUrl(result.origin, settings.sessionSync.excludedDomains),
+                }
+              : null,
+          ) ?? null
+        );
       });
 
     /** Why a picture of this tab must not be given to an agent. Null: it may. */
     const screenshotBlock = (tab: chrome.tabs.Tab) =>
       Effect.gen(function* () {
         const settings = yield* settingsStore.getSettings();
-        if (settings.allowSensitiveScreenshots) return null;
         const error = screenshotRefusal({
           excluded: [tab.url, tab.pendingUrl].some((url) =>
             isExcludedUrl(url, settings.sessionSync.excludedDomains),
           ),
+          allowSensitive: settings.allowSensitiveScreenshots,
           frames: yield* inspectPage(tab.id!),
         });
         return error === null
@@ -1790,10 +1784,7 @@ export const BrowserToolsLive = Layer.effect(
         const frameId = rawFrameId;
         const scriptTarget =
           frameId == null ? { tabId: tab.id } : { tabId: tab.id, frameIds: [frameId] };
-        const actionBlocked = blockedOriginDescriptors(
-          actionAccess.settings.executorUrl,
-          actionAccess.settings.knownExecutorUrls,
-        );
+        const actionBlocked = blockedOriginDescriptors(actionAccess.settings);
         const shouldWatchNav = ["click", "press", "dblclick"].includes(action);
         const permittedCdpScope =
           shouldWatchNav || (action === "hover" && tab.active !== false)
@@ -2347,9 +2338,27 @@ export const BrowserToolsLive = Layer.effect(
         }
 
         const space = action.tool === "hotkey" ? "css" : (action.input.space ?? "css");
-        const frames = yield* inspectPage(tab.id, action.points, space);
+        const unseen = { ok: false, error: "Could not look at the page first" };
+        const points: Point[] = [];
+        let viewport: FrameFacts["viewport"] | undefined;
+        if (action.points.length > 0) {
+          viewport = (yield* inspectPage(tab.id))?.find((frame) => frame?.top)?.viewport;
+          if (!viewport) return unseen;
+          for (const point of action.points) {
+            const placed = toViewportPoint(point, space, viewport);
+            if (!placed.ok) return placed;
+            points.push(placed.value);
+          }
+        }
+        const frames = yield* inspectPage(tab.id, points);
         const top = frames?.find((frame) => frame?.top);
-        if (!frames || !top) return { ok: false, error: "Could not look at the page first" };
+        if (!frames || !top) return unseen;
+        if (
+          viewport &&
+          (top.viewport.width !== viewport.width || top.viewport.height !== viewport.height)
+        ) {
+          return { ok: false, error: "The page changed its size. Take a new screenshot first." };
+        }
         // Input goes to whatever lies there, so an embedded page needs the same permission as a tab.
         const intoFrame = action.tool === "hotkey" ? top.focusInFrame : top.onFrame.some(Boolean);
         if (intoFrame && effectiveAllowedHosts(access.settings).length > 0) {
@@ -2367,12 +2376,6 @@ export const BrowserToolsLive = Layer.effect(
           };
         }
 
-        const points: Point[] = [];
-        for (const point of action.points) {
-          const placed = toViewportPoint(point, space, top.viewport);
-          if (!placed.ok) return placed;
-          points.push(placed.value);
-        }
         const scope = yield* tryCdpScope(tab, tool);
         if (!scope) {
           return {
@@ -2493,10 +2496,7 @@ export const BrowserToolsLive = Layer.effect(
           const findAccess = yield* getAccessState;
           const allowedHosts = effectiveAllowedHosts(findAccess.settings);
           const restrictFrames = allowedHosts.length > 0;
-          const blocked = blockedOriginDescriptors(
-            findAccess.settings.executorUrl,
-            findAccess.settings.knownExecutorUrls,
-          );
+          const blocked = blockedOriginDescriptors(findAccess.settings);
           const frames = yield* Effect.tryPromise({
             try: () =>
               chrome.scripting.executeScript({
@@ -2976,7 +2976,7 @@ export const BrowserToolsLive = Layer.effect(
             ok: true,
             enabled: sessionSync.enabled,
             workspaceId: sessionSync.workspaceId,
-            lastSync: yield* readSyncReceipt,
+            lastSync: receiptOf(yield* readSyncReceipts, sessionSync.workspaceId),
           };
         }
 

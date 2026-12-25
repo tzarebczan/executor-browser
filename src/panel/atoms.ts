@@ -2,6 +2,7 @@ import { Effect, Layer } from "effect";
 import { Atom } from "effect/reactivity";
 import { ExtensionRpcError } from "../contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
+import type { SessionSyncPatch, SyncBinding } from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
 
 export interface ConnectInput {
@@ -169,26 +170,39 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   const discoverSyncSitesAtom = runtime.fn(() =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      const result = yield* accepted(yield* client.call({ _tag: "DiscoverSyncSites" }));
-      return result.sites;
+      return yield* accepted(yield* client.call({ _tag: "DiscoverSyncSites" }));
     }),
   );
 
-  const pushSessionsAtom = runtime.fn((origins: readonly string[], get) =>
+  const requestCookieAccessAtom = runtime.fn(() =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      const result = yield* accepted(
-        yield* client.call({ _tag: "PushSessions", origins: [...origins] }),
-      );
+      return yield* client.requestCookieAccess();
+    }),
+  );
+
+  const patchSessionSyncAtom = runtime.fn((patch: SessionSyncPatch, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      yield* accepted(yield* client.call({ _tag: "PatchSessionSync", patch }));
       get.refresh(statusAtom);
-      return result.receipt;
     }),
   );
 
-  const applySessionsAtom = runtime.fn((_: void, get) =>
+  const pushSessionsAtom = runtime.fn(
+    (input: SyncBinding & { readonly origins: readonly string[] }, get) =>
+      Effect.gen(function* () {
+        const client = yield* ExtensionClient;
+        const result = yield* accepted(yield* client.call({ _tag: "PushSessions", ...input }));
+        get.refresh(statusAtom);
+        return result.receipt;
+      }),
+  );
+
+  const applySessionsAtom = runtime.fn((binding: SyncBinding, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      const result = yield* accepted(yield* client.call({ _tag: "ApplySessions" }));
+      const result = yield* accepted(yield* client.call({ _tag: "ApplySessions", ...binding }));
       get.refresh(statusAtom);
       return result.receipt;
     }),
@@ -244,6 +258,8 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     removeActivityAtom,
     clearActivityAtom,
     discoverSyncSitesAtom,
+    requestCookieAccessAtom,
+    patchSessionSyncAtom,
     pushSessionsAtom,
     applySessionsAtom,
     getSyncKeyAtom,

@@ -5,7 +5,8 @@ export const SESSION_PUSH_SCHEMA = "tank/session-push/v1";
 export const SESSION_SYNC_PATH = "/api/browser-bridge/session-sync";
 export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
 export const SYNC_LEDGER_KEY = "sessionSyncLedger";
-export const SYNC_RECEIPT_KEY = "sessionSyncReceipt";
+/** One receipt per workspace. */
+export const SYNC_RECEIPTS_KEY = "sessionSyncReceipts";
 
 /** Where a synced session may be used, and the browser kind Desk and Tank know it by. */
 export const SYNC_SURFACES = {
@@ -49,16 +50,63 @@ export const SyncWorkspace = Schema.Struct({
 });
 export type SyncWorkspace = typeof SyncWorkspace.Type;
 
+/** Why a stored policy could not be used as it is. Sync stays off until the user picks a workspace. */
+export const SyncPolicyProblem = Schema.Literals(["malformed_policy", "unknown_workspace"]);
+export type SyncPolicyProblem = typeof SyncPolicyProblem.Type;
+
 export const SessionSyncPolicy = Schema.Struct({
   enabled: Schema.Boolean,
   what: SyncWhat,
   targets: SyncTargets,
   requireVerifiedHardware: Schema.Boolean,
+  /** Empty while `problem` is set. */
   workspaceId: Schema.String,
   workspaces: Schema.Array(SyncWorkspace),
   excludedDomains: Schema.Array(Schema.String),
+  problem: Schema.optionalKey(SyncPolicyProblem),
 });
 export type SessionSyncPolicy = typeof SessionSyncPolicy.Type;
+
+const DomainChange = Schema.Struct({
+  add: Schema.optionalKey(Schema.Array(Schema.String)),
+  remove: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+export type DomainChange = typeof DomainChange.Type;
+
+/** Says only what changes, so that it can't undo a change made elsewhere in the meantime. */
+export const SessionSyncPatch = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  what: Schema.optionalKey(
+    Schema.Struct({
+      cookiesAndAuth: Schema.optionalKey(Schema.Boolean),
+      openTabs: Schema.optionalKey(Schema.Boolean),
+      siteStorage: Schema.optionalKey(Schema.Boolean),
+      indexedDb: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  targets: Schema.optionalKey(
+    Schema.Struct({
+      browserTee: Schema.optionalKey(Schema.Boolean),
+      desktop: Schema.optionalKey(Schema.Boolean),
+      wasmBrowser: Schema.optionalKey(Schema.Boolean),
+      homeCvm: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  requireVerifiedHardware: Schema.optionalKey(Schema.Boolean),
+  workspaceId: Schema.optionalKey(Schema.String),
+  allowedDomains: Schema.optionalKey(
+    Schema.Struct({ workspaceId: Schema.String, ...DomainChange.fields }),
+  ),
+  excludedDomains: Schema.optionalKey(DomainChange),
+});
+export type SessionSyncPatch = typeof SessionSyncPatch.Type;
+
+/** What the user was looking at when they pressed a button. The background refuses any other. */
+export const SyncBinding = Schema.Struct({
+  workspaceId: Schema.String,
+  policyRevision: Schema.String,
+});
+export type SyncBinding = typeof SyncBinding.Type;
 
 /** Money, passwords, health and tax. Excluded until the user removes them. */
 export const SENSITIVE_DOMAINS: readonly string[] = Object.freeze([
@@ -141,18 +189,22 @@ export const SessionBundle = Schema.Struct({
 });
 export type SessionBundle = typeof SessionBundle.Type;
 
+/** The most that one sealed bundle may take as JSON, in both directions. */
+export const MAX_BUNDLE_BYTES = 900_000;
+const shortText = (max: number) => Schema.String.check(Schema.isMaxLength(max));
+
 /** What leaves Chrome. The header is readable by the server and authenticated by the seal. */
 export const SealedSessionBundle = Schema.Struct({
   schema: Schema.Literal(SESSION_BUNDLE_SCHEMA),
-  workspaceId: Schema.String,
-  origin: Schema.String,
+  workspaceId: shortText(64),
+  origin: shortText(2_048),
   /** Grows with every new state of this origin, so an old one can't be played back. */
   bundleVersion: Schema.Number,
-  keyId: Schema.String,
-  salt: Schema.String,
-  iv: Schema.String,
-  ciphertext: Schema.String,
-  digest: Schema.String,
+  keyId: shortText(128),
+  salt: shortText(128),
+  iv: shortText(128),
+  ciphertext: shortText(MAX_BUNDLE_BYTES),
+  digest: shortText(128),
 });
 export type SealedSessionBundle = typeof SealedSessionBundle.Type;
 
@@ -166,23 +218,39 @@ export type SyncTargetReport = typeof SyncTargetReport.Type;
 export const SyncReceipt = Schema.Struct({
   direction: Schema.Literals(["push", "apply"]),
   workspaceId: Schema.String,
+  /** Sites that were sent, or restored in full. */
   origins: Schema.Number,
+  /** Restored in part. They are offered again. */
+  partial: Schema.Number,
+  /** Waiting for a tab of the site. They are offered again. */
+  deferred: Schema.Number,
+  /** Left out on purpose: excluded, not newer, or with nothing in them to sync. */
   skipped: Schema.Number,
+  /** Could not be opened or restored, or too large to send. */
+  failed: Schema.Number,
   digest: Schema.String,
   at: Schema.Number,
   targets: Schema.Array(SyncSurface),
 });
 export type SyncReceipt = typeof SyncReceipt.Type;
 
+export const SyncReceipts = Schema.Record(Schema.String, SyncReceipt);
+export type SyncReceipts = typeof SyncReceipts.Type;
+
 export const SyncSite = Schema.Struct({
   origin: Schema.String,
   host: Schema.String,
-  /** It has a cookie that looks like a sign-in. A guess, used only to preselect. */
+  /** It has a cookie that looks like a sign-in. A guess, used only to help choosing. */
   signedIn: Schema.Boolean,
   /** Site storage can only be read from an open tab. */
   open: Schema.Boolean,
 });
 export type SyncSite = typeof SyncSite.Type;
+
+/** The sites found, and the policy they were found under. */
+export interface SyncDiscovery extends SyncBinding {
+  readonly sites: readonly SyncSite[];
+}
 
 export const SyncErrorCode = Schema.Literals([
   "paused",
@@ -196,6 +264,13 @@ export const SyncErrorCode = Schema.Literals([
   "stale",
   "changed",
   "invalid",
+  "invalid_bundle",
+  "no_cookie_access",
+  "cookie_failed",
+  "storage_failed",
+  "deferred",
+  "nothing_to_restore",
+  "too_large",
   "failed",
 ]);
 export type SyncErrorCode = typeof SyncErrorCode.Type;

@@ -8,6 +8,8 @@ export class ExtensionClient extends Context.Service<
     readonly call: <K extends RuntimeRequest["_tag"]>(
       request: Extract<RuntimeRequest, { _tag: K }>,
     ) => Effect.Effect<RuntimeResponses[K], ExtensionRpcError>;
+    /** Must run from a click: Chrome may ask the user. True when cookies may be read. */
+    readonly requestCookieAccess: () => Effect.Effect<boolean>;
     readonly openOptionsPage: () => Effect.Effect<void>;
     readonly openSidePanel: () => Effect.Effect<void>;
     readonly onStorageChange: (listener: () => void) => () => void;
@@ -47,6 +49,11 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           message: error instanceof Error ? error.message : String(error),
         }),
     }),
+  requestCookieAccess: () =>
+    Effect.tryPromise({
+      try: () => chrome.permissions.request({ permissions: ["cookies"] }),
+      catch: () => false,
+    }).pipe(Effect.catch(() => Effect.succeed(false))),
   openOptionsPage: () =>
     Effect.sync(() => {
       chrome.runtime.openOptionsPage?.();

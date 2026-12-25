@@ -783,10 +783,7 @@ const describeActiveTab = (
   if (inGroup) {
     return { id: active.id, url, title, inGroup: true, canAdd: false };
   }
-  const blockedExecutor = isExecutorOrigin(url, settings.executorUrl, [
-    ...settings.knownExecutorUrls,
-    ...settings.protectedExecutorOrigins,
-  ]);
+  const blockedExecutor = isExecutorOrigin(url, settings);
   if (blockedExecutor) {
     return {
       id: active.id,
@@ -839,7 +836,7 @@ const handleRequest = (request: RuntimeRequest) =>
             accessState,
             activity,
             deviceSignIn,
-            syncReceipt,
+            receiptsByWorkspace,
           ] = yield* Effect.all([
             settingsStore.getSettings(),
             tools.listAgentTabs(),
@@ -849,7 +846,7 @@ const handleRequest = (request: RuntimeRequest) =>
             getAccessState,
             settingsStore.getActivity(),
             Ref.get(deviceSignInRef),
-            sessionSync.lastReceipt(),
+            sessionSync.receipts(),
           ]);
           const activeTab = describeActiveTab(activeRaw, settings, tabs);
           const signInActive =
@@ -878,7 +875,7 @@ const handleRequest = (request: RuntimeRequest) =>
             tabs: [...tabs],
             activeTab,
             activity: [...activity],
-            syncReceipt,
+            receiptsByWorkspace,
             manifestVersion: runtime.manifestVersion(),
           } satisfies ExtensionStatus;
         }),
@@ -1258,14 +1255,27 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* settingsStore.clearActivity();
           return { ok: true as const };
         }),
-      DiscoverSyncSites: () =>
-        answerSync((sync) => sync.discoverSites().pipe(Effect.map((sites) => ({ sites })))),
-      PushSessions: ({ origins }) =>
-        answerSync((sync) =>
-          sync.pushSessions(origins).pipe(Effect.map((receipt) => ({ receipt }))),
+      DiscoverSyncSites: () => answerSync((sync) => sync.discoverSites()),
+      PatchSessionSync: ({ patch }) =>
+        SettingsStore.pipe(
+          Effect.flatMap((store) => store.patchSessionSync(patch)),
+          Effect.as({ ok: true as const }),
+          Effect.catch(() =>
+            Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
+          ),
         ),
-      ApplySessions: () =>
-        answerSync((sync) => sync.applySessions().pipe(Effect.map((receipt) => ({ receipt })))),
+      PushSessions: ({ origins, workspaceId, policyRevision }) =>
+        answerSync((sync) =>
+          sync
+            .pushSessions({ workspaceId, policyRevision }, origins)
+            .pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
+      ApplySessions: ({ workspaceId, policyRevision }) =>
+        answerSync((sync) =>
+          sync
+            .applySessions({ workspaceId, policyRevision })
+            .pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
       GetSyncKey: () =>
         answerSync((sync) => sync.getSyncKey().pipe(Effect.map((syncKey) => ({ syncKey })))),
       SetSyncKey: ({ syncKey }) =>

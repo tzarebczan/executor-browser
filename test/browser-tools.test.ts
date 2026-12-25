@@ -44,6 +44,7 @@ const state: {
   captureDataUrl: string;
   onCapture: (() => void) | null;
   downloads: FakeDownloadItem[];
+  topFrame: Record<string, unknown>;
 } = {
   groupId: 11,
   store: {},
@@ -58,6 +59,17 @@ const state: {
   captureDataUrl: "data:image/jpeg;base64,full-image-data",
   onCapture: null,
   downloads: [],
+  topFrame: {},
+};
+
+const topFrame = {
+  top: true,
+  origin: "https://example.test",
+  childFrames: 0,
+  password: false,
+  viewport: { width: 800, height: 600, scale: 1 },
+  onFrame: [],
+  focusInFrame: false,
 };
 
 function installFakeChrome() {
@@ -139,7 +151,7 @@ function installFakeChrome() {
     scripting: {
       async executeScript(options: { func: (...args: unknown[]) => unknown; args: unknown[] }) {
         if ((options.func as unknown) === inspectFrame) {
-          return [{ frameId: 0, result: { top: true, password: false } }];
+          return [{ frameId: 0, result: { ...topFrame, ...state.topFrame } }];
         }
         return state.executeScript(options);
       },
@@ -257,6 +269,7 @@ beforeEach(() => {
   state.keyCalls = [];
   state.onCapture = null;
   state.downloads = [];
+  state.topFrame = {};
   state.executeScript = () => {
     throw new Error("unexpected script execution");
   };
@@ -521,6 +534,38 @@ describe("browser-tools", () => {
     const result = await runTool("screenshot", { tabId: 1 });
     expect(result.ok).toBe(true);
     expect(result.dataUrl).toBe(state.captureDataUrl);
+  });
+
+  test("takes no screenshot when a frame is missing from the check", async () => {
+    state.topFrame = { childFrames: 1 };
+    let captured = false;
+    state.onCapture = () => {
+      captured = true;
+    };
+    const result = await runTool("screenshot", { tabId: 1 });
+    expect(result).toMatchObject({ ok: false, code: "SCREENSHOT_BLOCKED" });
+    expect(captured).toBe(false);
+  });
+
+  test("every tool refuses a protected server, whichever setting names it", async () => {
+    const url = "https://tank.example/settings";
+    state.tabs.get(1)!.url = url;
+    for (const named of [
+      { executorUrl: "https://tank.example" },
+      { knownExecutorUrls: ["https://tank.example"] },
+      { protectedExecutorOrigins: ["https://tank.example"] },
+    ]) {
+      state.store.settings = { groupTitle: "Executor", ...named };
+      for (const tool of ["snapshot", "click", "type", "find", "screenshot"]) {
+        const result = await runTool(tool, { tabId: 1, selector: "a", text: "x" });
+        expect(result, `${tool} ${JSON.stringify(named)}`).toMatchObject({
+          ok: false,
+          code: "HOST_NOT_IN_ALLOWLIST",
+        });
+      }
+      expect(await runTool("navigate", { url })).toMatchObject({ code: "HOST_NOT_IN_ALLOWLIST" });
+      expect((await runTool("tabs.list")).tabs).toEqual([]);
+    }
   });
 
   test("discards screenshot pixels if a personal tab becomes active during capture", async () => {

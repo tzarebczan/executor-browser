@@ -16,7 +16,13 @@ import {
   OAuthDiscovery,
   ProbeResult,
 } from "./protocol.ts";
-import { SessionSyncPolicy, SyncReceipt, type SyncSite } from "./session-sync.ts";
+import {
+  SessionSyncPatch,
+  SyncBinding,
+  SyncReceipts,
+  type SyncDiscovery,
+  type SyncReceipt,
+} from "./session-sync.ts";
 import { RedactedSettings } from "./settings.ts";
 
 export const ActiveTabState = Schema.Struct({
@@ -41,7 +47,7 @@ export const ExtensionStatus = Schema.Struct({
   tabs: Schema.Array(ControlledTab),
   activeTab: Schema.optionalKey(Schema.NullOr(ActiveTabState)),
   activity: Schema.Array(ActivityEntry),
-  syncReceipt: Schema.optionalKey(Schema.NullOr(SyncReceipt)),
+  receiptsByWorkspace: Schema.optionalKey(SyncReceipts),
   manifestVersion: Schema.String,
 });
 export type ExtensionStatus = typeof ExtensionStatus.Type;
@@ -57,7 +63,6 @@ const SettingsPatchSchema = Schema.Struct({
   fullAccess: Schema.optionalKey(FullAccessMode),
   sessionMinutes: Schema.optionalKey(Schema.Number),
   allowSensitiveScreenshots: Schema.optionalKey(Schema.Boolean),
-  sessionSync: Schema.optionalKey(SessionSyncPolicy),
 });
 
 export const RuntimeRequest = Schema.Union([
@@ -110,11 +115,13 @@ export const RuntimeRequest = Schema.Union([
   }),
   Schema.Struct({ _tag: Schema.Literal("ClearActivity") }),
   Schema.Struct({ _tag: Schema.Literal("DiscoverSyncSites") }),
+  Schema.Struct({ _tag: Schema.Literal("PatchSessionSync"), patch: SessionSyncPatch }),
   Schema.Struct({
     _tag: Schema.Literal("PushSessions"),
+    ...SyncBinding.fields,
     origins: Schema.Array(Schema.String),
   }),
-  Schema.Struct({ _tag: Schema.Literal("ApplySessions") }),
+  Schema.Struct({ _tag: Schema.Literal("ApplySessions"), ...SyncBinding.fields }),
   Schema.Struct({ _tag: Schema.Literal("GetSyncKey") }),
   Schema.Struct({ _tag: Schema.Literal("SetSyncKey"), syncKey: Schema.String }),
 ]);
@@ -144,7 +151,8 @@ export interface RuntimeResponses {
   readonly RemoveAgentTab: { readonly ok: true; readonly removed: boolean };
   readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
   readonly ClearActivity: { readonly ok: true };
-  readonly DiscoverSyncSites: OrRefused<{ readonly sites: readonly SyncSite[] }>;
+  readonly DiscoverSyncSites: OrRefused<SyncDiscovery>;
+  readonly PatchSessionSync: OrRefused<unknown>;
   readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly GetSyncKey: OrRefused<{ readonly syncKey: string }>;

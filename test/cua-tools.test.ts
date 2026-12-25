@@ -29,7 +29,22 @@ const world = {
   /** Answers of embedded frames, beside the real top page. */
   childFrames: [] as unknown[],
   inspectable: true,
+  size: { width: 800, height: 600 },
+  /** The points that each look at the page asked about. */
+  inspected: [] as unknown[],
+  onInspect: null as (() => void) | null,
 };
+
+const child = (patch: Record<string, unknown> = {}) => ({
+  top: false,
+  origin: "https://embedded.test",
+  childFrames: 0,
+  password: false,
+  viewport: { width: 100, height: 100, scale: 1 },
+  onFrame: [],
+  focusInFrame: false,
+  ...patch,
+});
 
 let win: Window;
 let restore: () => void = () => {};
@@ -40,7 +55,7 @@ const settings = (patch: Record<string, unknown> = {}) => {
 
 function openPage(html: string) {
   restore();
-  win = new Window({ url: world.url, width: 800, height: 600 });
+  win = new Window({ url: world.url, ...world.size });
   win.document.body.innerHTML = html;
   for (const [index, element] of [...win.document.querySelectorAll("*")].entries()) {
     element.getBoundingClientRect = () => new win.DOMRect(10, 40 * index, 100, 30);
@@ -48,6 +63,11 @@ function openPage(html: string) {
   }
   win.document.elementFromPoint = () =>
     win.document.querySelector("iframe, #target") ?? win.document.body;
+  // As in a browser: the frames of the document, without those in a shadow root.
+  Object.defineProperty(win, "length", {
+    get: () => win.document.querySelectorAll("iframe").length,
+    configurable: true,
+  });
   const globals: Record<string, unknown> = {
     window: win,
     document: win.document,
@@ -117,6 +137,10 @@ function installChrome() {
       }) => {
         const inspecting = (func as unknown) === inspectFrame;
         if (inspecting && !world.inspectable) throw new Error("no access");
+        if (inspecting) {
+          world.inspected.push(args[0]);
+          world.onInspect?.();
+        }
         return [
           { frameId: 0, result: func(...args) },
           ...(inspecting
@@ -186,6 +210,9 @@ const mouse = () =>
 
 beforeEach(() => {
   Object.assign(world, {
+    size: { width: 800, height: 600 },
+    inspected: [],
+    onInspect: null,
     store: { executorAgentGroupId: 11, executorAgentGroupMigrated: true },
     url: "https://example.test/",
     tabActive: true,
@@ -311,8 +338,49 @@ describe("coordinate input needs Developer tools", () => {
     expect(mouse()[1]).toMatchObject({ x: 400, y: 300, button: "left" });
 
     world.sent = [];
-    expect((await once("clickAt", { x: 801, y: 5 })).ok).toBe(false);
+    for (const outside of [
+      { x: 801, y: 5 },
+      { x: 800, y: 5 },
+      { x: 5, y: 600 },
+      { x: -0.5, y: 5 },
+    ]) {
+      expect((await once("clickAt", outside)).ok, JSON.stringify(outside)).toBe(false);
+    }
     expect((await once("clickAt", { x: "5", y: 5 })).ok).toBe(false);
+    expect(mouse()).toEqual([]);
+  });
+
+  test("looks at exactly the pixels that it then presses", async () => {
+    settings({ cdpMode: "always" });
+    await once("clickAt", { x: 799.6, y: 40.5 });
+    expect(world.inspected).toEqual([[], [{ x: 799, y: 40 }]]);
+    expect(mouse()[1]).toMatchObject({ type: "mousePressed", x: 799, y: 40 });
+
+    world.inspected = [];
+    world.sent = [];
+    const drag = { fromX: 0.3333, fromY: 0.5, toX: 1, toY: 1, space: "normalized" };
+    expect((await once("drag", drag)).ok).toBe(true);
+    const [from, to] = world.inspected[1] as [Result, Result];
+    expect([from, to]).toEqual([
+      { x: 266, y: 300 },
+      { x: 799, y: 599 },
+    ]);
+    expect(mouse()[1]).toMatchObject({ type: "mousePressed", ...from });
+    expect(mouse().at(-1)).toMatchObject({ type: "mouseReleased", ...to });
+  });
+
+  test("presses nothing when the page changes its size in between", async () => {
+    settings({ cdpMode: "always" });
+    world.onInspect = () => {
+      world.onInspect = null;
+      queueMicrotask(() => {
+        Object.defineProperty(win, "innerWidth", { value: 400, configurable: true });
+      });
+    };
+    expect(await once("clickAt", { x: 700, y: 5 })).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("changed its size"),
+    });
     expect(mouse()).toEqual([]);
   });
 
@@ -376,11 +444,11 @@ describe("coordinate input needs Developer tools", () => {
     openPage(`<iframe></iframe>`);
     settings({ cdpMode: "always", allowedHosts: ["example.test"] });
     expect(await once("clickAt", { x: 5, y: 5 })).toMatchObject({ code: "HOST_NOT_IN_ALLOWLIST" });
-    settings({ cdpMode: "always" });
-    world.childFrames = [{ top: false, blocked: true, password: false }];
+    settings({ cdpMode: "always", protectedExecutorOrigins: ["https://tank.example"] });
+    world.childFrames = [child({ origin: "https://tank.example" })];
     expect(await once("clickAt", { x: 5, y: 5 })).toMatchObject({ code: "HOST_NOT_IN_ALLOWLIST" });
     expect(mouse()).toEqual([]);
-    world.childFrames = [{ top: false, blocked: false, password: false }];
+    world.childFrames = [child()];
     expect((await once("clickAt", { x: 5, y: 5 })).ok).toBe(true);
   });
 
@@ -437,8 +505,8 @@ describe("screenshots", () => {
     (root.querySelector("input") as unknown as HTMLInputElement).focus();
     await blockedEverywhere();
 
-    openPage(`<p>Hello</p>`);
-    world.childFrames = [{ top: false, blocked: false, password: true }];
+    openPage(`<iframe></iframe>`);
+    world.childFrames = [child({ password: true })];
     await blockedEverywhere();
   });
 
@@ -450,6 +518,62 @@ describe("screenshots", () => {
     openPage(`<p>Hello</p>`);
     world.inspectable = false;
     await blockedEverywhere();
+  });
+
+  test("are refused when any frame did not answer", async () => {
+    // Chrome leaves out a frame that it can't run a script in, such as an error page.
+    openPage(`<iframe></iframe>`);
+    await blockedEverywhere();
+    world.childFrames = [null];
+    await blockedEverywhere();
+    // The embedded page has a frame of its own that is missing.
+    world.childFrames = [child({ childFrames: 1 })];
+    await blockedEverywhere();
+    world.childFrames = [child({ childFrames: 1 }), child()];
+    expect((await once("screenshot")).ok).toBe(true);
+    settings({ allowSensitiveScreenshots: true });
+    world.childFrames = [];
+    expect((await once("screenshot")).ok).toBe(true);
+  });
+
+  test("notice frames and password fields in open and closed shadow roots", async () => {
+    openPage(`<div id="host"></div>`);
+    const host = win.document.querySelector("#host")!;
+    const root = host.attachShadow({ mode: "closed" });
+    root.innerHTML = `<iframe></iframe><input type="password" value="hunter2">`;
+    root.querySelector("input")!.getBoundingClientRect = () => new win.DOMRect(10, 10, 100, 30);
+    expect(inspectFrame([])).toMatchObject({ childFrames: 0, password: false });
+    (chrome as unknown as { dom: unknown }).dom = {
+      openOrClosedShadowRoot: (element: unknown) =>
+        element === host ? root : (element as Element).shadowRoot,
+    };
+    expect(inspectFrame([])).toMatchObject({ childFrames: 1, password: true });
+  });
+
+  test("are refused when an embedded page is excluded", async () => {
+    openPage(`<iframe></iframe>`);
+    world.childFrames = [child({ origin: "https://secure.chase.com" })];
+    await blockedEverywhere();
+  });
+
+  test("never show a protected server in a frame, whichever setting names it", async () => {
+    openPage(`<iframe></iframe>`);
+    world.childFrames = [child({ origin: "https://tank.example" })];
+    for (const named of [
+      { executorUrl: "https://tank.example" },
+      { knownExecutorUrls: ["https://tank.example"] },
+      { protectedExecutorOrigins: ["https://tank.example"] },
+    ]) {
+      for (const allowSensitiveScreenshots of [false, true]) {
+        settings({ ...named, allowSensitiveScreenshots });
+        expect(await once("screenshot"), JSON.stringify(named)).toMatchObject({
+          ok: false,
+          code: "SCREENSHOT_BLOCKED",
+        });
+      }
+    }
+    settings();
+    expect((await once("screenshot")).ok).toBe(true);
   });
 
   test("only the user's own setting lifts the refusal, never an argument", async () => {
@@ -547,14 +671,21 @@ describe("actions", () => {
   });
 
   test("an agent can see whether sync is on, and no site", async () => {
-    world.store.sessionSyncReceipt = {
+    const receipt = {
       direction: "push",
       workspaceId: "default",
       origins: 2,
+      partial: 0,
+      deferred: 0,
       skipped: 0,
+      failed: 0,
       digest: "sha256:ab",
       at: 5,
       targets: ["browser-tee"],
+    };
+    world.store.sessionSyncReceipts = {
+      default: receipt,
+      work: { ...receipt, workspaceId: "work", origins: 7 },
     };
     expect(await once("session.sync.status")).toMatchObject({
       ok: true,

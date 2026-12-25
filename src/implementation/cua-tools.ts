@@ -7,7 +7,6 @@ import {
   type MouseButton,
   type PointSpace,
 } from "../contracts/cua.ts";
-import type { BlockedOriginDescriptor } from "./access-policy.ts";
 
 // ---------------------------------------------------------------------------
 // Element tokens
@@ -222,37 +221,41 @@ export function parseVisualAction(tool: VisualTool, args: Args): Parsed<VisualAc
   return hotkey.ok ? { ok: true, value: { tool, points: [], hotkey: hotkey.value } } : hotkey;
 }
 
-/** To whole CSS pixels inside the viewport. A point outside is refused, never moved. */
+/**
+ * The whole CSS pixel that holds a point. Worked out once: the same pixel is looked at and then
+ * pressed. A point outside the viewport is refused, never moved.
+ */
 export function toViewportPoint(
   point: Point,
   space: PointSpace | undefined,
   viewport: Viewport,
 ): Parsed<Point> {
-  const normalized = space === "normalized";
-  const limit = normalized ? { x: 1, y: 1 } : { x: viewport.width, y: viewport.height };
-  if (!(point.x >= 0 && point.y >= 0 && point.x <= limit.x && point.y <= limit.y)) {
-    return refused(
-      normalized
-        ? "Normalized coordinates must be between 0 and 1"
-        : `Coordinates must be inside the viewport (${viewport.width} x ${viewport.height})`,
-    );
+  const { width, height } = viewport;
+  if (!(width >= 1 && height >= 1)) return refused("The page has no visible area");
+  if (space === "normalized") {
+    if (!(point.x >= 0 && point.y >= 0 && point.x <= 1 && point.y <= 1)) {
+      return refused("Normalized coordinates must be between 0 and 1");
+    }
+    // 1 is the far edge, which belongs to the last pixel.
+    const pixel = (part: number, size: number) => Math.min(size - 1, Math.floor(part * size));
+    return { ok: true, value: { x: pixel(point.x, width), y: pixel(point.y, height) } };
   }
-  const pixel = (value: number, size: number) =>
-    Math.min(Math.max(0, size - 1), Math.round(normalized ? value * size : value));
-  return {
-    ok: true,
-    value: { x: pixel(point.x, viewport.width), y: pixel(point.y, viewport.height) },
-  };
+  if (!(point.x >= 0 && point.y >= 0 && point.x < width && point.y < height)) {
+    return refused(`Coordinates must be inside the viewport (${width} x ${height})`);
+  }
+  return { ok: true, value: { x: Math.floor(point.x), y: Math.floor(point.y) } };
 }
 
 // ---------------------------------------------------------------------------
 // Looking at a page before a picture or a blind press
 
-/** One frame's answer. It holds no text from the page. */
-export interface FrameFacts {
+/** What a frame says about itself. It holds no text from the page. */
+export interface FrameReport {
   readonly top: boolean;
-  /** A server that this extension may never act on. */
-  readonly blocked: boolean;
+  /** Empty for a frame without an origin of its own; its content is that of the frame around it. */
+  readonly origin: string;
+  /** How many frames lie directly in this one, so that a frame which did not answer is noticed. */
+  readonly childFrames: number;
   /** A password field has the focus, or shows something typed in it. */
   readonly password: boolean;
   readonly viewport: Viewport;
@@ -262,82 +265,113 @@ export interface FrameFacts {
   readonly focusInFrame: boolean;
 }
 
-/** Runs in every frame of the page, so it must not use anything from outside itself. */
-export function inspectFrame(
-  points: readonly Point[],
-  space: string,
-  blockedOrigins: readonly BlockedOriginDescriptor[],
-): FrameFacts {
+export interface FrameFacts extends FrameReport {
+  /** A server that this extension may never act on. */
+  readonly blocked: boolean;
+  /** A site on the user's excluded list. */
+  readonly excluded: boolean;
+}
+
+/**
+ * Runs in every frame of the page, so it must not use anything from outside itself. The points are
+ * pixels from `toViewportPoint`.
+ */
+export function inspectFrame(points: readonly Point[]): FrameReport {
+  // Content scripts may look into closed shadow roots too.
+  const shadowOf = (element: Element): ShadowRoot | null => {
+    try {
+      return chrome.dom.openOrClosedShadowRoot(element as HTMLElement) ?? element.shadowRoot;
+    } catch {
+      return element.shadowRoot;
+    }
+  };
   const deepest = (start: Element | null, next: (root: ShadowRoot) => Element | null) => {
     let element = start;
-    while (element?.shadowRoot) {
-      const inner = next(element.shadowRoot);
+    for (let root = element && shadowOf(element); root; root = element && shadowOf(element)) {
+      const inner = next(root);
       if (!inner || inner === element) break;
       element = inner;
     }
     return element;
   };
   const isFrame = (element: Element | null) =>
-    element !== null && /^(?:i?frame|object|embed)$/i.test(element.tagName);
+    element !== null && /^(?:i?frame|object|embed|fencedframe)$/i.test(element.tagName);
   const isPassword = (element: Element | null) =>
     element !== null &&
     element.tagName.toLowerCase() === "input" &&
     (element as HTMLInputElement).type === "password";
-  const passwordFields = (root: Document | ShadowRoot): HTMLInputElement[] => {
-    const found = Array.from(root.querySelectorAll<HTMLInputElement>('input[type="password"]'));
+  const passwords: HTMLInputElement[] = [];
+  // `window.length` counts the frames of the document, but none inside a shadow root.
+  let childFrames = window.length;
+  const walk = (root: Document | ShadowRoot, inShadow: boolean) => {
     for (const element of Array.from(root.querySelectorAll("*"))) {
-      if (element.shadowRoot) found.push(...passwordFields(element.shadowRoot));
+      const tag = element.tagName.toLowerCase();
+      if (isPassword(element)) passwords.push(element as HTMLInputElement);
+      if (tag === "fencedframe") childFrames += 1;
+      else if (inShadow && (tag === "iframe" || tag === "frame" || tag === "embed")) {
+        childFrames += 1;
+      } else if (inShadow && tag === "object" && (element as HTMLObjectElement).contentWindow) {
+        childFrames += 1;
+      }
+      const shadow = shadowOf(element);
+      if (shadow) walk(shadow, true);
     }
-    return found;
   };
-  const host = location.hostname.toLowerCase().replace(/\.+$/, "");
-  const port = location.port || (location.protocol === "https:" ? "443" : "80");
-  const loopback =
-    /(?:^|\.)localhost$/.test(host) ||
-    /^127(?:\.\d{1,3}){3}$/.test(host) ||
-    ["0.0.0.0", "[::1]", "[::ffff:7f00:1]"].includes(host);
+  walk(document, false);
   const active = deepest(document.activeElement, (root) => root.activeElement);
-  const width = window.innerWidth;
-  const height = window.innerHeight;
-  const scaleX = space === "normalized" ? width : 1;
-  const scaleY = space === "normalized" ? height : 1;
   return {
     top: window.top === window,
-    blocked: blockedOrigins.some(
-      (item) =>
-        item.protocol === location.protocol &&
-        item.port === port &&
-        (item.host === host || (item.loopback && loopback)),
-    ),
+    origin: /^https?:/.test(location.origin) ? location.origin : "",
+    childFrames,
     password:
       isPassword(active) ||
-      passwordFields(document).some((field) => {
+      passwords.some((field) => {
         const box = field.getBoundingClientRect();
         return field.value.length > 0 && box.width > 0 && box.height > 0;
       }),
-    viewport: { width, height, scale: window.devicePixelRatio || 1 },
-    onFrame: points.map((point) => {
-      const x = Math.min(width - 1, point.x * scaleX);
-      const y = Math.min(height - 1, point.y * scaleY);
-      return isFrame(
-        deepest(document.elementFromPoint(x, y), (root) => root.elementFromPoint(x, y)),
-      );
-    }),
+    viewport: {
+      width: window.innerWidth,
+      height: window.innerHeight,
+      scale: window.devicePixelRatio || 1,
+    },
+    onFrame: points.map(({ x, y }) =>
+      isFrame(deepest(document.elementFromPoint(x, y), (root) => root.elementFromPoint(x, y))),
+    ),
     focusInFrame: isFrame(active),
   };
+}
+
+/** Whether every frame of the page has answered. */
+export function coversEveryFrame(
+  frames: readonly (FrameReport | null)[] | null,
+): frames is readonly FrameReport[] {
+  if (!frames || frames.filter((frame) => frame?.top).length !== 1) return false;
+  const inside = frames.reduce((sum, frame) => sum + (frame?.childFrames ?? Number.NaN), 0);
+  return frames.length === inside + 1;
 }
 
 export function screenshotRefusal(input: {
   readonly frames: readonly (FrameFacts | null)[] | null;
   readonly excluded: boolean;
+  /** The user's own setting. It never covers a protected server. */
+  readonly allowSensitive: boolean;
 }): string | null {
-  const allow = "The user can allow this in the side panel.";
-  if (input.excluded)
-    return `Screenshots are off for this site: it is on the excluded list. ${allow}`;
-  if (!input.frames?.some((frame) => frame?.top)) {
-    return `Could not check this page for password fields, so no screenshot was taken. ${allow}`;
+  const { frames, excluded, allowSensitive } = input;
+  if (frames?.some((frame) => frame?.blocked)) {
+    return "Screenshots are off: this page shows a protected Executor or Tank page.";
   }
-  return input.frames.some((frame) => frame?.password)
-    ? `Screenshots are off while a password field is in use. ${allow}`
-    : null;
+  if (allowSensitive) return null;
+  const allow = "The user can allow this in the side panel.";
+  if (excluded) {
+    return `Screenshots are off for this site: it is on the excluded list. ${allow}`;
+  }
+  if (frames?.some((frame) => frame?.excluded)) {
+    return `Screenshots are off: this page shows a site on the excluded list. ${allow}`;
+  }
+  if (frames?.some((frame) => frame?.password)) {
+    return `Screenshots are off while a password field is in use. ${allow}`;
+  }
+  return coversEveryFrame(frames)
+    ? null
+    : `Could not check every part of this page, so no screenshot was taken. ${allow}`;
 }

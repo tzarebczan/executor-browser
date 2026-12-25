@@ -6,18 +6,22 @@ Moves signed-in browser sessions between Chrome and Tank as `SessionBundle v1`, 
 
 ## What the user controls
 
-| Setting                            | Default                                                                                |
-| ---------------------------------- | -------------------------------------------------------------------------------------- |
-| Session sync                       | On once paired. Nothing is sent until **Sync selected** is pressed.                    |
-| What                               | Cookies & sign-ins, open tabs, site storage. Database names are off.                   |
-| Where                              | Browser-TEE, Desktop, This browser (Tank's in-tab browser). Home is off.               |
-| Sign-ins only to verified hardware | On. Desktop and other ordinary machines get no cookies or site storage while it is on. |
-| Workspace                          | `default`, `personal` or `work`, each with an optional list of allowed sites.          |
-| Excluded sites                     | Banks, crypto, password managers, health and tax. Editable. Covers subdomains.         |
+| Setting                        | Default                                                                                 |
+| ------------------------------ | --------------------------------------------------------------------------------------- |
+| Session sync                   | On once paired. Nothing is selected or sent until you do it.                            |
+| What                           | Cookies & sign-ins, open tabs, site storage. Database names are off.                    |
+| Where                          | Browser-TEE, Desktop, This browser (Tank's in-tab browser). Home is off.                |
+| Only sync to verified hardware | On. Desktop and other ordinary machines get nothing while it is on, whatever is synced. |
+| Workspace                      | `default`, `personal` or `work`, each with an optional list of allowed sites.           |
+| Excluded sites                 | Banks, crypto, password managers, health and tax. Editable. Covers subdomains.          |
+
+**Cookie permission.** `cookies` is an optional Chrome permission. Chrome asks for it when you press **Pull sessions into Tank**, **Sync** or **Bring updates back** while **Cookies & sign-ins** is on. Without it those buttons say what is missing, and tabs and site storage can still be synced with **Cookies & sign-ins** off.
+
+**Damaged settings.** If the stored sync settings can't be read, or name a workspace that does not exist, sync is switched off until you pick a workspace and turn it on again. They are never replaced by the defaults.
 
 Never synced: private windows, plain `http:` sites, Chrome's own pages, and the paired server's origins.
 
-Limits: site storage is read and restored only through an open tab of that site, up to 512,000 characters. Partitioned (CHIPS) cookies are not included. A parent-domain cookie travels with each selected site it reaches, so excluding `accounts.example.com` does not keep `.example.com` cookies out of `mail.example.com`; exclude `example.com` for that. Applying a bundle sets cookies and storage and removes none.
+Limits: site storage is read and restored only through an open tab of that site, up to 512,000 characters. Partitioned (CHIPS) cookies are not included. A parent-domain cookie travels with each selected site it reaches, so excluding `accounts.example.com` does not keep `.example.com` cookies out of `mail.example.com`; exclude `example.com` for that. Applying a bundle sets cookies and storage and removes none. One sealed bundle may take up to 900,000 bytes as JSON; a larger site is left out and counted.
 
 ## Keys
 
@@ -28,7 +32,7 @@ The extension makes a random 256-bit sync key. The user copies it to Tank once (
 - Cipher: AES-256-GCM, random 12-byte `iv`, additional data `JSON.stringify([schema, workspaceId, origin, bundleVersion, keyId])`.
 - `digest`: `sha256:` and the hex SHA-256 of `JSON.stringify([additionalData, salt, iv, ciphertext])`.
 
-Binary fields are base64url without padding. `bundleVersion` is an integer that must grow with every new state of an origin. The extension refuses a bundle that is not newer than what it last sent or applied.
+Binary fields are base64url without padding. `bundleVersion` is an integer that must grow with every new state of an origin. The extension refuses a bundle that is not newer than what it last sent or applied in full. One that was restored only in part, that waits for an open tab, or that holds nothing Chrome can take back is not used up and can be tried again; a retry sets its cookies again.
 
 **The server can see** the origin, workspace, version, size and time of each bundle. It can't see cookies, storage, tab addresses or titles.
 
@@ -42,9 +46,9 @@ Binary fields are base64url without padding. `bundleVersion` is an integer that 
 { "targets": [{ "surface": "browser-tee", "posture": "verified" }] }
 ```
 
-`surface` is `browser-tee`, `desktop-browser`, `wasm-browser` or `cvm-local`. `posture` is `verified`, `simulated`, `unverified` or `not-confidential`. With `&include=bundles` the answer also has `bundles`, the newest sealed bundle of each origin.
+`surface` is `browser-tee`, `desktop-browser`, `wasm-browser` or `cvm-local`. `posture` is `verified`, `simulated`, `unverified` or `not-confidential`. With `&include=bundles` the answer also has `bundles`, the newest sealed bundle of each origin. The extension stops reading an answer after 64,000 bytes, or 32,000,000 with bundles, and refuses more than 1,000 bundles.
 
-`POST` stores up to 20 bundles and must answer `{ "accepted": <count> }`:
+`POST` stores up to 20 bundles, in at most 1,000,000 bytes, and must answer `{ "accepted": <count> }`:
 
 ```json
 {

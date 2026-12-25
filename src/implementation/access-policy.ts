@@ -190,8 +190,6 @@ export const getAccessState = Effect.gen(function* () {
         (item): item is string => typeof item === "string" && item.trim().length > 0,
       )
     : [];
-  const mergedKnown = Array.from(new Set([...rawKnownUrls, ...rawProtectedOrigins]));
-  const knownExecutorUrls = mergedKnown.length > 0 ? mergedKnown : undefined;
   const credentialGeneration =
     typeof storedSettings.credentialGeneration === "number" &&
     Number.isFinite(storedSettings.credentialGeneration)
@@ -212,7 +210,8 @@ export const getAccessState = Effect.gen(function* () {
       Math.min(240, Number(storedSettings.sessionMinutes) || ACCESS_DEFAULTS.sessionMinutes),
     ),
     ...(executorUrl ? { executorUrl } : {}),
-    ...(knownExecutorUrls && knownExecutorUrls.length > 0 ? { knownExecutorUrls } : {}),
+    ...(rawKnownUrls.length > 0 ? { knownExecutorUrls: rawKnownUrls } : {}),
+    ...(rawProtectedOrigins.length > 0 ? { protectedExecutorOrigins: rawProtectedOrigins } : {}),
     ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
   };
 
@@ -305,14 +304,26 @@ export interface BlockedOriginDescriptor {
   readonly loopback: boolean;
 }
 
+/** Where settings name the servers that no agent, screenshot or sync may touch. */
+export interface ProtectedOriginSettings {
+  readonly executorUrl?: string | undefined;
+  readonly knownExecutorUrls?: readonly string[] | undefined;
+  readonly protectedExecutorOrigins?: readonly string[] | undefined;
+}
+
+/** The only place that decides which servers are protected. */
+const protectedUrls = (settings: ProtectedOriginSettings): readonly string[] =>
+  [
+    settings.executorUrl ?? "",
+    ...(settings.knownExecutorUrls ?? []),
+    ...(settings.protectedExecutorOrigins ?? []),
+  ].filter(Boolean);
+
 export function blockedOriginDescriptors(
-  executorUrl: string | undefined,
-  knownExecutorUrls?: readonly string[],
+  settings: ProtectedOriginSettings,
 ): readonly BlockedOriginDescriptor[] {
   const result: BlockedOriginDescriptor[] = [];
-  const targets = [...(executorUrl ? [executorUrl] : []), ...(knownExecutorUrls ?? [])];
-  for (const target of targets) {
-    if (!target) continue;
+  for (const target of protectedUrls(settings)) {
     try {
       const parsed = new URL(target);
       const host = normalizeHostname(parsed.hostname);
@@ -331,8 +342,7 @@ export function blockedOriginDescriptors(
 
 export function isExecutorOrigin(
   urlValue: string | undefined,
-  executorUrl: string | undefined,
-  knownExecutorUrls?: readonly string[],
+  settings: ProtectedOriginSettings,
 ): boolean {
   if (!urlValue) return false;
   let candidate: URL;
@@ -341,9 +351,7 @@ export function isExecutorOrigin(
   } catch {
     return false;
   }
-  const targets = [...(executorUrl ? [executorUrl] : []), ...(knownExecutorUrls ?? [])];
-  for (const target of targets) {
-    if (!target) continue;
+  for (const target of protectedUrls(settings)) {
     try {
       const blocked = new URL(target);
       if (sameOriginOrLoopbackAlias(candidate, blocked)) return true;
@@ -433,12 +441,7 @@ export const assertToolAccess = (input: {
         urlsToCheck.length === 0 ||
         urlsToCheck.some(
           (candidate) =>
-            !isAllowedPageUrl(candidate) ||
-            isExecutorOrigin(
-              candidate,
-              state.settings.executorUrl,
-              state.settings.knownExecutorUrls,
-            ),
+            !isAllowedPageUrl(candidate) || isExecutorOrigin(candidate, state.settings),
         )
       ) {
         return yield* new BrowserAccessError({
