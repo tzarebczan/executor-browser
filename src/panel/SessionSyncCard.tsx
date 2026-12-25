@@ -56,11 +56,15 @@ export function syncStatusLine(
 
 function receiptNotice(receipt: SyncReceipt): string {
   const { direction, origins, partial, deferred, skipped, failed } = receipt;
+  const { conflicts = 0, overLimit = 0 } = receipt;
   const parts =
     direction === "push"
       ? [
           skipped > 0 && `${plural(skipped)} left out: excluded, or with nothing to sync.`,
           failed > 0 && `${plural(failed)} left out: too much data.`,
+          conflicts > 0 &&
+            `${plural(conflicts)} not replaced: another browser synced meanwhile. Sync again to send yours.`,
+          overLimit > 0 && `${plural(overLimit)} left out: Tank is full.`,
         ]
       : [
           `Brought ${plural(origins)} back into Chrome.`,
@@ -393,7 +397,8 @@ export function SessionSyncCard({
       if (Exit.isFailure(exit)) return syncFailure(exit);
       closeDrawer();
       const text = receiptNotice(exit.value);
-      return text ? { text, bad: exit.value.failed > 0 } : null;
+      const { failed, conflicts = 0, overLimit = 0 } = exit.value;
+      return text ? { text, bad: failed + conflicts + overLimit > 0 } : null;
     });
 
   const handleApply = () =>
@@ -565,7 +570,7 @@ export function SessionSyncCard({
             <dt>To</dt>
             <dd className="text-foreground">
               {labelsOf(WHERE, policy.targets)}
-              {policy.requireVerifiedHardware && " (verified hardware only)"}
+              {policy.requireVerifiedHardware && " (only if Tank is on verified hardware)"}
             </dd>
             <dt>Workspace</dt>
             <dd className="text-foreground">{workspaceName(policy.workspaceId)}</dd>
@@ -643,6 +648,10 @@ export function SessionSyncCard({
                 </Chip>
               ))}
             </div>
+            <p className="text-[11px] text-muted-foreground">
+              Tank does not enforce this list. Any browser with your sync key can open what you
+              sync.
+            </p>
             <label className="mt-1 flex items-start gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
@@ -654,7 +663,7 @@ export function SessionSyncCard({
               <span>
                 Only sync to verified hardware
                 <span className="block text-[11px] text-muted-foreground">
-                  Desktop and other ordinary machines get nothing while this is on.
+                  Nothing is sent unless your Tank says it runs on verified hardware.
                 </span>
               </span>
             </label>

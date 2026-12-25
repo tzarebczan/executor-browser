@@ -8,11 +8,11 @@ import {
   type SyncBinding,
   type SyncPolicyProblem,
   type SyncSurface,
-  type SyncTargetReport,
   type SyncWhat,
   type SyncWorkspace,
 } from "../contracts/session-sync.ts";
 import type { ExtensionSettings } from "../contracts/settings.ts";
+import type { TankPosture } from "../contracts/tank-browser-sessions.ts";
 import {
   hostAllowed,
   isAllowedPageUrl,
@@ -200,17 +200,14 @@ export function isSyncableOrigin(origin: string, settings: SyncScopeSettings): b
   return policyAllows(origin, policy);
 }
 
-/** The places a push may go to: switched on, there, and verified while the policy asks for it. */
+/**
+ * The places that the user picked, local browsers like any other. None while the policy asks for
+ * verified hardware and this Tank does not say that it has it.
+ */
 export function eligibleTargets(
   policy: SessionSyncPolicy,
-  reported: readonly SyncTargetReport[],
+  tank: Pick<TankPosture, "verifiedConfidential">,
 ): readonly SyncSurface[] {
-  const wanted = new Set<string>(
-    SYNC_TARGET_KEYS.filter((key) => policy.targets[key]).map((key) => SYNC_SURFACES[key]),
-  );
-  const fit = reported.filter(
-    ({ surface, posture }) =>
-      wanted.has(surface) && (!policy.requireVerifiedHardware || posture === "verified"),
-  );
-  return [...new Set(fit.map(({ surface }) => surface))];
+  if (policy.requireVerifiedHardware && !tank.verifiedConfidential) return [];
+  return SYNC_TARGET_KEYS.filter((key) => policy.targets[key]).map((key) => SYNC_SURFACES[key]);
 }

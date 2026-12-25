@@ -211,7 +211,7 @@ describe("settings-store", () => {
   );
 
   it.effect(
-    "session sync is on by default, with sensitive sites excluded and hardware checked",
+    "session sync is on by default, with sensitive sites excluded and local browsers allowed",
     () =>
       Effect.gen(function* () {
         const svc = yield* SettingsStore;
@@ -220,7 +220,7 @@ describe("settings-store", () => {
           enabled: true,
           what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
           targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
-          requireVerifiedHardware: true,
+          requireVerifiedHardware: false,
           workspaceId: "default",
         });
         expect(sessionSync.excludedDomains).toEqual(

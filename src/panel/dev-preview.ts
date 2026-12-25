@@ -527,15 +527,12 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               const { sessionSync } = state.settings;
               const allowed = origins.filter((origin) => policyAllows(origin, sessionSync));
               if (allowed.length === 0) return refuse("None of these sites may be synced.");
-              const targets = eligibleTargets(sessionSync, [
-                { surface: "browser-tee", posture: "verified" },
-                { surface: "desktop-browser", posture: "not-confidential" },
-              ]);
+              const targets = eligibleTargets(sessionSync, { verifiedConfidential: false });
               if (targets.length === 0) {
                 return refuse(
                   sessionSync.requireVerifiedHardware
-                    ? "No selected place runs on verified hardware right now, so nothing was sent."
-                    : "None of the selected places is available right now, so nothing was sent.",
+                    ? "This Tank does not run on verified hardware, so nothing was sent."
+                    : "No place is selected under Sync controls, so nothing was sent.",
                 );
               }
               sealedWith = syncKey;

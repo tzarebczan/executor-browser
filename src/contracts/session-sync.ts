@@ -1,8 +1,6 @@
 import { Schema } from "effect";
 
 export const SESSION_BUNDLE_SCHEMA = "tank/session-bundle/v1";
-export const SESSION_PUSH_SCHEMA = "tank/session-push/v1";
-export const SESSION_SYNC_PATH = "/api/browser-bridge/session-sync";
 export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
 export const SYNC_LEDGER_KEY = "sessionSyncLedger";
 /** One receipt per workspace. */
@@ -58,6 +56,7 @@ export const SessionSyncPolicy = Schema.Struct({
   enabled: Schema.Boolean,
   what: SyncWhat,
   targets: SyncTargets,
+  /** Send only to a Tank that says it runs on verified confidential hardware. */
   requireVerifiedHardware: Schema.Boolean,
   /** Empty while `problem` is set. */
   workspaceId: Schema.String,
@@ -150,7 +149,8 @@ export const SESSION_SYNC_DEFAULTS: SessionSyncPolicy = Object.freeze({
   enabled: true,
   what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
   targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
-  requireVerifiedHardware: true,
+  // The user's own browsers count as much as a Browser-TEE, so nothing asks for one by default.
+  requireVerifiedHardware: false,
   workspaceId: "default",
   workspaces: [
     { id: "default", allowedDomains: [] },
@@ -212,12 +212,6 @@ export const SealedSessionBundle = Schema.Struct({
 });
 export type SealedSessionBundle = typeof SealedSessionBundle.Type;
 
-export const SyncTargetReport = Schema.Struct({
-  surface: SyncSurface,
-  posture: Schema.Literals(["verified", "simulated", "unverified", "not-confidential"]),
-});
-export type SyncTargetReport = typeof SyncTargetReport.Type;
-
 /** Counts and digests only: no site names, no values. */
 export const SyncReceipt = Schema.Struct({
   direction: Schema.Literals(["push", "apply"]),
@@ -232,6 +226,10 @@ export const SyncReceipt = Schema.Struct({
   skipped: Schema.Number,
   /** Could not be opened or restored, or too large to send. */
   failed: Schema.Number,
+  /** Not sent, because another browser changed them in Tank meanwhile. */
+  conflicts: Schema.optionalKey(Schema.Number),
+  /** Not sent, because Tank or the workspace is full. */
+  overLimit: Schema.optionalKey(Schema.Number),
   digest: Schema.String,
   at: Schema.Number,
   targets: Schema.Array(SyncSurface),
@@ -260,6 +258,11 @@ export const SyncErrorCode = Schema.Literals([
   "paused",
   "excluded",
   "not_connected",
+  "unreachable",
+  "forbidden",
+  "conflict",
+  "not_found",
+  "limit",
   "unsupported",
   "no_target",
   "wrong_key",

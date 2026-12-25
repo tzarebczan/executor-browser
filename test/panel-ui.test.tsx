@@ -1076,7 +1076,7 @@ describe("panel UI", () => {
     expect(github.getAttribute("aria-pressed")).toBe("false");
     expect(isDisabled("Sync 0 sites")).toBe(true);
     const summary = screen.getByLabelText("What will be sent").textContent;
-    expect(summary).toContain("Browser-TEE, Desktop, This browser (verified hardware only)");
+    expect(summary).toContain("ToBrowser-TEE, Desktop, This browserWorkspace");
     expect(summary).toContain("Default");
     expect(summary).toContain("Cookies & sign-ins, Open tabs, Site storage");
 
@@ -1181,7 +1181,7 @@ describe("panel UI", () => {
     expect((await screen.findByRole("alert")).textContent).toBe(
       "Not saved. Chrome could not save that setting.",
     );
-    expect(policy().requireVerifiedHardware).toBe(true);
+    expect(policy().requireVerifiedHardware).toBe(false);
   });
 
   test("each request says which server, sign-in, workspace and policy it was made for", async () => {

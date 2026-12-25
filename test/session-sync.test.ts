@@ -33,7 +33,8 @@ import {
 import { receiptOf } from "../src/implementation/session-sync-receipt.ts";
 import { SessionSync, SessionSyncLive } from "../src/implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
-import { makeFetchLayer, makeMemoryStorageLayer } from "./helpers.ts";
+import { makeFetchLayer, makeMemoryStorageLayer, makeRuntimeLayer } from "./helpers.ts";
+import { FakeTank, fingerprintOf } from "./tank-fake.ts";
 
 const SECRETS = ["gh-cookie-secret-1", "local-token-secret-2", "session-secret-3"] as const;
 const SERVER = "https://tank.example";
@@ -58,8 +59,7 @@ const world = {
   cookiesSet: [] as chrome.cookies.SetDetails[],
   tabs: [] as Array<{ id: number; url: string; title: string; incognito?: boolean }>,
   pages: new Map<string, { local: Map<string, string>; session: Map<string, string> }>(),
-  targets: [{ surface: "browser-tee", posture: "verified" }] as unknown[],
-  kept: [] as SealedSessionBundle[],
+  tank: new FakeTank(),
   requests: [] as Array<{ method: string; url: string; body: string }>,
   status: 200,
   onRequest: null as (() => void) | null,
@@ -68,8 +68,8 @@ const world = {
   refusedCookies: new Set<string>(),
   /** Replaces the server's answer to a GET. */
   answer: null as (() => Response) | null,
-  /** Replaces the server's answer to a POST. */
-  pushAnswer: null as unknown,
+  /** Replaces the server's answer to a PUT. */
+  putAnswer: null as (() => Response) | null,
   onCookieSet: null as (() => void) | null,
   onTabs: null as (() => void) | null,
   /** Storage reads of these names fail. */
@@ -184,21 +184,20 @@ function run<A>(
     world.onRequest?.();
     if (world.status !== 200) return new Response("{}", { status: world.status });
     if (method === "GET" && world.answer) return world.answer();
-    if (method === "GET") {
-      return Response.json({
-        targets: world.targets,
-        ...(url.includes("include=bundles") ? { bundles: world.kept } : {}),
-      });
-    }
-    const { bundles } = JSON.parse(body) as { bundles: SealedSessionBundle[] };
-    if (world.pushAnswer !== null) return Response.json(world.pushAnswer);
-    world.kept.push(...bundles);
-    return Response.json({ accepted: bundles.length });
+    if (method === "PUT" && world.putAnswer) return world.putAnswer();
+    const { status, body: answer } = world.tank.handle({
+      method,
+      url: url.slice(SERVER.length),
+      headers: init?.headers as Record<string, string>,
+      body,
+    });
+    return Response.json(answer, { status });
   });
   const layer = SessionSyncLive.pipe(
     Layer.provideMerge(channel),
     Layer.provideMerge(settings),
     Layer.provideMerge(fetch),
+    Layer.provideMerge(makeRuntimeLayer()),
   );
   return Effect.runPromise(SessionSync.pipe(Effect.flatMap(use), Effect.provide(layer)));
 }
@@ -290,8 +289,7 @@ beforeEach(() => {
         },
       ],
     ]),
-    targets: [{ surface: "browser-tee", posture: "verified" }],
-    kept: [],
+    tank: new FakeTank({ token: "key" }),
     requests: [],
     status: 200,
     onRequest: null,
@@ -299,7 +297,7 @@ beforeEach(() => {
     cookieAccess: true,
     refusedCookies: new Set(),
     answer: null,
-    pushAnswer: null,
+    putAnswer: null,
     onCookieSet: null,
     onTabs: null,
     unreadable: new Set(),
@@ -408,30 +406,29 @@ describe("policy", () => {
     expect(isSyncableOrigin("https://github.com", scope({ workspaces }))).toBe(true);
   });
 
-  test("everything goes only to verified hardware until the user says otherwise", () => {
-    const reported = [
-      { surface: "browser-tee", posture: "simulated" },
-      { surface: "desktop-browser", posture: "not-confidential" },
-      { surface: "cvm-local", posture: "verified" },
-    ] as const;
-    expect(eligibleTargets(SESSION_SYNC_DEFAULTS, reported)).toEqual([]);
-    expect(
-      eligibleTargets({ ...SESSION_SYNC_DEFAULTS, requireVerifiedHardware: false }, reported),
-    ).toEqual(["browser-tee", "desktop-browser"]);
-    for (let bits = 0; bits < 16; bits += 1) {
-      const what = {
-        cookiesAndAuth: (bits & 1) > 0,
-        siteStorage: (bits & 2) > 0,
-        openTabs: (bits & 4) > 0,
-        indexedDb: (bits & 8) > 0,
-      };
-      expect(eligibleTargets({ ...SESSION_SYNC_DEFAULTS, what }, reported)).toEqual([]);
-    }
+  test("local browsers count like a Browser-TEE until the user asks for verified hardware", () => {
+    const simulated = { verifiedConfidential: false };
+    expect(SESSION_SYNC_DEFAULTS.requireVerifiedHardware).toBe(false);
+    expect(eligibleTargets(SESSION_SYNC_DEFAULTS, simulated)).toEqual([
+      "browser-tee",
+      "desktop-browser",
+      "wasm-browser",
+    ]);
+    const strict = { ...SESSION_SYNC_DEFAULTS, requireVerifiedHardware: true };
+    expect(eligibleTargets(strict, simulated)).toEqual([]);
+    expect(eligibleTargets(strict, { verifiedConfidential: true })).toHaveLength(3);
+    const none = { browserTee: false, desktop: false, wasmBrowser: false, homeCvm: false };
+    expect(eligibleTargets({ ...SESSION_SYNC_DEFAULTS, targets: none }, simulated)).toEqual([]);
   });
 
   test("a stored policy that can't be read switches sync off, and never widens it", () => {
     const work = { id: "work", allowedDomains: ["corp.test"] };
-    const good = { ...SESSION_SYNC_DEFAULTS, workspaces: [work], workspaceId: "work" };
+    const good = {
+      ...SESSION_SYNC_DEFAULTS,
+      requireVerifiedHardware: true,
+      workspaces: [work],
+      workspaceId: "work",
+    };
     expect(normalizeSessionSyncPolicy(undefined)).toEqual(SESSION_SYNC_DEFAULTS);
     expect(normalizeSessionSyncPolicy(good)).toEqual(good);
 
@@ -490,11 +487,15 @@ describe("pull into Tank", () => {
 
   test("sends only sealed data, and nothing secret reaches the receipt, storage log or settings", async () => {
     const receipt = await run((sync) => push(sync, ["https://github.com"]));
-    expect(receipt).toMatchObject({ direction: "push", origins: 1, targets: ["browser-tee"] });
+    expect(receipt).toMatchObject({
+      direction: "push",
+      origins: 1,
+      targets: ["browser-tee", "desktop-browser", "wasm-browser"],
+    });
     expect(receipt.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
 
     const key = world.store.sessionSyncKey as string;
-    const opened = await openSessionBundle(key, world.kept[0]!, "default");
+    const opened = await openSessionBundle(key, world.tank.sealed()[0]!, "default");
     expect(opened.cookies[0]?.value).toBe(SECRETS[0]);
     expect(opened.localStorage).toEqual({ token: SECRETS[1] });
     expect(opened.sessionStorage).toEqual({ draft: SECRETS[2] });
@@ -521,19 +522,121 @@ describe("pull into Tank", () => {
       push(sync, ["https://github.com", "https://secure.chase.com"]),
     );
     expect(receipt).toMatchObject({ origins: 1, skipped: 1 });
-    expect(world.kept.map(({ origin }) => origin)).toEqual(["https://github.com"]);
+    expect(world.tank.sealed().map(({ origin }) => origin)).toEqual(["https://github.com"]);
   });
 
-  test("reads no cookie when no target is on verified hardware", async () => {
-    world.targets = [{ surface: "browser-tee", posture: "simulated" }];
+  test("asked for verified hardware, it reads no cookie for a Tank that has none", async () => {
+    setPolicy({ requireVerifiedHardware: true });
     const error = await failure(run((sync) => push(sync, ["https://github.com"])));
     expect(error.code).toBe("no_target");
     expect(world.reads).toBe(0);
-    expect(world.kept).toEqual([]);
+    expect(world.tank.sealed()).toEqual([]);
 
-    setPolicy({ requireVerifiedHardware: false });
+    world.tank.posture = {
+      simulated: false,
+      confidentialVm: true,
+      verified: true,
+      verifiedConfidential: true,
+    };
     await run((sync) => push(sync, ["https://github.com"]));
-    expect(world.kept).toHaveLength(1);
+    expect(world.tank.sealed()).toHaveLength(1);
+  });
+
+  test("by default a simulated Tank and local browsers get sessions", async () => {
+    await run((sync) => push(sync, ["https://github.com"]));
+    expect(world.tank.sealed()).toHaveLength(1);
+  });
+
+  test("puts one envelope for each site, exactly as Tank's X69 has it", async () => {
+    await run((sync) => push(sync, ["https://github.com", "https://news.example"]));
+    const [list, ...puts] = world.requests;
+    expect(list).toMatchObject({
+      method: "GET",
+      url: `${SERVER}/v1/computer/browser-sessions?workspaceId=default`,
+    });
+    expect(puts.map(({ method, url }) => `${method} ${url}`)).toEqual(
+      Array.from({ length: 2 }, () => `PUT ${SERVER}/v1/computer/browser-sessions`),
+    );
+    const key = world.store.sessionSyncKey as string;
+    const body = JSON.parse(puts[0]!.body) as Record<string, unknown>;
+    expect(body).toEqual({
+      envelope: {
+        v: 1,
+        workspaceId: "default",
+        origin: "https://github.com",
+        alg: "AES-256-GCM",
+        kdf: "HKDF-SHA-256",
+        saltB64: expect.stringMatching(/^[\w-]{22}$/),
+        ivB64: expect.stringMatching(/^[\w-]{16}$/),
+        ciphertextB64: expect.stringMatching(/^[\w-]+$/),
+        bundleVersion: expect.any(Number),
+        keyId: await syncKeyId(key),
+        digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      },
+      keyFingerprint: fingerprintOf(key),
+      sourceDevice: "Chrome",
+      hardwarePosture: "local",
+      expectedVersion: 0,
+    });
+    await run((sync) => push(sync, ["https://github.com"]));
+    expect(JSON.parse(world.requests.at(-1)!.body)).toMatchObject({ expectedVersion: 1 });
+    expect(world.tank.records().map(({ version }) => version)).toEqual([2, 1]);
+  });
+
+  test("never writes over what another browser stored meanwhile, and says so", async () => {
+    const both = ["https://github.com", "https://news.example"];
+    await run((sync) => push(sync, both));
+    const race = () => {
+      // Right after the list, before the first PUT.
+      world.onRequest = () => {
+        if (world.requests.at(-1)?.method === "PUT") world.tank.bump("default", both[0]!);
+      };
+    };
+    race();
+    const theirs = world.tank.sealed()[0];
+    expect(await run((sync) => push(sync, both))).toMatchObject({
+      origins: 1,
+      conflicts: 1,
+      failed: 0,
+      skipped: 0,
+    });
+    expect(world.tank.sealed()[0]).toEqual(theirs);
+    race();
+    expect((await failure(run((sync) => push(sync, [both[0]!])))).code).toBe("conflict");
+
+    world.onRequest = null;
+    expect(await run((sync) => push(sync, both))).toMatchObject({ origins: 2 });
+    expect(world.tank.sealed()[0]).not.toEqual(theirs);
+  });
+
+  test("a full Tank and a failure halfway leave a receipt of what was sent", async () => {
+    const both = ["https://github.com", "https://news.example"];
+    world.tank.perWorkspace = 1;
+    expect(await run((sync) => push(sync, both))).toMatchObject({ origins: 1, overLimit: 1 });
+    expect((await failure(run((sync) => push(sync, [both[1]!])))).code).toBe("limit");
+
+    let puts = 0;
+    world.onRequest = () => {
+      if (world.requests.at(-1)?.method === "PUT" && (puts += 1) === 2) world.status = 503;
+    };
+    const error = await failure(run((sync) => push(sync, both)));
+    expect(error).toMatchObject({ code: "failed" });
+    expect(error.message).toContain("Sent before that: 1 of 2.");
+    expect((await run((sync) => sync.receipts())).default).toMatchObject({ origins: 1, failed: 1 });
+  });
+
+  test("leaves out a cookie of a public suffix, and seals the others", async () => {
+    world.tabs = [];
+    world.cookies = [
+      cookie({ name: "session", domain: "shop.co.uk" }),
+      cookie({ name: "session", domain: ".co.uk", value: "supercookie" }),
+    ];
+    const { sites } = await run((sync) => discover(sync));
+    expect(sites.map(({ host }) => host)).toEqual(["shop.co.uk"]);
+    await run((sync) => push(sync, ["https://shop.co.uk"]));
+    const key = world.store.sessionSyncKey as string;
+    const opened = await openSessionBundle(key, world.tank.sealed()[0]!, "default");
+    expect(opened.cookies.map(({ domain }) => domain)).toEqual(["shop.co.uk"]);
   });
 
   test("leaves out what is switched off", async () => {
@@ -544,7 +647,7 @@ describe("pull into Tank", () => {
     expect(world.reads).toBe(0);
     const opened = await openSessionBundle(
       world.store.sessionSyncKey as string,
-      world.kept[0]!,
+      world.tank.sealed()[0]!,
       "default",
     );
     expect(opened).toMatchObject({ cookies: [], localStorage: {}, sessionStorage: {} });
@@ -565,11 +668,11 @@ describe("pull into Tank", () => {
 
     setPolicy({ enabled: false });
     for (const attempt of [
-      run((sync) => push(sync, ["https://github.com"])),
-      run((sync) => apply(sync)),
-      run((sync) => discover(sync)),
+      failure(run((sync) => push(sync, ["https://github.com"]))),
+      failure(run((sync) => apply(sync))),
+      failure(run((sync) => discover(sync))),
     ]) {
-      expect((await failure(attempt)).code).toBe("paused");
+      expect((await attempt).code).toBe("paused");
     }
   });
 
@@ -612,11 +715,11 @@ describe("pull into Tank", () => {
     ]) {
       world.store.settings = { ...before, ...change };
       for (const attempt of [
-        run((sync) => sync.discoverSites(reviewed)),
-        run((sync) => sync.pushSessions(reviewed, ["https://github.com"])),
-        run((sync) => sync.applySessions(reviewed)),
+        failure(run((sync) => sync.discoverSites(reviewed))),
+        failure(run((sync) => sync.pushSessions(reviewed, ["https://github.com"]))),
+        failure(run((sync) => sync.applySessions(reviewed))),
       ]) {
-        expect((await failure(attempt)).code, JSON.stringify(change)).toBe("changed");
+        expect((await attempt).code, JSON.stringify(change)).toBe("changed");
       }
     }
     expect(world.reads).toBe(0);
@@ -636,23 +739,19 @@ describe("pull into Tank", () => {
     expect((await failure(run((sync) => sync.discoverSites(reviewed)))).code).toBe("changed");
   });
 
-  test("an answer without what was asked for is an error, not an empty answer", async () => {
+  test("an answer that is not Tank's is an error, not an empty answer", async () => {
     const send = () => run((sync) => push(sync, ["https://github.com"]));
-    for (const body of [null, [], "ok", {}, { targets: {} }, { targets: [{ surface: 1 }] }]) {
+    for (const body of [null, [], "ok", {}, { bundles: [] }, { accepted: 1 }]) {
       world.answer = () => Response.json(body);
       expect((await failure(send())).code, JSON.stringify(body)).toBe("invalid_response");
     }
     world.answer = () => new Response("<html>");
     expect((await failure(send())).code).toBe("invalid_response");
     expect(world.reads).toBe(0);
-    world.answer = () => Response.json({ targets: [] });
-    expect((await failure(send())).code).toBe("no_target");
 
     world.answer = null;
-    world.pushAnswer = {};
+    world.putAnswer = () => Response.json({ accepted: 1 });
     expect((await failure(send())).code).toBe("invalid_response");
-    world.pushAnswer = { accepted: 0 };
-    expect((await failure(send())).code).toBe("failed");
     expect(world.store.sessionSyncLedger).toBeUndefined();
   });
 
@@ -670,21 +769,21 @@ describe("pull into Tank", () => {
       ),
     );
     const keyId = await syncKeyId(before);
-    expect(world.kept.map((bundle) => bundle.keyId)).toEqual([keyId, keyId]);
+    expect(world.tank.sealed().map((bundle) => bundle.keyId)).toEqual([keyId, keyId]);
     expect(world.store.sessionSyncKey).toBe(after);
   });
 
   test("without Chrome's cookie permission it says so, and works with cookies switched off", async () => {
     world.cookieAccess = false;
     for (const attempt of [
-      run((sync) => discover(sync)),
-      run((sync) => push(sync, ["https://github.com"])),
-      run((sync) => apply(sync)),
+      failure(run((sync) => discover(sync))),
+      failure(run((sync) => push(sync, ["https://github.com"]))),
+      failure(run((sync) => apply(sync))),
     ]) {
-      expect((await failure(attempt)).code).toBe("no_cookie_access");
+      expect((await attempt).code).toBe("no_cookie_access");
     }
     expect(world.reads).toBe(0);
-    expect(world.kept).toEqual([]);
+    expect(world.tank.sealed()).toEqual([]);
 
     setPolicy({ what: { ...SESSION_SYNC_DEFAULTS.what, cookiesAndAuth: false } });
     const { sites } = await run((sync) => discover(sync));
@@ -705,53 +804,29 @@ describe("pull into Tank", () => {
     fillPage(20, "https://big.example", 400_000, "\u20ac");
     const alone = await failure(run((sync) => push(sync, ["https://big.example"])));
     expect(alone.code).toBe("too_large");
-    expect(world.kept).toEqual([]);
+    expect(world.tank.sealed()).toEqual([]);
     const receipt = await run((sync) => push(sync, ["https://big.example", "https://github.com"]));
     expect(receipt).toMatchObject({ origins: 1, skipped: 0, failed: 1 });
-    expect(world.kept.map(({ origin }) => origin)).toEqual(["https://github.com"]);
+    expect(world.tank.sealed().map(({ origin }) => origin)).toEqual(["https://github.com"]);
   });
 
-  test("keeps every whole request under the limit, headers included", async () => {
-    const origins = Array.from({ length: 5 }, (_, at) => `https://s${at}.example`);
-    for (const [at, origin] of origins.entries()) fillPage(30 + at, origin, 370_000);
-    expect(await run((sync) => push(sync, origins))).toMatchObject({ origins: 5, failed: 0 });
-    const posts = world.requests.filter(({ method }) => method === "POST");
-    expect(posts.length).toBeGreaterThan(1);
-    for (const { body } of posts) {
-      expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(1_000_000);
-    }
-  });
-
-  test("sends a bundle of exactly the most bytes, and not one more", async () => {
-    const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+  test("sends a ciphertext of exactly 512 KiB, and not one byte more", async () => {
     const origin = "https://exact.example";
     setPolicy({ what: { ...SESSION_SYNC_DEFAULTS.what, openTabs: false } });
-    // Two bytes for most characters, so that the page stays under its own limit.
-    const fill = (size: number) => {
-      const wide = 300_000;
-      world.pages.set(origin, {
-        local: new Map([["blob", "\u00e9".repeat(wide) + "x".repeat(size - 2 * wide)]]),
-        session: new Map(),
-      });
-    };
-    const sizeFor = async (size: number) => {
-      fill(size);
-      world.kept = [];
-      await run((sync) => push(sync, [origin]));
-      return bytes(world.kept[0]);
-    };
     world.tabs = [{ id: 40, url: `${origin}/`, title: "" }];
-    const base = await sizeFor(670_000);
-    let size = 670_000 + Math.floor(((900_000 - base) * 3) / 4) - 4;
-    // Base64 takes 4 characters for 3 bytes, so one more byte adds one or two.
-    let reached = await sizeFor(size);
-    while (reached < 899_999) reached = await sizeFor((size += 1));
-    if (reached === 899_999) reached = await sizeFor((size += 1));
-    if (reached !== 900_000) throw new Error(`the test can't reach the limit: ${reached}`);
-    expect(world.kept).toHaveLength(1);
-
-    fill(size + 1);
-    expect((await failure(run((sync) => push(sync, [origin])))).code).toBe("too_large");
+    // Two bytes for each of the first characters, so that the page stays under its own limit.
+    const wide = 100_000;
+    const send = (size: number) => {
+      const text = "\u00e9".repeat(wide) + "x".repeat(size - 2 * wide);
+      world.pages.set(origin, { local: new Map([["blob", text]]), session: new Map() });
+      return run((sync) => push(sync, [origin]));
+    };
+    await send(400_000);
+    const exact = 400_000 + 512 * 1024 - world.tank.records()[0]!.byteLength;
+    await send(exact);
+    expect(world.tank.records()[0]!.byteLength).toBe(512 * 1024);
+    expect((await failure(send(exact + 1))).code).toBe("too_large");
+    expect(world.tank.records()[0]!.version).toBe(2);
   });
 
   test("a receipt is not written over those that can't be read just then", async () => {
@@ -801,6 +876,8 @@ describe("pull into Tank", () => {
 });
 
 describe("apply from Tank", () => {
+  /** What Tank has now, one bundle for each site. */
+  const keep = (...bundles: readonly SealedSessionBundle[]) => world.tank.keep(bundles);
   const VERSION = Date.now() + 60_000;
   const sealed = async (bundle: SessionBundle, version = VERSION) => {
     const key = await run((sync) => sync.getSyncKey());
@@ -811,7 +888,7 @@ describe("apply from Tank", () => {
     const bundle = await sealed(
       bundleFor("https://github.com", { localStorage: { theme: "dark" } }),
     );
-    world.kept = [bundle];
+    keep(bundle);
     const receipt = await run((sync) => apply(sync));
     expect(receipt).toMatchObject({ direction: "apply", origins: 1, skipped: 0 });
     expect(world.cookiesSet).toEqual([
@@ -872,10 +949,10 @@ describe("apply from Tank", () => {
   test("storage of a site is one unit: a change stops the next site, not the rest of this one", async () => {
     const stored = { ...bare, localStorage: { a: "1", b: "2" }, sessionStorage: { c: "3" } };
     world.tabs.push({ id: 9, url: "https://later.example/", title: "Later" });
-    world.kept = [
+    keep(
       await sealed(bundleFor("https://github.com", stored)),
       await sealed(bundleFor("https://later.example", stored)),
-    ];
+    );
     const local = new Map<string, string>();
     const session = new Map<string, string>();
     const set = local.set.bind(local);
@@ -893,9 +970,7 @@ describe("apply from Tank", () => {
   });
 
   test("storage without an open tab waits, and is applied once the tab is there", async () => {
-    world.kept = [
-      await sealed(bundleFor("https://later.example", { ...bare, localStorage: { a: "1" } })),
-    ];
+    keep(await sealed(bundleFor("https://later.example", { ...bare, localStorage: { a: "1" } })));
     const error = await failure(run((sync) => apply(sync)));
     expect(error.code).toBe("deferred");
     expect(error.message).toContain("1 waiting for an open tab");
@@ -910,7 +985,7 @@ describe("apply from Tank", () => {
 
   test("a session restored in part is offered again until all of it is back", async () => {
     const bundle = bundleFor("https://github.com");
-    world.kept = [await sealed({ ...bundle, cookies: [...bundle.cookies, second] })];
+    keep(await sealed({ ...bundle, cookies: [...bundle.cookies, second] }));
     world.refusedCookies.add("second");
     expect(await run((sync) => apply(sync))).toMatchObject({ origins: 0, partial: 1 });
     expect(world.store.sessionSyncLedger).toBeUndefined();
@@ -942,7 +1017,7 @@ describe("apply from Tank", () => {
     );
     const applied = await run((sync) => sync.applySealedSessionBundle(tabsOnly));
     expect(applied.outcome).toBe("unsupported");
-    world.kept = [tabsOnly];
+    keep(tabsOnly);
     expect((await failure(run((sync) => apply(sync)))).code).toBe("nothing_to_restore");
     expect(world.store.sessionSyncLedger).toBeUndefined();
   });
@@ -952,9 +1027,7 @@ describe("apply from Tank", () => {
       openTabs: [{ url: "https://github.com/", title: "" }],
       indexedDb: [{ name: "db", version: 1 }],
     };
-    world.kept = [
-      await sealed(bundleFor("https://github.com", { ...extras, localStorage: { a: "1" } })),
-    ];
+    keep(await sealed(bundleFor("https://github.com", { ...extras, localStorage: { a: "1" } })));
     const what = { cookiesAndAuth: true, siteStorage: true, openTabs: false, indexedDb: false };
     for (const wanted of [{ openTabs: true }, { indexedDb: true }]) {
       setPolicy({ what: { ...what, ...wanted } });
@@ -972,10 +1045,10 @@ describe("apply from Tank", () => {
   test("stops before the next cookie or storage write once the user changes anything", async () => {
     const bundle = bundleFor("https://github.com", { localStorage: { theme: "dark" } });
     const third = { ...second, name: "third" };
-    world.kept = [
+    keep(
       await sealed({ ...bundle, cookies: [...bundle.cookies, second, third] }),
       await sealed(bundleFor("https://news.example", { ...bare, localStorage: { a: "1" } })),
-    ];
+    );
     const before = world.store.settings as Record<string, unknown>;
     const changes: ReadonlyArray<readonly [() => void, string]> = [
       [() => setPolicy({ enabled: false }), "paused"],
@@ -1016,29 +1089,30 @@ describe("apply from Tank", () => {
     expect((await failure(run((sync) => sync.applySealedSessionBundle(undefined)))).code).toBe(
       "invalid_bundle",
     );
-    world.kept = [{ ...good, note: "x".repeat(900_001 - size) } as never];
-    expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
     expect(world.cookiesSet).toEqual([]);
     expect(await attempt("x".repeat(900_000 - size))).toMatchObject({ outcome: "applied" });
   });
 
   test("tells a malformed answer from an empty one", async () => {
-    for (const body of [null, [], {}, { bundles: null }, { bundles: { 0: "x" } }]) {
+    for (const body of [null, [], {}, { bundles: [] }, { bundles: { 0: "x" } }]) {
       world.answer = () => Response.json(body);
       expect((await failure(run((sync) => apply(sync)))).code, JSON.stringify(body)).toBe(
         "invalid_response",
       );
     }
-    world.answer = () => Response.json({ bundles: [] });
+    world.answer = null;
     expect((await failure(run((sync) => apply(sync)))).code).toBe("stale");
   });
 
   test("names what went wrong, and says stale only when all is up to date", async () => {
     const github = await sealed(bundleFor("https://github.com"));
-    const code = async (...bundles: unknown[]) => {
-      world.kept = bundles as SealedSessionBundle[];
+    const code = async (...bundles: SealedSessionBundle[]) => {
+      keep(...bundles);
       return (await failure(run((sync) => apply(sync)))).code;
     };
+    const news = await sealed(bundleFor("https://news.example"));
+    const unknown = { ...news, keyId: undefined, bundleVersion: undefined, digest: undefined };
+    const bank = await sealed(bundleFor("https://www.chase.com"));
     world.refusedCookies.add("user_session");
     expect(await code(github)).toBe("cookie_failed");
     world.refusedCookies.clear();
@@ -1053,28 +1127,73 @@ describe("apply from Tank", () => {
     expect(await code(stored)).toBe("storage_failed");
     (chrome.scripting as { executeScript: unknown }).executeScript = execute;
 
-    world.kept = [github];
+    keep(github);
     await run((sync) => apply(sync));
     expect(await code()).toBe("stale");
     expect(await code(github)).toBe("stale");
-    expect(await code(github, { nonsense: true })).toBe("invalid_bundle");
-    expect(await code(github, await sealed(bundleFor("https://www.chase.com")))).toBe("excluded");
-    expect(await code(github, { ...github, iv: "AAAA" })).toBe("tampered");
+    // Tank takes an envelope without the fields of a seal, and nobody can open it.
+    expect(await code(github, unknown as never)).toBe("invalid_bundle");
+    world.requests = [];
+    expect(await code(github, bank)).toBe("excluded");
+    // The bank's bundle was not even fetched.
+    expect(world.requests).toHaveLength(2);
+    expect(await code(github, { ...news, digest: `sha256:${"0".repeat(64)}` })).toBe("tampered");
 
-    world.kept = [
+    keep(
       await sealed(bundleFor("https://github.com"), VERSION + 1),
-      github,
-      await sealed(bundleFor("https://www.chase.com")),
-      { nonsense: true } as never,
+      bank,
+      unknown as never,
       await sealed(bundleFor("https://later.example", { ...bare, localStorage: { a: "1" } })),
-    ];
+    );
     expect(await run((sync) => apply(sync))).toMatchObject({
       origins: 1,
       partial: 0,
       deferred: 1,
-      skipped: 2,
+      skipped: 1,
       failed: 1,
     });
+  });
+
+  test("a bundle of another key is known by its fingerprint, and not fetched", async () => {
+    const other = createSyncKey();
+    keep(await sealSessionBundle(other, bundleFor("https://github.com"), VERSION));
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("wrong_key");
+    world.tank.fingerprint = fingerprintOf(other);
+    keep(await sealSessionBundle(other, bundleFor("https://github.com"), VERSION));
+    world.requests = [];
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("wrong_key");
+    expect(world.requests).toHaveLength(1);
+    expect(world.cookiesSet).toEqual([]);
+  });
+
+  test("a bundle deleted meanwhile is passed over, and a lost connection ends it", async () => {
+    keep(
+      await sealed(bundleFor("https://github.com")),
+      await sealed(bundleFor("https://news.example", { ...bare, localStorage: { a: "1" } })),
+    );
+    const [first] = world.tank.records();
+    world.onRequest = () => {
+      if (world.requests.length === 2) world.tank.drop(first!.id);
+    };
+    expect(await run((sync) => apply(sync))).toMatchObject({ origins: 1, skipped: 1 });
+
+    keep(await sealed(bundleFor("https://github.com")));
+    world.requests = [];
+    world.onRequest = () => {
+      if (world.requests.length > 1) throw new Error(`socket ${SECRETS[0]}`);
+    };
+    const error = await failure(run((sync) => apply(sync)));
+    expect(error.code).toBe("unreachable");
+    expect(JSON.stringify(error)).not.toContain(SECRETS[0]);
+  });
+
+  test("the user may withdraw while a bundle is fetched", async () => {
+    keep(await sealed(bundleFor("https://github.com")));
+    world.onRequest = () => {
+      if (world.requests.length === 2) setPolicy({ enabled: false });
+    };
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("paused");
+    expect(world.cookiesSet).toEqual([]);
   });
 
   test("stops reading an answer that is too large, with or without a stated length", async () => {
@@ -1104,8 +1223,6 @@ describe("apply from Tank", () => {
     expect(pulled).toBeLessThan(5);
 
     world.answer = () => new Response("{}", { headers: { "content-length": "99000000" } });
-    expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
-    world.answer = () => Response.json({ bundles: Array.from({ length: 1_001 }, () => ({})) });
     expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
     expect(world.cookiesSet).toEqual([]);
   });
