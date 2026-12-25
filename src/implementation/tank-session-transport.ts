@@ -35,7 +35,10 @@ export interface TankSessionTransport {
   /** Newest first, without the envelopes. */
   readonly list: (filter?: TankSessionListFilter) => Answer<TankSessionListAnswer>;
   readonly get: (id: string) => Answer<TankSessionGetAnswer>;
-  /** Fails with `conflict` when `expectedVersion` is not the stored one. Nothing is changed then. */
+  /**
+   * Fails with `conflict` when `expectedVersion` is not the stored one. Nothing is changed then. A record
+   * that was deleted and stored anew counts from 1 again, so its version can match by chance.
+   */
   readonly put: (input: TankSessionPut) => Answer<TankSessionPutAnswer>;
   readonly remove: (id: string) => Answer<TankSessionRemoveAnswer>;
   readonly clear: (filter: TankSessionClearFilter) => Answer<TankSessionClearAnswer>;
@@ -112,6 +115,12 @@ const parseJson = (text: string): unknown => {
 const codeOf = (body: unknown): unknown =>
   body !== null && typeof body === "object" && "code" in body ? body.code : undefined;
 
+/**
+ * With these the server says that it did not do what was asked, whatever the body adds. A 5xx is not
+ * among them: a proxy may send one after Tank has stored a bundle.
+ */
+const REFUSED: ReadonlySet<number> = new Set([400, 401, 403, 404, 405, 409, 413, 415, 422, 429]);
+
 /** By the status and, where one status has two meanings, by Tank's own code. */
 function refusalOf(status: number, code: unknown): SessionSyncError {
   if (code === "browser_sessions.version_conflict" && status === 409) {
@@ -168,6 +177,10 @@ export function makeTankSessionTransport(
     about: (answer: A) => boolean,
   ): Answer<A> => {
     const controller = new AbortController();
+    /** The status of a refusal, known before its body, which may break off or never end. */
+    let refused: number | null = null;
+    const unread = (message: string) =>
+      refused === null ? syncError("unreachable", message) : refusalOf(refused, undefined);
     const exchange = Effect.gen(function* () {
       const response = yield* fetch(origin + request.path, {
         method: request.method,
@@ -183,10 +196,11 @@ export function makeTankSessionTransport(
         },
         ...(request.body === undefined ? {} : { body: request.body }),
       }).pipe(Effect.mapError(() => syncError("unreachable", "The server could not be reached.")));
+      if (REFUSED.has(response.status)) refused = response.status;
       const text = yield* Effect.tryPromise({
         try: (signal) =>
           readBounded(response, response.ok ? request.maxAnswer : MAX_SMALL_BYTES, signal),
-        catch: () => syncError("unreachable", "The server's answer could not be read."),
+        catch: () => unread("The server's answer could not be read."),
       });
       if (!response.ok) {
         return yield* refusalOf(
@@ -208,7 +222,7 @@ export function makeTankSessionTransport(
       Effect.timeoutOption(Duration.millis(REQUEST_TIMEOUT_MS)),
       Effect.flatMap(
         Option.match({
-          onNone: () => Effect.fail(syncError("unreachable", "The server did not answer.")),
+          onNone: () => Effect.fail(unread("The server did not answer.")),
           onSome: Effect.succeed,
         }),
       ),

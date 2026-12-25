@@ -382,6 +382,58 @@ describe("Tank's browser sessions over HTTP", () => {
     expect((await list()).code).toBe("unreachable");
   });
 
+  test("a refusal whose body breaks off or never ends is still that refusal", async () => {
+    const sent = await input();
+    const cases: ReadonlyArray<readonly [number, string]> = [
+      [400, "failed"],
+      [401, "not_connected"],
+      [403, "forbidden"],
+      [404, "unsupported"],
+      [405, "unsupported"],
+      [409, "failed"],
+      [413, "too_large"],
+      [415, "failed"],
+      [422, "failed"],
+      [429, "failed"],
+      // Tank may have stored it all the same.
+      [200, "unreachable"],
+      [500, "unreachable"],
+      [502, "unreachable"],
+      [503, "unreachable"],
+    ];
+    const start = new TextEncoder().encode('{"code":"browser_');
+    const breaks = () => {
+      let pulls = 0;
+      return new ReadableStream<Uint8Array>({
+        pull: (stream) =>
+          (pulls += 1) === 1 ? stream.enqueue(start) : stream.error(new Error(COOKIE)),
+      });
+    };
+    const stalls = () =>
+      new ReadableStream<Uint8Array>({ start: (stream) => stream.enqueue(start) });
+    vi.useFakeTimers();
+    try {
+      for (const [status, expected] of cases) {
+        for (const body of [breaks, stalls]) {
+          const answer = () => Effect.sync(() => new Response(body(), { status }));
+          const put = failure(
+            Effect.runPromise(
+              makeTankSessionTransport(answer, { address, token: TOKEN }).pipe(
+                Effect.flatMap((sessions) => sessions.put(sent)),
+              ),
+            ),
+          );
+          await vi.advanceTimersByTimeAsync(30_000);
+          const error = await put;
+          expect(error.code, `${status} ${body.name}`).toBe(expected);
+          expect(JSON.stringify(error)).not.toContain(COOKIE);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("an answer that is not exactly right is refused", async () => {
     const sent = await input(undefined, undefined, { expectedVersion: 0 });
     const { bundle, ...posture } = await call((sessions) => sessions.put(sent));

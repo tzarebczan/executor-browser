@@ -322,6 +322,12 @@ const SIMULATED = {
   verified: false,
   verifiedConfidential: false,
 };
+/** The headers arrive, and the body breaks. */
+const brokenAnswer = (status: number) =>
+  new Response(
+    new ReadableStream<Uint8Array>({ pull: (stream) => stream.error(new Error("reset")) }),
+    { status },
+  );
 const countOf = (method: string) =>
   world.requests.filter((request) => request.method === method).length;
 const shownReceipt = async () => (await run((sync) => sync.receipts())).default!;
@@ -794,6 +800,42 @@ describe("pull into Tank", () => {
     expect(world.tank.sealed()[0]).not.toEqual(theirs);
   });
 
+  test("known gap of X69: a session deleted and stored anew at the same version is written over", async () => {
+    const origin = "https://github.com";
+    const send = () => run((sync) => push(sync, [origin]));
+    await send();
+    const old = world.tank.records()[0]!;
+    const other = createSyncKey();
+    const theirs = await sealSessionBundle(other, bundleFor(origin), 7);
+    let recreated: (typeof old)[] = [];
+    world.requests = [];
+    // Browser A has read version 1 and is about to send. Browser B, with another key, is faster.
+    world.onRequest = () => {
+      if (world.requests.at(-1)?.method !== "PUT") return;
+      world.tank.drop(old.id);
+      world.tank.fingerprint = fingerprintOf(other);
+      world.tank.keep([theirs]);
+      recreated = [...world.tank.records()];
+    };
+    const receipt = await send();
+
+    expect(world.requests.map(({ method }) => method)).toEqual(["GET", "GET", "PUT"]);
+    expect(JSON.parse(world.requests[2]!.body)).toMatchObject({ expectedVersion: 1 });
+    expect(recreated).toMatchObject([{ version: 1, keyFingerprint: fingerprintOf(other) }]);
+    expect(recreated[0]!.id).not.toBe(old.id);
+    // Not what one would want: B's session is gone, and A hears of no conflict. X69 has no condition
+    // that tells the two records apart. Once it has one, this has to become a conflict.
+    expect(receipt).toMatchObject({ origins: 1, failed: 0 });
+    expect(receipt).not.toHaveProperty("conflicts");
+    expect(receipt).not.toHaveProperty("unopened");
+    const key = world.store.sessionSyncKey as string;
+    expect(world.tank.records()).toMatchObject([
+      { id: recreated[0]!.id, version: 2, keyFingerprint: fingerprintOf(key) },
+    ]);
+    const [stored] = world.tank.sealed();
+    expect((await openSessionBundle(key, stored!, "default")).origin).toBe(origin);
+  });
+
   test("a full Tank and a failure halfway leave a receipt of what was sent", async () => {
     const both = ["https://github.com", "https://news.example"];
     world.tank.perWorkspace = 1;
@@ -836,15 +878,12 @@ describe("pull into Tank", () => {
 
   test("a first PUT whose answer can't be read leaves a receipt that says so", async () => {
     const sites = ["https://github.com", "https://news.example"];
-    const broken = () =>
-      new Response(
-        new ReadableStream<Uint8Array>({ pull: (stream) => stream.error(new Error("reset")) }),
-      );
     const cases: ReadonlyArray<readonly [() => Response, string, number]> = [
       [() => new Response("x".repeat(70_000)), "invalid_response", 1],
       [() => Response.json({ accepted: 1 }), "invalid_response", 1],
       [() => new Response("{"), "invalid_response", 1],
-      [broken, "unreachable", 2],
+      [() => brokenAnswer(200), "unreachable", 2],
+      [() => brokenAnswer(502), "unreachable", 2],
       [() => new Response("", { status: 502 }), "store_unavailable", 2],
     ];
     for (const [answer, code, asked] of cases) {
@@ -882,12 +921,19 @@ describe("pull into Tank", () => {
     expect(countOf("PUT")).toBe(0);
     expect(world.store.sessionSyncReceipts).toBeUndefined();
 
-    for (const status of [400, 401, 403]) {
-      world.putAnswer = () => new Response("{}", { status });
-      await failure(send());
-      expect(world.store.sessionSyncReceipts, String(status)).toBeUndefined();
+    for (const [status, code] of [
+      [400, "failed"],
+      [401, "not_connected"],
+      [403, "forbidden"],
+    ] as const) {
+      // The status says it, also when the rest of the answer is lost.
+      for (const answer of [() => new Response("{}", { status }), () => brokenAnswer(status)]) {
+        world.putAnswer = answer;
+        expect((await failure(send())).code, String(status)).toBe(code);
+        expect(world.store.sessionSyncReceipts, String(status)).toBeUndefined();
+      }
     }
-    expect(countOf("PUT")).toBe(3);
+    expect(countOf("PUT")).toBe(6);
   });
 
   test("leaves out a cookie of a public suffix, and seals the others", async () => {
