@@ -10,7 +10,7 @@ import {
 } from "../contracts/session-sync.ts";
 import {
   applySessionSyncPatch,
-  eligibleTargets,
+  meetsHardwarePolicy,
   policyAllows,
   normalizeSessionSyncPolicy,
   sameBinding,
@@ -33,6 +33,7 @@ export type DevPreset =
   | "sync-empty"
   | "sync-partial"
   | "sync-no-cookies"
+  | "sync-unconfirmed"
   | "sync-damaged";
 
 function buildPreset(preset: DevPreset): ExtensionStatus {
@@ -300,6 +301,10 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       },
     };
   }
+  if (preset === "sync-unconfirmed") {
+    const sessionSync = { ...base.settings.sessionSync, sharedAccessConfirmed: false };
+    return { ...base, settings: { ...base.settings, sessionSync } };
+  }
   if (preset === "sync-damaged") {
     return {
       ...base,
@@ -527,27 +532,27 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               const { sessionSync } = state.settings;
               const allowed = origins.filter((origin) => policyAllows(origin, sessionSync));
               if (allowed.length === 0) return refuse("None of these sites may be synced.");
-              const targets = eligibleTargets(sessionSync, { verifiedConfidential: false });
-              if (targets.length === 0) {
+              if (!sessionSync.sharedAccessConfirmed) {
+                return refuse("Confirm first who may open what you sync.");
+              }
+              if (!meetsHardwarePolicy(sessionSync, { verifiedConfidential: false })) {
                 return refuse(
-                  sessionSync.requireVerifiedHardware
-                    ? "This Tank does not run on verified hardware, so nothing was sent."
-                    : "No place is selected under Sync controls, so nothing was sent.",
+                  "This Tank does not say that it runs on verified hardware, so the sync stopped.",
                 );
               }
               sealedWith = syncKey;
-              const failed = preset === "sync-partial" && allowed.length > 1 ? 1 : 0;
+              const tooLarge = preset === "sync-partial" && allowed.length > 1 ? 1 : 0;
               return keepReceipt({
                 direction: "push",
                 workspaceId: sessionSync.workspaceId,
-                origins: allowed.length - failed,
+                origins: allowed.length - tooLarge,
                 partial: 0,
                 deferred: 0,
                 skipped: origins.length - allowed.length,
-                failed,
+                failed: 0,
+                ...(tooLarge > 0 ? { tooLarge } : {}),
                 digest: `sha256:${"0".repeat(64)}`,
                 at: Date.now(),
-                targets,
               });
             },
             ApplySessions: (request) => {
@@ -571,7 +576,6 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 failed: 0,
                 digest: `sha256:${"0".repeat(64)}`,
                 at: Date.now(),
-                targets: [],
               });
             },
             GetSyncKey: () => ({ ok: true as const, syncKey }),

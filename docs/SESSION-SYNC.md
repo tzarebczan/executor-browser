@@ -10,7 +10,6 @@ Moves signed-in browser sessions between Chrome and Tank as `SessionBundle v1`, 
 | ------------------------------ | ------------------------------------------------------------------------------------------------ |
 | Session sync                   | On once paired. Nothing is selected or sent until you do it.                                     |
 | What                           | Cookies & sign-ins, open tabs, site storage. Database names are off.                             |
-| Where                          | Browser-TEE, Desktop, This browser (Tank's in-tab browser). Home is off.                         |
 | Only sync to verified hardware | Off. While it is on, nothing is sent unless Tank says it runs on verified confidential hardware. |
 | Workspace                      | `default`, `personal` or `work`, each with an optional list of allowed sites.                    |
 | Excluded sites                 | Banks, crypto, password managers, health and tax. Editable. Covers subdomains.                   |
@@ -19,7 +18,9 @@ Moves signed-in browser sessions between Chrome and Tank as `SessionBundle v1`, 
 
 **Local browsers.** Desktop, Chrome and the in-tab browser count as much as a Browser-TEE. Nothing asks for verified hardware unless the user turns that on. A choice that was already saved stays as it is.
 
-**Where is not enforced.** X69 has no field for a place, so Tank does not get this list. With nothing selected, nothing is sent. Otherwise any browser that has the sync key and may read the bundles can open them.
+**Shared by the workspace.** What you sync goes to one store for each Tank workspace. Every browser that has the sync key and access to this Tank can open it: a Browser-TEE, a desktop, an in-tab browser or Home. X69 has no field for a single place, so the extension offers no such choice, and a receipt says only that the Tank workspace has the sessions, never which browser got them.
+
+Earlier versions had a **Where** list that Tank never got. If saved settings left out any place of it, nothing is sent until you press **Share with the whole workspace**. Home was off by default, so this also asks people who never changed the list.
 
 **Damaged settings.** If the stored sync settings can't be read, or name a workspace that does not exist, sync is switched off until you pick a workspace and turn it on again. They are never replaced by the defaults.
 
@@ -48,7 +49,9 @@ Binary fields are base64url without padding. `bundleVersion` is an integer that 
 
 ## Endpoint
 
-Tank's `/v1/computer/browser-sessions`, with the bearer credential of the paired server in the `Authorization` header and nowhere else. The address must be `https:`, or `http:` on this computer. Shapes: `src/contracts/tank-browser-sessions.ts`. Client: `src/implementation/tank-session-transport.ts`. An answer with an unknown, missing or contradicting field is an error.
+Tank's `/v1/computer/browser-sessions`, with the bearer credential of the paired server in the `Authorization` header and nowhere else. The address must be `https:`, or `http:` on this computer, and only an origin: one with a login, path, query or fragment is refused, not shortened. Shapes: `src/contracts/tank-browser-sessions.ts`. Client: `src/implementation/tank-session-transport.ts`. An answer with an unknown, missing or contradicting field is an error.
+
+`test/fixtures/x69-browser-sessions.json` has requests and answers of Tank's own simulator at commit `ccefccf7`, each checked with Tank's contract. `scripts/export-x69-fixtures.mjs` writes it again from a checkout of Tank. No test runs Chrome against a Tank yet, because of the origin rule above.
 
 | Call                                                                                    | Request                                    |
 | --------------------------------------------------------------------------------------- | ------------------------------------------ |
@@ -60,10 +63,14 @@ Tank's `/v1/computer/browser-sessions`, with the bearer credential of the paired
 
 The panel uses `list`, `get` and `put`. Nothing in it calls `remove` or `clear` yet.
 
-**Sending** lists the workspace first, and then puts one site at a time with the `version` it saw as `expectedVersion` (`0` for a new site). On `409 browser_sessions.version_conflict` another browser was faster: its bundle stays, the site is counted, and the other sites go on. Pressing **Sync** again replaces it. When a push ends early, the receipt has what Tank took until then.
+**Sending** lists the workspace first, and then puts one site at a time with the `version` it saw as `expectedVersion` (`0` for a new site). On `409 browser_sessions.version_conflict` another browser was faster: its bundle stays, the site is counted, and the other sites go on. Pressing **Sync** again replaces it.
+
+Before it replaces a bundle it fetches and opens it, and seals the new one with a `bundleVersion` above the old one: the largest of the clock, its own last version + 1 and the stored version + 1. So a browser whose clock is behind can't store something that the others refuse as old. A stored bundle that does not open with the sync key here is not replaced and is counted; use the same key, or remove it from Tank. This holds while Tank keeps the record. Once a bundle is deleted its version is gone too, so a browser with a slow clock may then store one that another browser refuses until a later sync.
 
 **Bringing back** lists the workspace and fetches one bundle at a time. Excluded sites and bundles of another key are not fetched.
 
-**Trust.** With **Only sync to verified hardware** on, the extension believes what Tank says about itself; it does not check an attestation. `hardwarePosture` is what the sender says about itself, and the extension always says `local`. What keeps a session closed is the sync key, so give it only to a browser you trust.
+**Receipts** keep the reasons apart: `tooLarge`, `conflicts`, `overLimit`, `unopened` (another key) and `interrupted` (the sync ended early, so it is not known whether Tank or Chrome has them). When a sync ends early, in either direction, the receipt has what was done until then, and the panel shows the error that ended it. An answer of Tank that is too large to read is an error of the answer, and says nothing about the size of the site.
+
+**Trust.** With **Only sync to verified hardware** on, the extension believes what Tank says about itself; it does not check an attestation. It looks at that in the list and in every answer while it sends, and stops at the first one that no longer says it. A bundle that Tank took with that same answer can't be called back. `hardwarePosture` is what the sender says about itself, and the extension always says `local`. What keeps a session closed is the sync key, so give it only to a browser you trust.
 
 Agents can call `session.sync.status` (on or off, workspace, last count). They can't start a sync, apply one, list sites or read the key.

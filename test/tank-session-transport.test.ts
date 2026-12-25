@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { inspect } from "node:util";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TransportError } from "../src/contracts/errors.ts";
@@ -199,12 +200,54 @@ describe("Tank's browser sessions over HTTP", () => {
     const sent = await input();
     const { bundle } = await call((sessions) => sessions.put(sent));
     await call((sessions) => sessions.list({ workspaceId: "work" }));
+    await call((sessions) => sessions.get(bundle.id));
     await call((sessions) => sessions.remove(bundle.id));
+    await call((sessions) => sessions.clear({ workspaceId: "work" }));
+    await call((sessions) => sessions.clear({ all: true }));
+    expect(requests.map(({ method }) => method).join()).toBe("PUT,GET,GET,DELETE,DELETE,DELETE");
     for (const { url, headers, body } of requests) {
       expect(headers.authorization).toBe(`Bearer ${TOKEN}`);
       const { authorization: _authorization, ...others } = headers;
       const rest = JSON.stringify([url, others, body]);
       for (const secret of [TOKEN, COOKIE, key]) expect(rest).not.toContain(secret);
+    }
+    for (const log of logs) expect(log).not.toHaveBeenCalled();
+  });
+
+  test("an exception that quotes the token is not passed on, by any call", async () => {
+    const logs = (["log", "info", "warn", "error", "debug"] as const).map((name) =>
+      vi.spyOn(console, name).mockImplementation(() => {}),
+    );
+    const canary = `socket hang up, authorization: Bearer ${TOKEN}`;
+    const sent = await input();
+    const id = `bsess_${"1".repeat(32)}`;
+    const uses: ReadonlyArray<
+      (sessions: TankSessionTransport) => Effect.Effect<unknown, SessionSyncError>
+    > = [
+      (sessions) => sessions.list(),
+      (sessions) => sessions.get(id),
+      (sessions) => sessions.put(sent),
+      (sessions) => sessions.remove(id),
+      (sessions) => sessions.clear({ all: true }),
+    ];
+    const broken = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({ pull: (stream) => stream.error(new Error(canary)) }),
+      );
+    for (const fetch of [
+      () => Effect.fail(new TransportError({ message: canary })),
+      // The headers arrive, and the body breaks.
+      () => Effect.sync(broken),
+      () => Effect.sync(() => Response.json({ code: canary, message: canary }, { status: 500 })),
+      () => Effect.sync(() => Response.json({ error: canary })),
+    ]) {
+      for (const use of uses) {
+        const made = makeTankSessionTransport(fetch, { address, token: TOKEN });
+        const error = await failure(Effect.runPromise(made.pipe(Effect.flatMap(use))));
+        expect(error._tag).toBe("SessionSyncError");
+        const said = [String(error), error.stack, inspect(error, { depth: 9 })].join();
+        expect(said).not.toContain(TOKEN);
+      }
     }
     for (const log of logs) expect(log).not.toHaveBeenCalled();
   });
@@ -256,6 +299,16 @@ describe("Tank's browser sessions over HTTP", () => {
       "http://127.0.0.1.evil.example",
       "ftp://127.0.0.1",
       "https://user:pass@tank.example",
+      "https://user@tank.example",
+      // Nothing is cut off: Tank may be under that path, and not at the root.
+      `${address}/tank`,
+      `${address}/tank/`,
+      `${address}//`,
+      `${address}/?`,
+      `${address}?x=y`,
+      `${address}/#`,
+      `${address}#z`,
+      `${address}/x?y#z`,
     ]) {
       expect((await list({ address: bad })).code, bad).toBe("not_connected");
     }
@@ -266,8 +319,7 @@ describe("Tank's browser sessions over HTTP", () => {
     }
     expect(requests).toEqual([]);
     const local = address.replace("127.0.0.1", "localhost");
-    // Only the origin counts, whatever else the address has.
-    expect(await call((sessions) => sessions.list(), { address: `${address}/x?y#z` })).toBeTruthy();
+    expect(await call((sessions) => sessions.list(), { address: ` ${address}/ ` })).toBeTruthy();
     expect(requests[0]!.url).toBe(TANK_PATH);
     const seen: string[] = [];
     await Effect.runPromise(
@@ -356,7 +408,9 @@ describe("Tank's browser sessions over HTTP", () => {
       expect(error.code, JSON.stringify(patch)).toBe("invalid_response");
     }
     reply = { status: 200, body: "x".repeat(600_000) };
-    expect((await failure(list())).code).toBe("too_large");
+    expect((await failure(list())).code).toBe("invalid_response");
+    const put = failure(call((sessions) => sessions.put(sent)));
+    expect((await put).code).toBe("invalid_response");
   });
 
   test("a server that is gone is unreachable", async () => {

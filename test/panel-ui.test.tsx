@@ -10,6 +10,7 @@ import {
   SESSION_SYNC_DEFAULTS,
   type SessionSyncPatch,
   type SyncBinding,
+  type SyncReceipt,
 } from "../src/contracts/session-sync.ts";
 import {
   applySessionSyncPatch,
@@ -19,6 +20,7 @@ import {
 import { createSyncKey } from "../src/implementation/session-seal.ts";
 import { OptionsApp } from "../src/options/OptionsApp.tsx";
 import { PanelApp } from "../src/panel/App.tsx";
+import { receiptNotice } from "../src/panel/SessionSyncCard.tsx";
 import { createExtensionAtoms, deriveGlance } from "../src/panel/atoms.ts";
 import { ExtensionClient, ExtensionClientLive } from "../src/panel/client.ts";
 import { createDevPreviewLayer, type DevPreset } from "../src/panel/dev-preview.ts";
@@ -133,7 +135,6 @@ const emptyReceipt = {
   failed: 0,
   digest: `sha256:${"0".repeat(64)}`,
   at: 1,
-  targets: ["browser-tee" as const],
 };
 
 function makeTestHarness(initial: ExtensionStatus) {
@@ -146,7 +147,7 @@ function makeTestHarness(initial: ExtensionStatus) {
     saveError: "",
     /** Makes a save end in a way that no answer can. */
     saveCrash: false,
-    pushFailed: 0,
+    pushTooLarge: 0,
     /** Another sign-in, made elsewhere. */
     signInAgain: () => {
       const { settings } = current;
@@ -314,8 +315,8 @@ function makeTestHarness(initial: ExtensionStatus) {
               const receipt = {
                 ...emptyReceipt,
                 workspaceId,
-                origins: origins.length - control.pushFailed,
-                failed: control.pushFailed,
+                origins: origins.length - control.pushTooLarge,
+                ...(control.pushTooLarge > 0 ? { tooLarge: control.pushTooLarge } : {}),
               };
               current = {
                 ...current,
@@ -1076,8 +1077,8 @@ describe("panel UI", () => {
     expect(github.getAttribute("aria-pressed")).toBe("false");
     expect(isDisabled("Sync 0 sites")).toBe(true);
     const summary = screen.getByLabelText("What will be sent").textContent;
-    expect(summary).toContain("ToBrowser-TEE, Desktop, This browserWorkspace");
-    expect(summary).toContain("Default");
+    expect(summary).toContain("ToThe shared Tank workspace Default");
+    expect(summary).toContain("Every browser with your sync key and this Tank");
     expect(summary).toContain("Cookies & sign-ins, Open tabs, Site storage");
 
     await press("Select signed-in (2)");
@@ -1089,7 +1090,7 @@ describe("panel UI", () => {
 
     fireEvent.click(github);
     await press("Sync 1 site");
-    await screen.findByText("Synced · 1 site · End-to-end encrypted");
+    await screen.findByText("Synced · 1 site to the Tank workspace · End-to-end encrypted");
     expect(calls.find((call) => call._tag === "PushSessions")).toEqual({
       _tag: "PushSessions",
       ...syncBinding(settings()),
@@ -1148,7 +1149,6 @@ describe("panel UI", () => {
       excludedDomains: { add: ["x.test"] },
     });
     fireEvent.click(screen.getByRole("button", { name: "Open tabs" }));
-    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
     fireEvent.click(screen.getByRole("button", { name: "Remove chase.com" }));
     await waitFor(() => expect(policy().excludedDomains).not.toContain("chase.com"));
     held.open();
@@ -1156,12 +1156,10 @@ describe("panel UI", () => {
     expect(policy()).toMatchObject({
       requireVerifiedHardware: false,
       what: { cookiesAndAuth: true, openTabs: false },
-      targets: { browserTee: true, desktop: false },
     });
     expect(policy().excludedDomains).toContain("x.test");
     expect(calls.filter((call) => call._tag === "PatchSessionSync")).toEqual([
       { _tag: "PatchSessionSync", patch: { what: { openTabs: false } } },
-      { _tag: "PatchSessionSync", patch: { targets: { desktop: false } } },
       { _tag: "PatchSessionSync", patch: { excludedDomains: { remove: ["chase.com"] } } },
     ]);
 
@@ -1195,7 +1193,7 @@ describe("panel UI", () => {
     await press("Pull sessions into Tank");
     await press("Select signed-in (2)");
     await press("Sync 2 sites");
-    await screen.findByText("Synced · 2 sites · End-to-end encrypted");
+    await screen.findByText("Synced · 2 sites to the Tank workspace · End-to-end encrypted");
     await press("Bring updates back");
     await screen.findByText("There is nothing newer to apply.");
     for (const tag of ["DiscoverSyncSites", "PushSessions", "ApplySessions"] as const) {
@@ -1211,7 +1209,6 @@ describe("panel UI", () => {
     const names = [
       "Always exclude github.com",
       "Open tabs",
-      "Desktop",
       "Remove paypal.com",
       "Exclude banking, crypto & passwords",
       "Copy sync key",
@@ -1368,11 +1365,59 @@ describe("panel UI", () => {
 
   test("a push that left out a site for its size is shown as a problem", async () => {
     const { control } = renderPanel(makeStatus());
-    control.pushFailed = 1;
+    control.pushTooLarge = 1;
     await press("Pull sessions into Tank");
     await press("Select signed-in (2)");
     await press("Sync 2 sites");
     expect((await screen.findByRole("alert")).textContent).toBe("1 site left out: too much data.");
+  });
+
+  test("an earlier choice of places stops everything until its loss is confirmed", async () => {
+    const base = makeStatus();
+    const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
+    const sessionSync = normalizeSessionSyncPolicy({
+      ...earlier,
+      targets: { browserTee: true, desktop: false, wasmBrowser: false, homeCvm: false },
+    });
+    const { calls, policy } = renderPanel(
+      makeStatus({ settings: { ...base.settings, sessionSync } }),
+    );
+    const question = await screen.findByRole("group", {
+      name: "Confirm who can open synced sites",
+    });
+    expect(question.textContent).toContain("Every browser with your sync key and access");
+    expect(screen.queryByRole("button", { name: "Pull sessions into Tank" })).toBeNull();
+
+    await press("Share with the whole workspace");
+    await press("Pull sessions into Tank");
+    expect(policy().sharedAccessConfirmed).toBe(true);
+    expect(calls.filter(({ _tag }) => _tag === "PatchSessionSync")).toEqual([
+      { _tag: "PatchSessionSync", patch: { sharedAccessConfirmed: true } },
+    ]);
+    const summary = await screen.findByLabelText("What will be sent");
+    expect(summary.textContent).toContain("The shared Tank workspace Default");
+    // Nothing offers a choice of places that Tank would not keep to.
+    for (const name of ["Browser-TEE", "Desktop", "Home"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+  });
+
+  test("each reason in a receipt has its own words", () => {
+    const say = (patch: Partial<SyncReceipt>) =>
+      receiptNotice({ ...emptyReceipt, origins: 1, ...patch });
+    expect(say({})).toBe("");
+    expect(say({ tooLarge: 1 })).toBe("1 site left out: too much data.");
+    for (const [patch, words] of [
+      [{ interrupted: 2 }, "2 sites not confirmed: the sync stopped early."],
+      [{ unopened: 1 }, "does not open with your sync key"],
+      [{ conflicts: 1 }, "another browser synced meanwhile"],
+      [{ overLimit: 1 }, "Tank is full"],
+      [{ failed: 1 }, "1 site not sent."],
+    ] as const) {
+      expect(say(patch)).toContain(words);
+      expect(say(patch)).not.toContain("too much data");
+    }
+    expect(say({ direction: "apply", interrupted: 1 })).toContain("1 site not reached");
   });
 
   test("one operation at a time: the others are off until it ends", async () => {
@@ -1396,7 +1441,7 @@ describe("panel UI", () => {
     expect(calls.some((call) => call._tag === "SetSyncKey")).toBe(false);
 
     held.open();
-    await screen.findByText("Synced · 2 sites · End-to-end encrypted");
+    await screen.findByText("Synced · 2 sites to the Tank workspace · End-to-end encrypted");
     expect(workspacePicker().disabled).toBe(false);
     expect(isDisabled("Bring updates back")).toBe(false);
   });
@@ -1430,7 +1475,7 @@ describe("panel UI", () => {
     const { control } = renderPanel(
       makeStatus({ receiptsByWorkspace: { default: { ...emptyReceipt, origins: 4 } } }),
     );
-    await screen.findByText("Synced · 4 sites · End-to-end encrypted");
+    await screen.findByText("Synced · 4 sites to the Tank workspace · End-to-end encrypted");
     control.patchElsewhere({ workspaceId: "work" });
     await screen.findByText("Ready · Nothing sent yet");
   });
@@ -1499,7 +1544,7 @@ describe("panel UI", () => {
     await press("Select signed-in (1)");
     expect(screen.queryByRole("button", { name: "github.com" })).toBeNull();
     await press("Sync 1 site");
-    await screen.findByText("Synced · 1 site · End-to-end encrypted");
+    await screen.findByText("Synced · 1 site to the Tank workspace · End-to-end encrypted");
     // Tank now has sessions under the new key.
     await press("Bring updates back");
     await screen.findByText("Brought 2 sites back into Chrome.");
@@ -1517,6 +1562,10 @@ describe("panel UI", () => {
     renderPreview("sync-partial");
     await press("Bring updates back");
     await screen.findByText("Updated · 1 site · 1 only in part · End-to-end encrypted");
+    cleanup();
+    renderPreview("sync-unconfirmed");
+    await press("Share with the whole workspace");
+    await screen.findByRole("button", { name: "Pull sessions into Tank" });
     cleanup();
     renderPreview("sync-no-cookies");
     await press("Pull sessions into Tank");

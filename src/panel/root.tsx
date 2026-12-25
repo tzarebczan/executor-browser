@@ -17,6 +17,7 @@ const PRESETS: ReadonlyArray<{ readonly id: DevPreset; readonly label: string }>
   { id: "sync-unsupported", label: "Sync: no server" },
   { id: "sync-empty", label: "Sync: no sites" },
   { id: "sync-partial", label: "Sync: in part" },
+  { id: "sync-unconfirmed", label: "Sync: not confirmed" },
   { id: "sync-no-cookies", label: "Sync: no cookies" },
   { id: "sync-damaged", label: "Sync: damaged" },
 ];

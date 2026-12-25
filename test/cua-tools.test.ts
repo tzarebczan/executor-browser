@@ -733,7 +733,6 @@ describe("actions", () => {
       failed: 0,
       digest: "sha256:ab",
       at: 5,
-      targets: ["browser-tee"],
     };
     world.store.sessionSyncReceipts = {
       default: receipt,

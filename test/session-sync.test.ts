@@ -1,5 +1,5 @@
 import { Effect, Layer } from "effect";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   SESSION_BUNDLE_SCHEMA,
   SESSION_SYNC_DEFAULTS,
@@ -18,9 +18,9 @@ import { ChromeStorage } from "../src/contracts/services.ts";
 import { BrowserChannel } from "../src/implementation/channel.ts";
 import { redactText } from "../src/implementation/redact.ts";
 import {
-  eligibleTargets,
   isSyncableOrigin,
   applySessionSyncPatch,
+  meetsHardwarePolicy,
   normalizeSessionSyncPolicy,
   syncBinding,
 } from "../src/implementation/session-policy.ts";
@@ -33,6 +33,7 @@ import {
 import { receiptOf } from "../src/implementation/session-sync-receipt.ts";
 import { SessionSync, SessionSyncLive } from "../src/implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../src/implementation/settings-store.ts";
+import { receiptNotice, syncStatusLine } from "../src/panel/SessionSyncCard.tsx";
 import { makeFetchLayer, makeMemoryStorageLayer, makeRuntimeLayer } from "./helpers.ts";
 import { FakeTank, fingerprintOf } from "./tank-fake.ts";
 
@@ -305,6 +306,26 @@ beforeEach(() => {
   installChrome();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const VERIFIED = {
+  simulated: false,
+  confidentialVm: true,
+  verified: true,
+  verifiedConfidential: true,
+};
+const SIMULATED = {
+  simulated: true,
+  confidentialVm: false,
+  verified: false,
+  verifiedConfidential: false,
+};
+const countOf = (method: string) =>
+  world.requests.filter((request) => request.method === method).length;
+const shownReceipt = async () => (await run((sync) => sync.receipts())).default!;
+
 describe("sealing", () => {
   test("round-trips, never repeats itself, and shows nothing that was sealed", async () => {
     const key = createSyncKey();
@@ -407,18 +428,36 @@ describe("policy", () => {
   });
 
   test("local browsers count like a Browser-TEE until the user asks for verified hardware", () => {
-    const simulated = { verifiedConfidential: false };
     expect(SESSION_SYNC_DEFAULTS.requireVerifiedHardware).toBe(false);
-    expect(eligibleTargets(SESSION_SYNC_DEFAULTS, simulated)).toEqual([
-      "browser-tee",
-      "desktop-browser",
-      "wasm-browser",
-    ]);
-    const strict = { ...SESSION_SYNC_DEFAULTS, requireVerifiedHardware: true };
-    expect(eligibleTargets(strict, simulated)).toEqual([]);
-    expect(eligibleTargets(strict, { verifiedConfidential: true })).toHaveLength(3);
-    const none = { browserTee: false, desktop: false, wasmBrowser: false, homeCvm: false };
-    expect(eligibleTargets({ ...SESSION_SYNC_DEFAULTS, targets: none }, simulated)).toEqual([]);
+    const strict = { requireVerifiedHardware: true };
+    expect(meetsHardwarePolicy(SESSION_SYNC_DEFAULTS, SIMULATED)).toBe(true);
+    expect(meetsHardwarePolicy(strict, SIMULATED)).toBe(false);
+    expect(meetsHardwarePolicy(strict, VERIFIED)).toBe(true);
+  });
+
+  test("an earlier policy that left out a place does not count as agreed to sharing", () => {
+    const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
+    const all = { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: true };
+    const read = (more: object) => normalizeSessionSyncPolicy({ ...earlier, ...more });
+    expect(read({ targets: all }).sharedAccessConfirmed).toBe(true);
+    for (const place of Object.keys(all)) {
+      const policy = read({ targets: { ...all, [place]: false } });
+      expect(policy, place).toMatchObject({ enabled: true, sharedAccessConfirmed: false });
+      expect(policy).not.toHaveProperty("targets");
+      // Read again, and changed in another way, it is still not agreed to.
+      expect(normalizeSessionSyncPolicy(policy)).toEqual(policy);
+      const patched = applySessionSyncPatch(policy, { workspaceId: "work" });
+      expect(patched.sharedAccessConfirmed).toBe(false);
+      const agreed = applySessionSyncPatch(policy, { sharedAccessConfirmed: true });
+      expect(agreed.sharedAccessConfirmed).toBe(true);
+    }
+    for (const damaged of [{}, { targets: { desktop: "no" } }, { sharedAccessConfirmed: 1 }]) {
+      expect(read(damaged)).toMatchObject({
+        enabled: false,
+        problem: "malformed_policy",
+        sharedAccessConfirmed: false,
+      });
+    }
   });
 
   test("a stored policy that can't be read switches sync off, and never widens it", () => {
@@ -489,9 +528,14 @@ describe("pull into Tank", () => {
     const receipt = await run((sync) => push(sync, ["https://github.com"]));
     expect(receipt).toMatchObject({
       direction: "push",
+      workspaceId: "default",
       origins: 1,
-      targets: ["browser-tee", "desktop-browser", "wasm-browser"],
     });
+    // It names the workspace that has it, and no browser that would have got it.
+    expect(receipt).not.toHaveProperty("targets");
+    expect(syncStatusLine(SESSION_SYNC_DEFAULTS, { default: receipt })).toBe(
+      "Synced · 1 site to the Tank workspace · End-to-end encrypted",
+    );
     expect(receipt.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
 
     const key = world.store.sessionSyncKey as string;
@@ -528,18 +572,159 @@ describe("pull into Tank", () => {
   test("asked for verified hardware, it reads no cookie for a Tank that has none", async () => {
     setPolicy({ requireVerifiedHardware: true });
     const error = await failure(run((sync) => push(sync, ["https://github.com"])));
-    expect(error.code).toBe("no_target");
+    expect(error.code).toBe("unverified_hardware");
     expect(world.reads).toBe(0);
     expect(world.tank.sealed()).toEqual([]);
 
-    world.tank.posture = {
-      simulated: false,
-      confidentialVm: true,
-      verified: true,
-      verifiedConfidential: true,
-    };
+    world.tank.posture = VERIFIED;
     await run((sync) => push(sync, ["https://github.com"]));
     expect(world.tank.sealed()).toHaveLength(1);
+  });
+
+  test("stops at the first PUT whose answer no longer says verified hardware", async () => {
+    setPolicy({ requireVerifiedHardware: true });
+    world.tank.posture = VERIFIED;
+    world.onRequest = () => {
+      if (world.requests.at(-1)?.method === "PUT") world.tank.posture = SIMULATED;
+    };
+    const sites = ["https://github.com", "https://news.example"];
+    const error = await failure(run((sync) => push(sync, sites)));
+    expect(error.code).toBe("unverified_hardware");
+    expect(error.message).toContain("Sent before that: 1 of 2.");
+    expect(countOf("PUT")).toBe(1);
+    expect(await shownReceipt()).toMatchObject({ origins: 1, interrupted: 1, failed: 0 });
+    // Tank has the first one, so it is known here as sent.
+    expect(Object.keys(world.store.sessionSyncLedger as object)).toHaveLength(1);
+
+    // The last answer counts too, although nothing is left to stop.
+    world.tank.posture = VERIFIED;
+    const last = await failure(run((sync) => push(sync, [sites[1]!])));
+    expect(last.code).toBe("unverified_hardware");
+    const receipt = await shownReceipt();
+    expect(receipt).toMatchObject({ origins: 1 });
+    expect(receipt).not.toHaveProperty("interrupted");
+  });
+
+  test("sends nothing once Tank stops saying verified while a stored bundle is read", async () => {
+    setPolicy({ requireVerifiedHardware: true });
+    world.tank.posture = VERIFIED;
+    await run((sync) => push(sync, ["https://github.com"]));
+    world.requests = [];
+    world.onRequest = () => {
+      if (world.requests.length === 2) world.tank.posture = SIMULATED;
+    };
+    const error = await failure(run((sync) => push(sync, ["https://github.com"])));
+    expect(error.code).toBe("unverified_hardware");
+    expect(countOf("PUT")).toBe(0);
+  });
+
+  test("an earlier choice of places sends nothing until sharing is confirmed", async () => {
+    const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
+    world.store.settings = {
+      ...(world.store.settings as object),
+      sessionSync: {
+        ...earlier,
+        targets: { browserTee: true, desktop: false, wasmBrowser: false, homeCvm: false },
+      },
+    };
+    const send = () => run((sync) => push(sync, ["https://github.com"]));
+    expect((await failure(send())).code).toBe("unconfirmed_access");
+    expect(world.requests).toEqual([]);
+    expect(world.reads).toBe(0);
+
+    setPolicy({ sharedAccessConfirmed: true });
+    expect(await send()).toMatchObject({ origins: 1 });
+  });
+
+  test("two browsers with clocks far apart can always apply each other's sessions", async () => {
+    const origin = "https://github.com";
+    const what = { cookiesAndAuth: true, openTabs: false, siteStorage: true, indexedDb: false };
+    setPolicy({ what });
+    const syncKey = createSyncKey();
+    const browser = (time: number) => ({
+      time,
+      store: { ...structuredClone(world.store), sessionSyncKey: syncKey } as Record<
+        string,
+        unknown
+      >,
+    });
+    const DAY = 86_400_000;
+    const ahead = browser(Date.UTC(2030, 0, 1) + 400 * DAY);
+    const behind = browser(Date.UTC(2030, 0, 1) - 400 * DAY);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const on = <A>(
+      which: typeof ahead,
+      use: (sync: SessionSync["Service"]) => Effect.Effect<A, SessionSyncError>,
+    ) => {
+      vi.setSystemTime(which.time);
+      world.store = which.store;
+      return run(use);
+    };
+    const versions: number[] = [];
+    const send = async (from: typeof ahead) => {
+      expect(await on(from, (sync) => push(sync, [origin]))).toMatchObject({ origins: 1 });
+      versions.push(world.tank.sealed()[0]!.bundleVersion);
+    };
+    for (let round = 0; round < 3; round += 1) {
+      await send(ahead);
+      // It replaces that one without having applied it, so its own ledger knows nothing of it.
+      await send(behind);
+      expect(await on(ahead, (sync) => apply(sync))).toMatchObject({ origins: 1 });
+      await send(ahead);
+      expect(await on(behind, (sync) => apply(sync))).toMatchObject({ origins: 1 });
+    }
+    expect(versions).toEqual([...new Set(versions)].sort((a, b) => a - b));
+    expect(world.tank.records()[0]!.version).toBe(9);
+  });
+
+  test("a stored session that does not open with this key is never replaced", async () => {
+    const other = createSyncKey();
+    const key = await run((sync) => sync.getSyncKey());
+    const foreign = await sealSessionBundle(other, bundleFor("https://github.com"), 7);
+    const own = await sealSessionBundle(key, bundleFor("https://github.com"), 7);
+    const cases: ReadonlyArray<readonly [SealedSessionBundle, string | undefined, number]> = [
+      // Its fingerprint already tells, so it is not even fetched.
+      [foreign, fingerprintOf(other), 0],
+      [foreign, undefined, 1],
+      [{ ...own, bundleVersion: 8 }, fingerprintOf(key), 1],
+      [
+        { ...own, keyId: undefined, bundleVersion: undefined, digest: undefined } as never,
+        undefined,
+        1,
+      ],
+    ];
+    for (const [stored, fingerprint, fetched] of cases) {
+      world.tank.fingerprint = fingerprint;
+      world.tank.keep([stored]);
+      const before = world.tank.records()[0];
+      world.requests = [];
+      const alone = await failure(run((sync) => push(sync, ["https://github.com"])));
+      expect(alone.code).toBe("unopened");
+      expect(countOf("PUT")).toBe(0);
+      expect(countOf("GET")).toBe(1 + fetched);
+
+      const both = ["https://github.com", "https://news.example"];
+      const receipt = await run((sync) => push(sync, both));
+      expect(receipt).toMatchObject({ origins: 1, unopened: 1, failed: 0, skipped: 0 });
+      expect(receiptNotice(receipt)).toContain("does not open with your sync key");
+      expect(world.tank.records()[0]).toEqual(before);
+    }
+  });
+
+  test("a session replaced or deleted after the list was read is a conflict", async () => {
+    const send = () => run((sync) => push(sync, ["https://github.com"]));
+    await send();
+    for (const change of [
+      () => world.tank.bump("default", "https://github.com"),
+      () => world.tank.drop(world.tank.records()[0]!.id),
+    ]) {
+      world.requests = [];
+      world.onRequest = () => {
+        if (world.requests.length === 2) change();
+      };
+      expect((await failure(send())).code).toBe("conflict");
+      expect(countOf("PUT")).toBe(0);
+    }
   });
 
   test("by default a simulated Tank and local browsers get sessions", async () => {
@@ -622,7 +807,31 @@ describe("pull into Tank", () => {
     const error = await failure(run((sync) => push(sync, both)));
     expect(error).toMatchObject({ code: "failed" });
     expect(error.message).toContain("Sent before that: 1 of 2.");
-    expect((await run((sync) => sync.receipts())).default).toMatchObject({ origins: 1, failed: 1 });
+    const receipt = await shownReceipt();
+    expect(receipt).toMatchObject({ origins: 1, interrupted: 1, failed: 0 });
+    // What the user reads names the reason, and it is not the size of a site.
+    expect(receiptNotice(receipt)).toBe(
+      "1 site not confirmed: the sync stopped early. Sync again to send the rest.",
+    );
+    expect(syncStatusLine(SESSION_SYNC_DEFAULTS, { default: receipt })).toBe(
+      "Synced · 1 site to the Tank workspace · Stopped early, 1 site not confirmed · End-to-end encrypted",
+    );
+  });
+
+  test("an answer to a PUT that is too large says nothing about the size of the site", async () => {
+    let puts = 0;
+    world.onRequest = () => {
+      if (world.requests.at(-1)?.method === "PUT" && (puts += 1) === 2) {
+        world.putAnswer = () => new Response("x".repeat(70_000));
+      }
+    };
+    const sites = ["https://github.com", "https://news.example"];
+    const error = await failure(run((sync) => push(sync, sites)));
+    expect(error.code).toBe("invalid_response");
+    const receipt = await shownReceipt();
+    expect(receipt).toMatchObject({ origins: 1, interrupted: 1 });
+    expect(receipt).not.toHaveProperty("tooLarge");
+    expect(receiptNotice(receipt)).not.toContain("too much data");
   });
 
   test("leaves out a cookie of a public suffix, and seals the others", async () => {
@@ -806,7 +1015,8 @@ describe("pull into Tank", () => {
     expect(alone.code).toBe("too_large");
     expect(world.tank.sealed()).toEqual([]);
     const receipt = await run((sync) => push(sync, ["https://big.example", "https://github.com"]));
-    expect(receipt).toMatchObject({ origins: 1, skipped: 0, failed: 1 });
+    expect(receipt).toMatchObject({ origins: 1, skipped: 0, tooLarge: 1, failed: 0 });
+    expect(receiptNotice(receipt)).toBe("1 site left out: too much data.");
     expect(world.tank.sealed().map(({ origin }) => origin)).toEqual(["https://github.com"]);
   });
 
@@ -1074,7 +1284,30 @@ describe("apply from Tank", () => {
     expect(world.pages.get("https://github.com")?.local.has("theme")).toBe(false);
     expect(world.pages.has("https://news.example")).toBe(false);
     expect(world.store.sessionSyncLedger).toBeUndefined();
-    expect(world.store.sessionSyncReceipts).toBeUndefined();
+    // Chrome has a cookie of the first site, so that one counts as restored in part.
+    expect(await shownReceipt()).toMatchObject({ origins: 0, partial: 1, interrupted: 1 });
+  });
+
+  test("a failure after the first site leaves a receipt of what Chrome already has", async () => {
+    keep(
+      await sealed(bundleFor("https://github.com")),
+      await sealed(bundleFor("https://news.example", { ...bare, localStorage: { a: "1" } })),
+      await sealed(bundleFor("https://later.example", { ...bare, localStorage: { a: "1" } })),
+    );
+    // The list, the first bundle, and then nothing more.
+    world.onRequest = () => {
+      if (world.requests.length === 3) world.status = 401;
+    };
+    const error = await failure(run((sync) => apply(sync)));
+    expect(error).toMatchObject({
+      code: "not_connected",
+      message: "Tank did not accept this sign-in. Connect again.",
+    });
+    expect(world.requests).toHaveLength(3);
+    expect(world.cookiesSet).toHaveLength(1);
+    const receipt = await shownReceipt();
+    expect(receipt).toMatchObject({ direction: "apply", origins: 1, partial: 0, interrupted: 2 });
+    expect(receiptNotice(receipt)).toContain("2 sites not reached: it stopped early.");
   });
 
   test("measures the whole bundle in bytes before it looks at it", async () => {
@@ -1212,18 +1445,18 @@ describe("apply from Tank", () => {
         }),
       );
     world.answer = endless;
-    expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("invalid_response");
     expect(cancelled).toBe(true);
     expect(pulled).toBeLessThan(40);
 
     pulled = 0;
     expect((await failure(run((sync) => push(sync, ["https://github.com"])))).code).toBe(
-      "too_large",
+      "invalid_response",
     );
     expect(pulled).toBeLessThan(5);
 
     world.answer = () => new Response("{}", { headers: { "content-length": "99000000" } });
-    expect((await failure(run((sync) => apply(sync)))).code).toBe("too_large");
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("invalid_response");
     expect(world.cookiesSet).toEqual([]);
   });
 

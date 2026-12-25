@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
 import { Effect, Layer } from "effect";
 import { describe, expect } from "vitest";
+import { SESSION_SYNC_DEFAULTS } from "../src/contracts/session-sync.ts";
 import {
   ACTIVITY_KEY,
   SETTINGS_KEY,
@@ -219,7 +220,7 @@ describe("settings-store", () => {
         expect(sessionSync).toMatchObject({
           enabled: true,
           what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
-          targets: { browserTee: true, desktop: true, wasmBrowser: true, homeCvm: false },
+          sharedAccessConfirmed: true,
           requireVerifiedHardware: false,
           workspaceId: "default",
         });
@@ -285,7 +286,7 @@ describe("settings-store", () => {
         problem: "malformed_policy",
         workspaceId: "",
         requireVerifiedHardware: true,
-        targets: { homeCvm: false },
+        sharedAccessConfirmed: false,
       });
       expect(sessionSync.excludedDomains).toContain("chase.com");
 
@@ -301,6 +302,24 @@ describe("settings-store", () => {
     }).pipe(Effect.provide(makeStoreLayer(damaged()))),
   );
 
+  it.effect("an earlier choice of places has to be confirmed, also after other writes", () => {
+    const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
+    const targets = { browserTee: true, desktop: false, wasmBrowser: true, homeCvm: false };
+    const store = { [SETTINGS_KEY]: { sessionSync: { ...earlier, targets } } };
+    return Effect.gen(function* () {
+      const svc = yield* SettingsStore;
+      const confirmed = svc
+        .getSettings()
+        .pipe(Effect.map(({ sessionSync }) => sessionSync.sharedAccessConfirmed));
+      expect(yield* confirmed).toBe(false);
+      yield* svc.setSettings({ sessionMinutes: 60 });
+      yield* svc.patchSessionSync({ what: { openTabs: false } });
+      expect(yield* confirmed).toBe(false);
+      yield* svc.patchSessionSync({ sharedAccessConfirmed: true });
+      expect(yield* confirmed).toBe(true);
+    }).pipe(Effect.provide(makeStoreLayer(store)));
+  });
+
   it.effect("changes to the sync policy made at the same time are all kept", () =>
     Effect.gen(function* () {
       const svc = yield* SettingsStore;
@@ -310,7 +329,7 @@ describe("settings-store", () => {
           svc.patchSessionSync({ excludedDomains: { add: ["one.test"] } }),
           svc.patchSessionSync({ excludedDomains: { add: ["two.test"], remove: ["chase.com"] } }),
           svc.patchSessionSync({ what: { openTabs: false } }),
-          svc.patchSessionSync({ what: { indexedDb: true }, targets: { desktop: false } }),
+          svc.patchSessionSync({ what: { indexedDb: true } }),
           svc.patchSessionSync({ allowedDomains: { workspaceId: "work", add: ["corp.test"] } }),
           svc.setSettings({ sessionMinutes: 60 }),
         ],
@@ -322,7 +341,6 @@ describe("settings-store", () => {
         enabled: true,
         requireVerifiedHardware: false,
         what: { cookiesAndAuth: true, openTabs: false, siteStorage: true, indexedDb: true },
-        targets: { browserTee: true, desktop: false },
         workspaces: [
           { id: "default", allowedDomains: [] },
           { id: "personal", allowedDomains: [] },

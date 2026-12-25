@@ -98,6 +98,7 @@ export class FakeTank {
     verifiedConfidential: false,
   };
   perWorkspace = 64;
+  total = 200;
   /** What `keep` gives as the fingerprint of the key. */
   fingerprint: string | undefined;
   readonly token: string;
@@ -183,7 +184,7 @@ export class FakeTank {
               (given.origin ?? origin) === origin,
           )
           .map(({ envelope: _envelope, ...summary }) => summary);
-        return this.#answer({ bundles, count: bundles.length, limit: 200 });
+        return this.#answer({ bundles, count: bundles.length, limit: this.total });
       }
       if (request.method === "DELETE") {
         const all = names.join() === "all" && given.all === "true";
@@ -212,7 +213,7 @@ export class FakeTank {
   });
   #refuse = (status: number, code: string): TankReply => ({
     status,
-    body: { ...this.posture, code, message: "In Tank's own words." },
+    body: { code, message: "In Tank's own words.", retryable: false },
   });
 
   #put(text: string): TankReply {
@@ -236,7 +237,9 @@ export class FakeTank {
       return this.#refuse(409, "browser_sessions.version_conflict");
     }
     const mine = this.#records.filter((record) => record.workspaceId === workspaceId).length;
-    if (!old && mine >= this.perWorkspace) return this.#refuse(429, "browser_sessions.limit");
+    if (!old && (mine >= this.perWorkspace || this.#records.length >= this.total)) {
+      return this.#refuse(429, "browser_sessions.limit");
+    }
     this.#clock += 1;
     const summary = {
       id: old?.id ?? `bsess_${randomBytes(16).toString("hex")}`,

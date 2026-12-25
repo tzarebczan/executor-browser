@@ -44,15 +44,24 @@ export interface TankSessionTransport {
 const syncError = (code: SyncErrorCode, message: string) => new SessionSyncError({ code, message });
 
 const notConnected = () => syncError("not_connected", "Connect to Tank first.");
+const notAnOrigin = () =>
+  syncError(
+    "not_connected",
+    "Session sync needs a server address without a login, path, query or fragment, such as https://tank.example.",
+  );
 const invalidRequest = () => syncError("invalid", "That is not a valid request to Tank.");
 const invalidAnswer = () =>
   syncError("invalid_response", "The server's answer is not one that this extension knows.");
 
-/** Null unless the address is https, or http on this computer, without a login in it. */
+/**
+ * The address, when it is https, or http on this computer, and nothing but an origin. Anything more is
+ * refused and not cut off: a Tank under a path is not the one at the root of its host.
+ */
 function tankOrigin(address: string): string | null {
   if (!isAllowedExecutorOrigin(address)) return null;
   const url = new URL(address.trim());
-  return url.username || url.password ? null : url.origin;
+  // Also covers an empty query or fragment, which `search` and `hash` do not show.
+  return url.href === `${url.origin}/` ? url.origin : null;
 }
 
 /** The text of an answer, or null as soon as it is larger than `limit`. */
@@ -137,8 +146,9 @@ export function makeTankSessionTransport(
   tank: { readonly address: string; readonly token: string },
 ): Answer<TankSessionTransport> {
   const origin = tankOrigin(tank.address);
+  if (origin === null) return Effect.fail(tank.address.trim() ? notAnOrigin() : notConnected());
   // Anything else could not be a header, and an error about it could quote it.
-  if (origin === null || !/^[\x21-\x7e]+$/.test(tank.token)) return Effect.fail(notConnected());
+  if (!/^[\x21-\x7e]+$/.test(tank.token)) return Effect.fail(notConnected());
 
   const send = <A>(
     request: {
@@ -179,7 +189,8 @@ export function makeTankSessionTransport(
         );
       }
       if (text === null) {
-        return yield* syncError("too_large", "The server's answer is too large to be read.");
+        // About the answer, not the session: Tank may well have stored what was sent.
+        return yield* syncError("invalid_response", "The server's answer is too large to be read.");
       }
       const answer = Option.getOrNull(decode(parseJson(text)));
       if (response.status !== 200 || answer === null || !about(answer)) {
