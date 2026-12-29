@@ -1393,9 +1393,9 @@ const handleRequest = (request: RuntimeRequest) =>
             Effect.as({ ok: true as const }),
             Effect.catch(() =>
               Effect.succeed({
-                ok: false as const,
-                error:
-                  "The workspace is forgotten, but the sites chosen in it are still stored. Add it and forget it again.",
+                ok: true as const,
+                warning:
+                  "The workspace is forgotten, but some local sync data for it could not be removed.",
               }),
             ),
           );

@@ -220,12 +220,17 @@ describe("forgetting a workspace", () => {
     expect(await has("work")).toBe(false);
     expect(choices()).toEqual({ personal: SITES });
 
-    // The workspace is gone, so the answer must not claim that nothing happened.
+    // The workspace is gone, so this is no failure, but the user hears what stayed behind.
+    const warning =
+      "The workspace is forgotten, but some local sync data for it could not be removed.";
     world.failingKey = "sessionSyncChoices";
-    const half = await patch({ removeWorkspace: "personal" });
-    expect(half.ok).toBe(false);
-    expect(half.error).toMatch(/workspace is forgotten, but/);
+    expect(await patch({ removeWorkspace: "personal" })).toEqual({ ok: true, warning });
     expect(await has("personal")).toBe(false);
+
+    await patch({ addWorkspace: "again" });
+    world.store.sessionSyncReceipts = { again: {} };
+    world.failingKey = "sessionSyncReceipts";
+    expect(await patch({ removeWorkspace: "again" })).toEqual({ ok: true, warning });
   });
 });
 

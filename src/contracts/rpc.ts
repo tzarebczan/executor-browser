@@ -175,7 +175,8 @@ export interface RuntimeResponses {
   readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
   readonly ClearActivity: { readonly ok: true };
   readonly DiscoverSyncSites: OrRefused<SyncDiscovery>;
-  readonly PatchSessionSync: OrRefused<unknown>;
+  /** `warning`: the change was saved, but something it should have taken along is still there. */
+  readonly PatchSessionSync: OrRefused<{ readonly warning?: string }>;
   readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ListSynced: OrRefused<SyncedSites>;

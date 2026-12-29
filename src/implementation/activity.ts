@@ -114,7 +114,8 @@ function keyDetail(keys: readonly unknown[]): string {
   if (!parsed.ok) return KEY_NOT_KEPT;
   const { key, modifiers } = parsed.value;
   const typesText = key.length < 3 && !modifiers.some((name) => name !== "Shift");
-  return typesText ? KEY_NOT_KEPT : clean([...modifiers, key].join("+"));
+  // By its name, because a space at the end would be trimmed away.
+  return typesText ? KEY_NOT_KEPT : clean([...modifiers, key === " " ? "Space" : key].join("+"));
 }
 
 const TAGS = new Set(

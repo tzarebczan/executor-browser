@@ -164,6 +164,8 @@ function makeTestHarness(initial: ExtensionStatus) {
     synced: [] as SyncedSite[],
     otherWorkspaces: [] as Array<{ id: string; count: number }>,
     pauseFails: false,
+    /** What the background says about a workspace that it could only forget in part. */
+    cleanupWarning: "",
     /** A second panel takes another sync key. */
     useKeyElsewhere: () => {
       control.synced = control.synced.map((site) => ({ ...site, ownKey: !site.ownKey }));
@@ -318,6 +320,9 @@ function makeTestHarness(initial: ExtensionStatus) {
               if (problem) return { ok: false as const, error: problem };
               const sessionSync = applySessionSyncPatch(current.settings.sessionSync, patch);
               current = { ...current, settings: { ...current.settings, sessionSync } };
+              if (patch.removeWorkspace !== undefined && control.cleanupWarning) {
+                return { ok: true as const, warning: control.cleanupWarning };
+              }
               return { ok: true as const };
             },
             DiscoverSyncSites: () => ({
@@ -1927,6 +1932,39 @@ describe("panel UI", () => {
     await press("Switch to workspace Elsewhere");
     expect((await screen.findByRole("alert")).textContent).toMatch(/32 workspaces/);
     expect(policy().workspaceId).toBe("w3");
+  });
+
+  test("a workspace that was forgotten only in part says so, also after the switch", async () => {
+    const base = makeStatus();
+    const sessionSync = applySessionSyncPatch(SESSION_SYNC_DEFAULTS, {
+      addWorkspace: "elsewhere",
+      workspaceId: "elsewhere",
+    });
+    // The panel may hear of the new settings before the answer arrives, or after it.
+    for (const settingsFirst of [false, true]) {
+      const { control } = renderPanel(makeStatus({ settings: { ...base.settings, sessionSync } }));
+      control.cleanupWarning = "Some local sync data could not be removed.";
+      const held = gate();
+      if (settingsFirst) control.gates.PatchSessionSync = held.promise;
+      await press("Forget this workspace here");
+      if (settingsFirst) {
+        act(() => control.patchElsewhere({ removeWorkspace: "elsewhere", workspaceId: "default" }));
+        await waitFor(() => expect(workspacePicker().value).toBe("default"));
+        held.open();
+      }
+      await waitFor(() => expect(workspacePicker().value).toBe("default"));
+      const said = await screen.findByText("Some local sync data could not be removed.");
+      expect(said.getAttribute("role")).toBe("alert");
+      expect(screen.queryByText(/Not saved/)).toBeNull();
+
+      // Still there when the settings are read again, and gone with the next answer.
+      act(() => control.patchElsewhere({ workspaceId: "work" }));
+      await waitFor(() => expect(workspacePicker().value).toBe("work"));
+      expect(screen.getByRole("alert").textContent).toBe(control.cleanupWarning);
+      await press("Refresh");
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      cleanup();
+    }
   });
 
   test("the display address has a line of its own, and breaks only between its parts", async () => {

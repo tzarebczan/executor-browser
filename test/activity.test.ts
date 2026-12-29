@@ -166,6 +166,9 @@ describe("activity", () => {
   test.each([
     [{ key: "Enter" }, "Enter"],
     [{ key: "k", modifiers: ["Control"] }, "Control+k"],
+    [{ key: " ", modifiers: ["Control"] }, "Control+Space"],
+    [{ key: " " }, "Key not retained"],
+    [{ key: " ", modifiers: ["Shift"] }, "Key not retained"],
     [{ key: "h" }, "Key not retained"],
     [{ key: "H", modifiers: ["Shift"] }, "Key not retained"],
     [{ key: "hunter2" }, "Key not retained"],
@@ -333,6 +336,8 @@ describe("activity", () => {
     const failed = { ok: false, code: "TIMEOUT", error: "x" };
     const entries = [
       entryOf("press", { key: "+", modifiers: ["Control"] }),
+      entryOf("press", { key: " ", modifiers: ["Control"] }),
+      entryOf("hotkey", { keys: ["Control", "Shift", " "] }),
       entryOf("press", { key: "a" }),
       entryOf("hotkey", { keys: ["Control", "Shift", "k"] }),
       entryOf("find", { selector: "#a > b" }),

@@ -189,8 +189,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   const patchSessionSyncAtom = runtime.fn((patch: SessionSyncPatch, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      yield* accepted(yield* client.call({ _tag: "PatchSessionSync", patch }));
+      const { warning } = yield* accepted(yield* client.call({ _tag: "PatchSessionSync", patch }));
       get.refresh(statusAtom);
+      return warning;
     }),
   );
 

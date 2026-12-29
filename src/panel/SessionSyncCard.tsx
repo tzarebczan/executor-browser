@@ -432,7 +432,8 @@ export function SessionSyncCard({
   const [confirmClear, setConfirmClear] = useState(false);
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [notice, setNotice] = useState<(Notice & { readonly scope: string }) | null>(null);
+  /** Its scope is null when it is about none of what is shown, so that a switch can't hide it. */
+  const [notice, setNotice] = useState<(Notice & { readonly scope: string | null }) | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
   const [operation, setOperation] = useState<Operation | null>(null);
   const [saves, setSaves] = useState(0);
@@ -452,7 +453,7 @@ export function SessionSyncCard({
   if (!sameBinding(reviewed.binding, binding)) {
     setReviewed({ binding, scope, what });
     if (reviewed.scope !== scope) {
-      setNotice(null);
+      setNotice((current) => (current?.scope === null ? current : null));
       setSynced(null);
       setTakenAway(new Set());
       setConfirmClear(false);
@@ -487,6 +488,7 @@ export function SessionSyncCard({
       try {
         const exit = await patchPolicy(patch);
         if (Exit.isFailure(exit)) failed(`Not saved. ${failureText(exit)}`);
+        else if (exit.value) setNotice({ text: exit.value, bad: true, scope: null });
       } catch {
         failed("Not saved. Try again.");
       } finally {
@@ -899,7 +901,7 @@ export function SessionSyncCard({
         </div>
       )}
 
-      {notice?.scope === scope && (
+      {notice && (notice.scope === null || notice.scope === scope) && (
         <p
           role={notice.bad ? "alert" : "status"}
           className={cn("text-xs", notice.bad ? "text-destructive" : "text-muted-foreground")}
