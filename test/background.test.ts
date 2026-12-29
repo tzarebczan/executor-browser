@@ -170,6 +170,23 @@ afterEach(async () => {
   world.icons = [];
 });
 
+describe("changes from two windows at once", () => {
+  test("only one of two gets the last place for a workspace, and the other hears why", async () => {
+    const add = (id: string) =>
+      ask<{ ok: boolean; error?: string }>({
+        _tag: "PatchSessionSync",
+        patch: { addWorkspace: id, workspaceId: id },
+      });
+    for (let index = 0; index < 28; index++) expect(await add(`w${index}`)).toEqual({ ok: true });
+    const answers = await Promise.all([add("one"), add("two")]);
+    expect(answers.map(({ ok }) => ok)).toEqual([true, false]);
+    expect(answers[1]?.error).toMatch(/32 workspaces/);
+    const { sessionSync } = (await status()).settings;
+    expect(sessionSync.workspaces).toHaveLength(32);
+    expect(sessionSync.workspaceId).toBe("one");
+  });
+});
+
 describe("the pause in the background worker", () => {
   test("take over ends the script and lets go of the tab before the pause is saved", async () => {
     send("long", "evaluate", { tabId: 1, expression: "for (;;) {}" });

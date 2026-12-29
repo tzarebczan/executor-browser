@@ -730,10 +730,10 @@ export function PanelApp({
               }
             />
             <span>
-              Allow sensitive screenshots
+              Allow sensitive screenshots and PDFs
               <span className="block text-muted-foreground">
                 Pages with a password in use, and sites excluded from sync. Tank&apos;s own pages
-                are never captured.
+                are never captured or printed.
               </span>
             </span>
           </label>

@@ -1,4 +1,4 @@
-import { useAtomSet } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Exit } from "effect";
@@ -504,11 +504,13 @@ export function SessionSyncCard({
   const run = async (
     name: Operation,
     work: () => Promise<(Notice & { readonly scope?: string }) | null>,
+    /** For what the user did not ask for: it leaves the last answer where it is. */
+    quiet = false,
   ) => {
     if (running.current) return;
     running.current = true;
     setOperation(name);
-    setNotice(null);
+    if (!quiet) setNotice(null);
     try {
       const outcome = await work();
       if (outcome) setNotice({ scope, ...outcome });
@@ -664,16 +666,27 @@ export function SessionSyncCard({
       const exit = await setSyncKey(keyDraft);
       setKeyDraft("");
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
-      const done = "This browser now uses that sync key.";
-      if (!synced) return { text: done, bad: false };
-      // Which sessions have another key was worked out with the old one.
+      return { text: "This browser now uses that sync key.", bad: false };
+    });
+
+  // Which sessions have another key was worked out with the old one, so a list on screen is read
+  // again, after whatever runs now. This also covers a key that was taken in another panel.
+  const keyChanges = useAtomValue(atoms.syncKeyChangesAtom);
+  const keySeen = useRef(keyChanges);
+  useEffect(() => {
+    if (busy || keySeen.current === keyChanges) return;
+    keySeen.current = keyChanges;
+    if (!synced) return;
+    const readAgain = async (): Promise<Notice | null> => {
       setSynced(null);
       setConfirmClear(false);
       const answer = await readSynced();
-      return "text" in answer
-        ? { text: `${done} The synced sessions could not be read again: ${answer.text}`, bad: true }
-        : { text: done, bad: false };
-    });
+      if (!("text" in answer)) return null;
+      const text = `The sync key changed, but the synced sessions could not be read again: ${answer.text}`;
+      return { text, bad: true };
+    };
+    queueMicrotask(() => void run("list", readAgain, true));
+  });
 
   const activeHost = hostOfUrl(activeUrl);
   const activeExclusions = activeHost ? exclusionsOf(`https://${activeHost}`, policy) : [];

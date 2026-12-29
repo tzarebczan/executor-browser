@@ -277,6 +277,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
+  /** Counts the changes of the sync key, wherever they were made. */
+  const syncKeyChangesAtom = Atom.make(0);
+
   const subscribeStorageAtom = runtime.atom((get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -286,6 +289,8 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
         get.refresh(shortcutAtom);
       });
       get.addFinalizer(unsubscribe);
+      let changes = 0;
+      get.addFinalizer(client.onSyncKeyChange(() => get.set(syncKeyChangesAtom, ++changes)));
       return true;
     }),
   );
@@ -319,6 +324,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     setSyncKeyAtom,
     openSidePanelAtom,
     shortcutAtom,
+    syncKeyChangesAtom,
     subscribeStorageAtom,
   };
 }

@@ -294,6 +294,12 @@ export const SyncErrorCode = Schema.Literals([
 ]);
 export type SyncErrorCode = typeof SyncErrorCode.Type;
 
+/** A change of the policy that would not be made, with the reason in words for the user. */
+export class PolicyPatchRefused extends Schema.TaggedError<PolicyPatchRefused>()(
+  "PolicyPatchRefused",
+  { message: Schema.String },
+) {}
+
 /** Its messages are fixed sentences. They never quote a cookie, a stored value or a key. */
 export class SessionSyncError extends Schema.TaggedError<SessionSyncError>()("SessionSyncError", {
   code: SyncErrorCode,

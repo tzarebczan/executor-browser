@@ -33,7 +33,7 @@ By default, automation stays in the **tab group created and owned by the extensi
 
 The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to Executor as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
 
-Every screenshot and every PDF first asks each frame for its origin, whether a password field is in use, and how many frames it holds. The checks run in this order: every frame must have answered; no frame may show a protected server; then **Allow sensitive screenshots** lifts the rest, which are the exclusion list and password fields in use. The first two hold whatever that setting says. `access-policy.ts` alone decides which servers are protected, for tools, screenshots and sync.
+Every screenshot and every PDF first asks each frame for its origin, whether a password field is in use, and how many frames it holds. The checks run in this order: every frame must have answered; no frame may show a protected server; then **Allow sensitive screenshots and PDFs** lifts the rest, which are the exclusion list and password fields in use. The first two hold whatever that setting says. `access-policy.ts` alone decides which servers are protected, for tools, screenshots and sync.
 
 ## Session sync
 

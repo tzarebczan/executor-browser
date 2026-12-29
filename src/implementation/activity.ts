@@ -117,17 +117,61 @@ function keyDetail(keys: readonly unknown[]): string {
   return typesText ? KEY_NOT_KEPT : clean([...modifiers, key].join("+"));
 }
 
-/** Without the values that a selector compares with: they are text of the page, such as a code. */
-const selectorShape = (selector: unknown): string =>
-  String(selector)
-    .replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/gs, "…")
-    .replace(/["'].*$/s, "…")
-    .replace(/\[\s*([^\]=~|^$*\s]+)[^\]]*(?:\]|$)/g, "[$1]")
-    .replace(/(:(?:has-text|text|contains)[\w-]*)\([^)]*(?:\)|$)/gi, "$1(…)")
-    .replace(/=.*$/s, "=…");
+const CLOSER: Readonly<Record<string, string>> = { "(": ")", "[": "]", '"': '"', "'": "'" };
+/** What these hold is a selector again. Any other parentheses may hold text of the page. */
+const HOLDS_SELECTOR = /(?<!\\):(?:not|is|where|has|host|host-context|slotted|nth-[\w-]+)$/i;
+/** Far more than is shown. The rest is dropped like any other unfinished end. */
+const MAX_SELECTOR = 500;
+
+/** Where the quote, bracket or parenthesis at `open` ends. Null: it never does, or not in order. */
+function closerOf(text: string, open: number): number | null {
+  const wanted = [CLOSER[text[open]!]!];
+  for (let at = open + 1; at < text.length; at++) {
+    const char = text[at]!;
+    const next = wanted.at(-1)!;
+    if (char === "\\") at++;
+    else if (char === next) {
+      wanted.pop();
+      if (wanted.length === 0) return at;
+    } else if (next === '"' || next === "'") continue;
+    else if (Object.hasOwn(CLOSER, char)) wanted.push(CLOSER[char]!);
+    else if (char === ")" || char === "]") return null;
+  }
+  return null;
+}
+
+/**
+ * Without the values that a selector compares with: they are text of the page, such as a code.
+ * Whatever comes after something that is not closed is dropped too.
+ */
+function selectorShape(selector: string): string {
+  let shape = "";
+  for (let at = 0; at < selector.length; at++) {
+    const char = selector[at]!;
+    if (char === "\\") {
+      shape += selector.slice(at, at + 2);
+      at++;
+    } else if (char === "=") return `${shape}=…`;
+    else if (char === "/" && selector[at + 1] === "*") return `${shape}…`;
+    else if (char === ")" || char === "]") return shape;
+    else if (!Object.hasOwn(CLOSER, char)) shape += char;
+    else {
+      const end = closerOf(selector, at);
+      const inside = selector.slice(at + 1, end ?? selector.length);
+      if (char === "[") {
+        shape += `[${/^\s*([\p{L}_-][\p{L}\p{N}_-]*)/u.exec(inside)?.[1] ?? "…"}]`;
+      } else if (char === "(") {
+        shape += HOLDS_SELECTOR.test(shape) ? `(${selectorShape(inside)})` : "(…)";
+      } else shape += "…";
+      if (end === null) return shape;
+      at = end;
+    }
+  }
+  return shape;
+}
 
 const selectorDetail = (selector: unknown, label = "Selector"): string =>
-  clean(`${label} ${selectorShape(selector)}`, 90);
+  clean(`${label} ${selectorShape(String(selector).slice(0, MAX_SELECTOR))}`, 90);
 
 const FAILED = "The action failed.";
 /** What an error says itself may quote the page, a typed key or an address, so it is not kept. */
@@ -346,8 +390,8 @@ const splitKeys = (text: string): readonly string[] => {
 };
 
 /**
- * Earlier versions kept typed keys, searched text and whole selectors. Null: this kind of entry
- * never had any.
+ * For an entry of an earlier version, which kept typed keys, searched text and whole selectors.
+ * Null: this kind of entry never had any.
  */
 function withoutPageText(summary: unknown, detail: string): string | null {
   switch (summary) {
@@ -356,11 +400,8 @@ function withoutPageText(summary: unknown, detail: string): string | null {
       return keyDetail(splitKeys(detail));
     case "Found page elements":
     case "Waited for page state":
-      return detail.startsWith("Selector ")
-        ? selectorDetail(detail.slice(9))
-        : /^Site [\w.:[\]-]+$/.test(detail)
-          ? detail
-          : TEXT_NOT_KEPT;
+      // It may be the searched text itself, whatever it looks like.
+      return TEXT_NOT_KEPT;
     case "Clicked a page element":
       return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
     case "Typed into a page":
@@ -382,11 +423,18 @@ export function modernizeActivityEntry<T extends Record<string, unknown>>(entry:
   let changed = false;
   const next: Record<string, unknown> = { ...entry };
   const detail =
-    typeof entry.detail === "string" && entry.detail
+    entry.scrubbed !== true && typeof entry.detail === "string" && entry.detail
       ? withoutPageText(entry.summary, entry.detail)
       : null;
-  for (const field of ["message", "summary", "detail"] as const) {
-    const updated = field === "detail" && detail !== null ? detail : modernizeText(entry[field]);
+  if (detail !== null) {
+    next.detail = detail;
+    next.scrubbed = true;
+    changed = true;
+  }
+  // The detail of a cleaned entry is as it should be.
+  const fields = next.scrubbed === true ? ["message", "summary"] : ["message", "summary", "detail"];
+  for (const field of fields) {
+    const updated = modernizeText(entry[field]);
     if (updated !== entry[field]) {
       next[field] = updated;
       changed = true;
@@ -455,5 +503,6 @@ export function browserActivityEntry(
     outcome: ok ? "ok" : "error",
     error: ok ? "" : errorText(result?.code),
     message: `${actor}: ${operation.summary}`,
+    scrubbed: true,
   };
 }

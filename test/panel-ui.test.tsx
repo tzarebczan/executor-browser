@@ -143,6 +143,7 @@ const emptyReceipt = {
 function makeTestHarness(initial: ExtensionStatus) {
   let current = initial;
   let changed = () => {};
+  let keyChanged = () => {};
   const calls: RuntimeRequest[] = [];
   const control = {
     /** Holds back the answer to a request until it settles. */
@@ -163,6 +164,11 @@ function makeTestHarness(initial: ExtensionStatus) {
     synced: [] as SyncedSite[],
     otherWorkspaces: [] as Array<{ id: string; count: number }>,
     pauseFails: false,
+    /** A second panel takes another sync key. */
+    useKeyElsewhere: () => {
+      control.synced = control.synced.map((site) => ({ ...site, ownKey: !site.ownKey }));
+      keyChanged();
+    },
     /** What a removal finds in Tank. */
     removal: "removed" as "removed" | "absent" | "replaced",
     /** What the browser says about the shortcut: "" for none, null when it can't tell. */
@@ -394,7 +400,7 @@ function makeTestHarness(initial: ExtensionStatus) {
             },
             GetSyncKey: () => ({ ok: true as const, syncKey: "tank-sync-1.preview" }),
             SetSyncKey: () => {
-              control.synced = control.synced.map((site) => ({ ...site, ownKey: !site.ownKey }));
+              control.useKeyElsewhere();
               return { ok: true as const };
             },
           }),
@@ -411,6 +417,10 @@ function makeTestHarness(initial: ExtensionStatus) {
     readShortcut: () => Effect.sync(() => control.shortcut),
     onStorageChange: (listener) => {
       changed = listener;
+      return () => undefined;
+    },
+    onSyncKeyChange: (listener) => {
+      keyChanged = listener;
       return () => undefined;
     },
   });
@@ -780,6 +790,7 @@ describe("panel UI", () => {
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
       readShortcut: () => Effect.succeed(null),
+      onSyncKeyChange: () => () => undefined,
       onStorageChange: (listener) => {
         listenerBox.current = listener;
         return () => {
@@ -914,6 +925,7 @@ describe("panel UI", () => {
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
       readShortcut: () => Effect.succeed(null),
+      onSyncKeyChange: () => () => undefined,
       onStorageChange: (listener) => {
         listenerBox.current = listener;
         return () => {
@@ -1817,6 +1829,73 @@ describe("panel UI", () => {
     await useKey();
     await screen.findByText(/Another sync key/);
     expect(listed()).toBe(2);
+    expect(screen.getByText(/This browser now uses that sync key\./)).toBeTruthy();
+  });
+
+  test("a sync key taken in another panel marks the sessions listed here anew", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    const listed = () => calls.filter((call) => call._tag === "ListSynced").length;
+    await screen.findByRole("switch", { name: "Session sync" });
+    act(() => control.useKeyElsewhere());
+    expect(listed()).toBe(0);
+    control.synced = [onTank()];
+    await press("Refresh");
+    await screen.findByText("github.com");
+    act(() => control.useKeyElsewhere());
+    await screen.findByText(/Another sync key/);
+    expect(listed()).toBe(2);
+
+    // It also comes while the list is being read with the old key.
+    const held = gate();
+    control.gates.ListSynced = held.promise;
+    await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+    await press("Refresh");
+    act(() => control.useKeyElsewhere());
+    held.open();
+    await waitFor(() => expect(listed()).toBe(4));
+    await waitFor(() => expect(screen.queryByText(/Another sync key/)).toBeNull());
+    expect(screen.getByText("github.com")).toBeTruthy();
+  });
+
+  test("the live client hears of the sync key, and of nothing else, on that line", () => {
+    const listeners = new Set<(changes: Record<string, unknown>, area: string) => void>();
+    const had = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+    const onChanged = {
+      addListener: (listener: never) => listeners.add(listener),
+      removeListener: (listener: never) => listeners.delete(listener),
+    };
+    Object.defineProperty(globalThis, "chrome", {
+      value: { storage: { onChanged } },
+      configurable: true,
+    });
+    try {
+      let heard = 0;
+      const stop = Effect.runSync(
+        Effect.gen(function* () {
+          return (yield* ExtensionClient).onSyncKeyChange(() => (heard += 1));
+        }).pipe(Effect.provide(ExtensionClientLive)),
+      );
+      const fire = (key: string, area: string) =>
+        [...listeners].forEach((listener) => listener({ [key]: { newValue: "x" } }, area));
+      fire("settings", "local");
+      fire("sessionSyncKey", "session");
+      expect(heard).toBe(0);
+      fire("sessionSyncKey", "local");
+      expect(heard).toBe(1);
+      stop();
+      expect(listeners.size).toBe(0);
+    } finally {
+      if (had) Object.defineProperty(globalThis, "chrome", had);
+      else Reflect.deleteProperty(globalThis, "chrome");
+    }
+  });
+
+  test("the setting for sensitive screenshots says that it is about PDFs too", async () => {
+    renderPanel(makeStatus());
+    const box = await screen.findByRole("checkbox", {
+      name: /Allow sensitive screenshots and PDFs/,
+    });
+    expect(box.closest("label")?.textContent).toMatch(/never captured or printed/);
   });
 
   test("a 33rd workspace is refused where it was typed, and by the switch to one", async () => {

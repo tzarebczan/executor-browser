@@ -69,7 +69,6 @@ import {
   startDeviceAuthorization,
   type StartedDeviceAuthorization,
 } from "../implementation/oauth.ts";
-import { patchProblem } from "../implementation/session-policy.ts";
 import { SessionSync, SessionSyncLive } from "../implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../implementation/settings-store.ts";
 
@@ -1387,8 +1386,6 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const store = yield* SettingsStore;
           const { removeWorkspace } = patch;
-          const problem = patchProblem((yield* store.getSettings()).sessionSync, patch);
-          if (problem !== null) return { ok: false as const, error: problem };
           // First, so that a workspace never goes while what was chosen in it stays behind.
           if (removeWorkspace !== undefined) {
             yield* (yield* SessionSync).forgetWorkspace(removeWorkspace);
@@ -1396,8 +1393,14 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* store.patchSessionSync(patch);
           return { ok: true as const };
         }).pipe(
-          Effect.catch(() =>
-            Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
+          Effect.catch((error) =>
+            Effect.succeed({
+              ok: false as const,
+              error:
+                error._tag === "PolicyPatchRefused"
+                  ? error.message
+                  : "Chrome could not save that setting.",
+            }),
           ),
         ),
       PushSessions: ({ _tag, origins, ...binding }) =>

@@ -40,6 +40,8 @@ export const ActivityEntry = Schema.Struct({
   target: Schema.optionalKey(ActivityTarget),
   outcome: Schema.optionalKey(ActivityOutcome),
   error: Schema.optionalKey(Schema.String),
+  /** Written, or cleaned, by a version that keeps no text of a page. Older entries lack it. */
+  scrubbed: Schema.optionalKey(Schema.Boolean),
 });
 export type ActivityEntry = typeof ActivityEntry.Type;
 

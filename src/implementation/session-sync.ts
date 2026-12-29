@@ -1045,8 +1045,8 @@ export const SessionSyncLive = Layer.effect(
         };
       });
 
-    // "Sync now" must not bring back what is taken away. So the choice goes first, and when that
-    // can't be stored nothing is deleted.
+    // "Sync now" must not bring back what is taken away, and must go on sending what is not. So the
+    // choice goes once the site is gone, and nothing is deleted when the choices can't be read.
     const removeSynced = (
       binding: SyncBinding,
       { id, origin }: Pick<SyncedSite, "id" | "origin">,
@@ -1068,7 +1068,7 @@ export const SessionSyncLive = Layer.effect(
         yield* manageableFor(binding);
         // The user has not seen that one, so it stays, and so does the choice of the site.
         if (found === "replaced") return found;
-        yield* stored(
+        const forgetChoice = stored(
           choiceIn(settings).pipe(
             Effect.flatMap((origins) =>
               rememberChoice(
@@ -1078,14 +1078,27 @@ export const SessionSyncLive = Layer.effect(
             ),
           ),
         );
-        if (found === "absent") return found;
+        if (found === "absent") {
+          yield* forgetChoice;
+          return found;
+        }
+        yield* stored(choiceIn(settings));
         const removed = yield* tank.remove(id).pipe(
           Effect.as(true),
           Effect.catch((error) =>
             error.code === "not_found" ? Effect.succeed(false) : Effect.fail(error),
           ),
         );
-        if (!removed) return (yield* look) === "absent" ? "absent" : "replaced";
+        if (!removed && (yield* look) !== "absent") return "replaced";
+        yield* forgetChoice.pipe(
+          Effect.mapError(() =>
+            syncError(
+              "failed",
+              "Removed from Tank, but the browser could not save that, so Sync now would send it again. Press Remove again.",
+            ),
+          ),
+        );
+        if (!removed) return "absent";
         yield* settingsStore
           .pushActivity({ kind: "sync", message: "Removed 1 synced site from Tank" })
           .pipe(Effect.ignore);

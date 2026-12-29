@@ -120,7 +120,7 @@ The browser channel in current Executor releases accepts only the tool names and
 | **Sites agents may open** | Optional domain allowlist chips            | Any site in group |
 | **Timed window**          | `15 min` · `30 min` · `1 hour` · `2 hours` | `30 min`          |
 
-- **Screenshots and PDFs** are refused while a password field is focused or filled in, on sites excluded from session sync (also when one is embedded in another page), and when any frame of the page can't be checked. **Allow sensitive screenshots** in the side panel lifts the first two, never an argument from an agent. A page that embeds the paired server, or that can't be checked in full, is always refused.
+- **Screenshots and PDFs** are refused while a password field is focused or filled in, on sites excluded from session sync (also when one is embedded in another page), and when any frame of the page can't be checked. **Allow sensitive screenshots and PDFs** in the side panel lifts the first two, never an argument from an agent. A page that embeds the paired server, or that can't be checked in full, is always refused.
 - **`cookies` permission:** optional. Chrome asks for it the first time you press a session sync button while **Sign-in sessions & cookies** is on. Everything else works without it, and you can take it back in Chrome's extension settings.
 - No `externally_connectable`, no web-page messaging, and no local native messaging host.
 - No remote scripts, stylesheets, or CDN fonts. Geist Sans and Geist Mono are vendored locally.

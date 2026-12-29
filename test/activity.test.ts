@@ -194,6 +194,16 @@ describe("activity", () => {
     ["a:has-text(493817)", "a:has-text(…)"],
     ['input[value="4938', "input[value]"],
     ["#pay .total > button:nth-child(2)", "#pay .total > button:nth-child(2)"],
+    ["[data-x=a\\]493817]", "[data-x]"],
+    ['[data-x="a]493817"] > b', "[data-x] > b"],
+    ["a:has-text(Pay (now) 493817)", "a:has-text(…)"],
+    ["a:has-text(Pay \\) 493817) > b", "a:has-text(…) > b"],
+    ["a:has-text(Pay (now 493817) b", "a:has-text(…)"],
+    ["a:text-is(493817)", "a:text-is(…)"],
+    ["li:not([data-x=a\\]493817]):has(> a:text(493817)) b", "li:not([data-x]):has(> a:text(…)) b"],
+    ["a] 493817", "a"],
+    ["//li[contains(text(),'493817')]/a", "//li[contains]/a"],
+    ["a /* 493817 */", "a …"],
   ])("the selector %j is kept as %j", (selector, kept) => {
     expect(entryOf("click", { selector }).detail).toBe(`Selector ${kept}`);
     expect(entryOf("hover", { selector }).detail).toBe(`Selector ${kept}`);
@@ -249,6 +259,27 @@ describe("activity", () => {
       ["", "The action failed."],
       ["", "The action failed."],
     ]);
+    expect(modernizeActivity(entries)).toEqual({ entries, changed: false });
+  });
+
+  test("old text that looks like a cleaned entry is not taken for one", () => {
+    const old = (summary: string, detail: string) => ({
+      id: "old",
+      t: 1,
+      kind: "browser-use",
+      message: summary,
+      summary,
+      detail,
+    });
+    const { entries, changed } = modernizeActivity([
+      old("Waited for page state", "Site secret-code-482913"),
+      old("Found page elements", "Site secret-code-482913"),
+      old("Found page elements", "Selector secret-code-482913"),
+      old("Waited for page state", "Text not retained"),
+    ]);
+    expect(changed).toBe(true);
+    expect(entries.map(({ detail }) => detail)).toEqual(Array(4).fill("Text not retained"));
+    expect(JSON.stringify(entries)).not.toContain("482913");
     expect(modernizeActivity(entries)).toEqual({ entries, changed: false });
   });
 

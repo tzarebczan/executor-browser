@@ -2,6 +2,7 @@ import { Context, Effect, Layer } from "effect";
 import { ExtensionRpcError } from "../contracts/errors.ts";
 import { AGENT_USE_KEY } from "../contracts/activity.ts";
 import type { RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
+import { SYNC_KEY_STORAGE_KEY } from "../contracts/session-sync.ts";
 
 export class ExtensionClient extends Context.Service<
   ExtensionClient,
@@ -15,6 +16,8 @@ export class ExtensionClient extends Context.Service<
     readonly openSidePanel: () => Effect.Effect<void>;
     /** What the user set, or Chrome gave: "" for none, null when Chrome can't tell. */
     readonly readShortcut: () => Effect.Effect<string | null>;
+    /** Also for a key that was taken in another panel. */
+    readonly onSyncKeyChange: (listener: () => void) => () => void;
     readonly onStorageChange: (listener: () => void) => () => void;
   }
 >()("executor-browser/ExtensionClient") {}
@@ -85,6 +88,14 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
       },
       catch: () => null,
     }).pipe(Effect.catch(() => Effect.succeed(null))),
+  onSyncKeyChange: (listener) => {
+    const { onChanged } = chrome.storage;
+    const handler = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "local" && changes[SYNC_KEY_STORAGE_KEY]) listener();
+    };
+    onChanged.addListener(handler);
+    return () => onChanged.removeListener(handler);
+  },
   onStorageChange: (listener) => {
     const cleanups: Array<() => void> = [];
     let tabTimer: ReturnType<typeof setTimeout> | undefined;

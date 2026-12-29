@@ -665,6 +665,8 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
     readShortcut: () => Effect.succeed("Alt+Shift+P"),
+    // The sessions of the preview all have the key in use.
+    onSyncKeyChange: () => () => undefined,
     onStorageChange: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);

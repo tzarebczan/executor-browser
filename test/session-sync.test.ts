@@ -1770,6 +1770,8 @@ describe("what Tank has", () => {
       );
       world.tank.handle = handle;
       expect(world.tank.records()).toHaveLength(anew ? 1 : 0);
+      // What is still in Tank is still chosen; what is gone is not.
+      expect(await chosen()).toEqual(anew ? ["https://github.com"] : []);
       world.tank.keep([]);
     }
   });
@@ -1848,6 +1850,38 @@ describe("what Tank has", () => {
     );
     expect(written()).toEqual([]);
     expect(world.tank.records()).toHaveLength(2);
+  });
+
+  test("a removal that Tank refuses keeps the choice", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    const { handle } = world.tank;
+    world.tank.handle = (request) =>
+      request.method === "DELETE"
+        ? { status: 503, body: { code: "store_unavailable", message: "x", retryable: true } }
+        : handle.call(world.tank, request);
+    await failure(run((sync) => sync.removeSynced(binding(), sites[0]!)));
+    world.tank.handle = handle;
+    expect(world.tank.records()).toHaveLength(2);
+    expect(await chosen()).toEqual(SITES);
+  });
+
+  test("a site that is gone from Tank but could not be forgotten says so, and can be tried again", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    const github = sites.find(({ host }) => host === "github.com")!;
+    const { handle } = world.tank;
+    world.tank.handle = (request) => {
+      if (request.method === "DELETE") world.unreadable.add("sessionSyncChoices");
+      return handle.call(world.tank, request);
+    };
+    const error = await failure(run((sync) => sync.removeSynced(binding(), github)));
+    expect(error.message).toMatch(/Removed from Tank, but .*Press Remove again/);
+    world.tank.handle = handle;
+    world.unreadable.clear();
+    expect(world.tank.records()).toHaveLength(1);
+    expect(await run((sync) => sync.removeSynced(binding(), github))).toBe("absent");
+    expect(await chosen()).toEqual(["https://news.example"]);
   });
 
   test("a site that is gone from Tank already is forgotten here as well", async () => {
