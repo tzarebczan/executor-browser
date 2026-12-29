@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tank Browser",
-  "version": "0.1.1",
-  "description": "Connect Chrome to Tank or Executor: scoped tab control for your agents, and end-to-end encrypted session sync.",
+  "version": "0.2.0",
+  "description": "Let your Tank agents use this browser, take over at any time, and sync your sessions end-to-end encrypted.",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
@@ -18,6 +18,12 @@
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png"
+    }
+  },
+  "commands": {
+    "toggle-agents": {
+      "suggested_key": { "default": "Alt+Shift+P" },
+      "description": "Pause agents, or let them continue"
     }
   },
   "side_panel": {

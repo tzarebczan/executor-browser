@@ -54,9 +54,9 @@ export function tokensUrl(url: string | undefined): string | null {
 export function keyHelpLine(url: string | undefined): string {
   if (!executorOrigin(url)) return "";
   if (!tokensUrl(url)) {
-    return "This machine's Executor uses its server API key. Copy the instructions and give them to an agent here.";
+    return "This computer's server uses its own API key. Copy the instructions and give them to an agent here.";
   }
-  return "Pin it to this organization, then paste it here.";
+  return "Create a key for your organization, then paste it here.";
 }
 
 export function keyHandoff(url: string | undefined): string {
@@ -65,13 +65,13 @@ export function keyHandoff(url: string | undefined): string {
   const tokens = tokensUrl(url);
   if (!tokens) {
     return [
-      `Executor Browser is pointed at ${origin}. It needs the local Executor API key.`,
+      `The Tank Browser extension is pointed at ${origin}. It needs the API key of that local server.`,
       "Read that key on this machine and give it to me once. Do not save it in a file.",
     ].join("\n\n");
   }
   return [
-    `Executor Browser found ${origin} and is waiting for an API key.`,
+    `The Tank Browser extension found ${origin} and is waiting for an API key.`,
     `Open ${tokens} while I am signed in. Create a personal access token and pin it to the organization I use there.`,
-    "Give me the token once so I can paste it into Executor Browser. Do not save it in a file.",
+    "Give me the token once so I can paste it into the extension. Do not save it in a file.",
   ].join("\n\n");
 }

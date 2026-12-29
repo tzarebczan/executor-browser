@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { CdpTools, CdpToolsLive } from "../src/implementation/cdp-tools.ts";
 
 type EventListener = (source: { tabId?: number }, method: string, params?: unknown) => void;
@@ -127,7 +127,7 @@ describe("cdp-tools buffer isolation", () => {
         });
 
         expect(cdp.hasAttachedTab(9)).toBe(false);
-        expect(state.detachedCalls).toEqual([9]);
+        yield* Effect.promise(() => vi.waitFor(() => expect(state.detachedCalls).toEqual([9])));
 
         // Reattaching under a new access window starts with an empty buffer.
         const freshScope = {
@@ -888,6 +888,80 @@ describe("cdp-tools buffer isolation", () => {
         expect(keyRes.dialog).toEqual({ type: "alert", message: "Enter alert!" });
         emitEvent(35, "Page.javascriptDialogClosed", {});
       }).pipe(Effect.provide(CdpToolsLive)),
+    );
+  });
+});
+
+describe("letting go of a tab", () => {
+  const scope = { origin: "https://a.example", sessionId: "s1", expiresAt: null };
+  const attached = (
+    tabs: readonly number[],
+    use: (cdp: CdpTools["Service"], order: string[]) => Effect.Effect<void, Error>,
+  ) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const cdp = yield* CdpTools;
+        for (const tabId of tabs) yield* cdp.ensureAttached(tabId, scope);
+        const order: string[] = [];
+        const { detach } = chrome.debugger;
+        chrome.debugger.detach = (async (target: { tabId: number }) => {
+          order.push(`detach ${target.tabId}`);
+          await detach(target);
+        }) as typeof detach;
+        chrome.debugger.sendCommand = (async (target: { tabId: number }, method: string) => {
+          order.push(`${method} ${target.tabId}`);
+          return state.sendCommand(method);
+        }) as unknown as typeof chrome.debugger.sendCommand;
+        yield* use(cdp, order);
+      }).pipe(Effect.provide(CdpToolsLive)),
+    );
+
+  test.each(["all", "one"] as const)(
+    "asks Chrome to end the page's script first (%s)",
+    async (which) => {
+      await attached([7], (cdp, order) =>
+        Effect.gen(function* () {
+          yield* which === "all" ? cdp.detachAll() : cdp.detachTab(7);
+          expect(order).toEqual(["Runtime.terminateExecution 7", "detach 7"]);
+        }),
+      );
+    },
+  );
+
+  test("detaches also when the script can't be ended, or the page never answers", async () => {
+    for (const answer of [
+      // What Chrome tells an extension.
+      () => Promise.reject(new Error("not allowed for untrusted clients")),
+      () => new Promise(() => {}),
+    ]) {
+      await attached([7, 8], (cdp) =>
+        Effect.gen(function* () {
+          state.sendCommand = answer;
+          state.detachedCalls = [];
+          const startedAt = Date.now();
+          yield* cdp.detachAll();
+          expect(state.detachedCalls.sort()).toEqual([7, 8]);
+          expect(Date.now() - startedAt).toBeLessThan(900);
+        }),
+      );
+      state.sendCommand = () => ({});
+    }
+  });
+
+  test("a new call on that tab waits until the old hold is gone", async () => {
+    await attached([7], (cdp, order) =>
+      Effect.gen(function* () {
+        const { attach } = chrome.debugger;
+        chrome.debugger.attach = (async (target: { tabId: number }, version: string) => {
+          order.push(`attach ${target.tabId}`);
+          await attach(target, version);
+        }) as typeof attach;
+        yield* Effect.all([cdp.detachAll(), cdp.ensureAttached(7, scope)], {
+          concurrency: "unbounded",
+        });
+        expect(order.slice(0, 3)).toEqual(["Runtime.terminateExecution 7", "detach 7", "attach 7"]);
+        expect(cdp.hasAttachedTab(7)).toBe(true);
+      }),
     );
   });
 });

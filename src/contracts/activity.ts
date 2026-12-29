@@ -1,6 +1,9 @@
 import { Schema } from "effect";
 
-export const IconState = Schema.Literals(["off", "error", "live", "active"]);
+/** In `chrome.storage.session`: changes with each start and end of an agent's call, for the open panel. */
+export const AGENT_USE_KEY = "agentUse";
+
+export const IconState = Schema.Literals(["off", "error", "live", "active", "paused"]);
 export type IconState = typeof IconState.Type;
 
 export const CallerClaim = Schema.Struct({
@@ -37,6 +40,8 @@ export const ActivityEntry = Schema.Struct({
   target: Schema.optionalKey(ActivityTarget),
   outcome: Schema.optionalKey(ActivityOutcome),
   error: Schema.optionalKey(Schema.String),
+  /** Written, or cleaned, by a version that keeps no text of a page. Older entries lack it. */
+  scrubbed: Schema.optionalKey(Schema.Boolean),
 });
 export type ActivityEntry = typeof ActivityEntry.Type;
 
@@ -45,5 +50,7 @@ export const ActiveUse = Schema.Struct({
   actor: Schema.String,
   tool: Schema.String,
   summary: Schema.String,
+  /** The tab that the agent named, so that taking over can show it. */
+  tabId: Schema.optionalKey(Schema.Number),
 });
 export type ActiveUse = typeof ActiveUse.Type;

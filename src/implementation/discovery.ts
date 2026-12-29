@@ -40,8 +40,7 @@ export function interpretCredentialCheck(status: number, body = ""): CredentialC
       return {
         ok: false,
         invalid: true,
-        error:
-          "This sign-in only allows selected apps. Approve All apps on Executor, or use an API key.",
+        error: "This sign-in only allows selected apps. Approve All apps, or use an API key.",
         status,
       };
     }
@@ -62,7 +61,7 @@ export function interpretCredentialCheck(status: number, body = ""): CredentialC
     return {
       ok: false,
       invalid: false,
-      error: "Executor could not check the credential. Try again.",
+      error: "The server could not check the credential. Try again.",
       status,
     };
   }
@@ -90,7 +89,7 @@ export function interpretCredentialCheck(status: number, body = ""): CredentialC
   return {
     ok: false,
     invalid: false,
-    error: `Executor rejected the key check (${status})`,
+    error: `The server rejected the key check (${status})`,
     status,
   };
 }
@@ -198,7 +197,7 @@ export const probeExecutor = (baseUrl: string, options?: { readonly timeoutMs?: 
     const timeoutMs = options?.timeoutMs ?? PROBE_TIMEOUT_MS;
     const base = baseUrl.trim().replace(/\/$/, "");
     if (!base) {
-      return { ok: false, verdict: "no-url", error: "No Executor URL" } satisfies ProbeResult;
+      return { ok: false, verdict: "no-url", error: "No Tank address yet" } satisfies ProbeResult;
     }
 
     const started = yield* Clock.currentTimeMillis;
@@ -211,7 +210,7 @@ export const probeExecutor = (baseUrl: string, options?: { readonly timeoutMs?: 
       return {
         ok: false,
         verdict: "unreachable",
-        error: "Unreachable, check the URL, or join the tailnet",
+        error: "Can't reach it. Check the address and your network.",
         ms: yield* elapsed,
         url: base,
       } satisfies ProbeResult;
@@ -238,7 +237,7 @@ export const probeExecutor = (baseUrl: string, options?: { readonly timeoutMs?: 
         return {
           ok: false,
           verdict: "bridge-missing",
-          error: "Executor is here, but browser control is not enabled on it",
+          error: "Browser control is not turned on for this server",
           status: health.value.response.status,
           ms: yield* elapsed,
           url: base,
@@ -324,7 +323,7 @@ export const detectExecutor = (
     return {
       ok: false,
       verdict: "unreachable",
-      error: `No Executor found at any of ${list.length} addresses`,
+      error: `Nothing found at ${list.length} addresses. Type your Tank address.`,
       tried,
     } satisfies DetectResult;
   });

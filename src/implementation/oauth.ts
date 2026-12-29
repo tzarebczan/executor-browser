@@ -286,7 +286,7 @@ export const startDeviceAuthorization = (
       !discovery.tokenEndpoint ||
       !discovery.resource
     ) {
-      return { ok: false as const, error: "This Executor does not offer browser sign-in." };
+      return { ok: false as const, error: "This server has no browser sign-in." };
     }
 
     const regRes = yield* fetchOmitCookiesJson(
@@ -295,7 +295,7 @@ export const startDeviceAuthorization = (
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({
-          client_name: "Executor Browser",
+          client_name: "Tank Browser",
           token_endpoint_auth_method: "none",
           grant_types: [DEVICE_CODE_GRANT_TYPE, "refresh_token"],
           response_types: [],
@@ -307,13 +307,13 @@ export const startDeviceAuthorization = (
     if (Option.isNone(regRes) || !regRes.value.response.ok) {
       return {
         ok: false as const,
-        error: "Could not register with Executor. Use an API key instead.",
+        error: "Could not register with the server. Use an API key instead.",
       };
     }
     const regBody = regRes.value.payload;
     const clientId = typeof regBody?.client_id === "string" ? regBody.client_id : "";
     if (!clientId) {
-      return { ok: false as const, error: "Executor did not return a client id." };
+      return { ok: false as const, error: "The server did not return a client id." };
     }
 
     const deviceParams = new URLSearchParams({
@@ -336,7 +336,7 @@ export const startDeviceAuthorization = (
     if (Option.isNone(deviceRes) || !deviceRes.value.response.ok) {
       return {
         ok: false as const,
-        error: "Could not start Executor sign-in. Try again or use an API key.",
+        error: "Could not start the sign-in. Try again or use an API key.",
       };
     }
     const deviceBody = deviceRes.value.payload;
@@ -358,7 +358,7 @@ export const startDeviceAuthorization = (
         : 5;
 
     if (!deviceCode || !userCode || !verificationUri) {
-      return { ok: false as const, error: "Unexpected response starting Executor sign-in." };
+      return { ok: false as const, error: "The server gave an unexpected answer to the sign-in." };
     }
 
     const now = yield* Clock.currentTimeMillis;
@@ -424,7 +424,7 @@ export const pollDeviceTokenOnce = (
           ? payload.expires_in
           : 3600;
       if (!accessToken) {
-        return { kind: "error" as const, message: "Executor did not return an access token." };
+        return { kind: "error" as const, message: "The server did not return an access token." };
       }
       const now = yield* Clock.currentTimeMillis;
       return {
@@ -456,7 +456,7 @@ export const refreshOAuthToken = (
 ): Effect.Effect<RefreshTokenOutcome, never, HttpFetch> =>
   Effect.gen(function* () {
     if (!settings.oauthRefreshToken || !settings.oauthClientId || !settings.oauthTokenEndpoint) {
-      return { ok: false as const, invalid: true, error: "Sign in with Executor again." };
+      return { ok: false as const, invalid: true, error: "Sign in again." };
     }
     const body = new URLSearchParams({
       grant_type: "refresh_token",
@@ -477,7 +477,7 @@ export const refreshOAuthToken = (
       REQUEST_TIMEOUT_MS,
     );
     if (Option.isNone(res)) {
-      return { ok: false as const, invalid: false, error: "Could not refresh Executor sign-in." };
+      return { ok: false as const, invalid: false, error: "Could not renew the sign-in." };
     }
     const { response, payload } = res.value;
     if (response.ok) {
@@ -516,7 +516,7 @@ export const refreshOAuthToken = (
       ok: false as const,
       invalid,
       error: invalid
-        ? "Your Executor sign-in expired or was revoked. Sign in again."
+        ? "Your sign-in expired or was revoked. Sign in again."
         : `Token refresh failed (HTTP ${response.status})`,
     };
   });

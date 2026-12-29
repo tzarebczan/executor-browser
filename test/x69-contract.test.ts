@@ -9,7 +9,7 @@ import {
   sealedOfEnvelope,
   type TankSessionPut,
 } from "../src/contracts/tank-browser-sessions.ts";
-import { openSessionBundle, syncKeyFingerprint } from "../src/implementation/session-seal.ts";
+import { openSessionBundle, syncKeyFingerprints } from "../src/implementation/session-seal.ts";
 import {
   makeTankSessionTransport,
   type TankSessionTransport,
@@ -82,7 +82,7 @@ describe(`Tank's X69 contract at ${fixtures.source.commit.slice(0, 8)}`, () => {
 
   test("a bundle sealed by hand after the contract opens here", async () => {
     const { envelope, keyFingerprint } = success.get.response.body.bundle;
-    expect(await syncKeyFingerprint(fixtures.syncKey)).toBe(keyFingerprint);
+    expect(await syncKeyFingerprints(fixtures.syncKey)).toContain(keyFingerprint);
     const answer = Option.getOrThrow(decodeTank.getAnswer(success.get.response.body));
     expect(answer.bundle.envelope).toEqual(envelope);
     const sealed = sealedOfEnvelope(answer.bundle.envelope)!;

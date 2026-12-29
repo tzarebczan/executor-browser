@@ -4,9 +4,9 @@ import type {
   ActivityTarget,
   CallerClaim,
 } from "../contracts/activity.ts";
-import type { WireJob } from "../contracts/protocol.ts";
+import { TOOL_CODES } from "../contracts/errors.ts";
+import { TOOL_PREFIX_RE, type WireJob } from "../contracts/protocol.ts";
 import { effectiveToolCall, parseHotkey } from "./cua-tools.ts";
-import { redactText, redactUrl } from "./redact.ts";
 
 const MAX_DETAIL_LENGTH = 160;
 
@@ -18,7 +18,7 @@ const clean = (value: unknown, max = MAX_DETAIL_LENGTH): string =>
 
 export function displayActor(caller: CallerClaim | undefined): string {
   const raw = clean(caller?.name, 60);
-  if (!raw || raw === "unknown") return "Agent via Executor";
+  if (!raw || raw === "unknown") return "An agent";
   if (/codex/i.test(raw)) return "Codex";
   if (/claude/i.test(raw)) return "Claude";
   if (/grok/i.test(raw)) return "Grok";
@@ -37,34 +37,151 @@ export function attributionFrom(caller: CallerClaim | undefined): {
   };
 }
 
+/** What the user would call it. Tool names mean nothing to them. */
+const DOING: Readonly<Record<string, string>> = {
+  "tabs.list": "looking at its tabs",
+  "tabs.open": "opening a tab",
+  "tabs.activate": "switching tabs",
+  "tabs.close": "closing a tab",
+  navigate: "opening a page",
+  back: "going back",
+  forward: "going forward",
+  reload: "reloading the page",
+  snapshot: "reading the page",
+  take_snapshot: "reading the page",
+  find: "looking for something on the page",
+  wait: "waiting for the page",
+  click: "clicking",
+  clickAt: "clicking",
+  dblclick: "clicking",
+  hover: "pointing at something",
+  focus: "picking a field",
+  press: "pressing a key",
+  hotkey: "pressing a key",
+  type: "typing",
+  fill: "typing",
+  input_text: "typing",
+  select: "choosing an option",
+  check: "ticking a box",
+  scroll: "scrolling",
+  drag: "dragging",
+  upload: "attaching a file",
+  screenshot: "taking a screenshot",
+  capture_screenshot: "taking a screenshot",
+  capture: "taking a screenshot",
+  "downloads.list": "looking at downloads",
+  "dialog.handle": "answering a dialog",
+  "console.list": "reading the console",
+  "network.list": "reading network activity",
+  evaluate: "running a script",
+  pdf: "saving a PDF",
+  "viewport.set": "resizing the page",
+};
+
 export function activeUseSummary(actor: string, tool: string): string {
   const safeActor = clean(actor, 60) || "An agent";
-  const safeTool = clean(tool, 60) || "the browser";
-  return `${safeActor} is running ${safeTool}…`;
+  const doing = Object.hasOwn(DOING, tool) ? DOING[tool] : "using this browser";
+  return `${safeActor} is ${doing}…`;
 }
 
 export function buildActiveUse(
   caller: CallerClaim | undefined,
-  tool: string,
+  requestedTool: string,
+  requestedArgs: Record<string, unknown>,
   startedAt: number,
 ): ActiveUse {
   const actor = displayActor(caller);
+  const { tool, args } = effectiveToolCall(
+    requestedTool.replace(TOOL_PREFIX_RE, ""),
+    requestedArgs,
+  );
+  const tabId = args.tabId ?? args.tab_id;
   return {
     startedAt,
     actor,
     tool,
     summary: activeUseSummary(actor, tool),
+    ...(typeof tabId === "number" && Number.isInteger(tabId) ? { tabId } : {}),
   };
 }
 
+const KEY_NOT_KEPT = "Key not retained";
+const TEXT_NOT_KEPT = "Text not retained";
+
+const WHITE_SPACE: Readonly<Record<string, string>> = { "\t": "Tab", "\n": "Enter", "\r": "Enter" };
+
 /** A lone character may be part of a password, so only combinations and named keys are kept. */
-function hotkeyDetail(keys: unknown): string {
-  const parsed = Array.isArray(keys) ? parseHotkey(keys.map(String)) : null;
-  if (!parsed?.ok) return "";
+function keyDetail(keys: readonly unknown[]): string {
+  const parsed = parseHotkey(keys.map(String));
+  if (!parsed.ok) return KEY_NOT_KEPT;
   const { key, modifiers } = parsed.value;
-  const typesText = key.length < 3 && !modifiers.some((name) => name !== "Shift");
-  return typesText ? "Key not retained" : clean([...modifiers, key].join("+"));
+  // By its name, because white space at the end would be trimmed away.
+  const name = /^\s$/.test(key) ? (WHITE_SPACE[key] ?? "Space") : key;
+  const typesText =
+    (key.length < 3 || name === "Space") && !modifiers.some((modifier) => modifier !== "Shift");
+  return typesText ? KEY_NOT_KEPT : clean([...modifiers, name].join("+"));
 }
+
+const TAGS = new Set(
+  (
+    "a abbr article aside audio b body button canvas caption code dd details dialog div dl dt em " +
+    "fieldset figure footer form h1 h2 h3 h4 h5 h6 header hr html i iframe img input label legend " +
+    "li link main menu meter nav object ol optgroup option output p path picture pre progress s " +
+    "section select small source span strong sub summary sup svg table tbody td textarea tfoot th " +
+    "thead time tr u ul video"
+  ).split(" "),
+);
+/** `tag#id.class`, each of them optional. */
+const PLAIN_PART = /([a-z][\w-]*|\*)?(?:[#.][\p{L}_-][\p{L}\p{N}_-]*)*/iuy;
+const COMBINATOR = /\s*[>+~,]\s*|\s+/y;
+
+/**
+ * The plain start of a selector: known tags, ids and classes. It ends at the first character that
+ * is anything else, and nothing after that is even looked at. A value that a selector compares
+ * with is text of the page, such as a code, and it always comes after one of `[ ( : = " ' \ /`. So
+ * none is ever kept, and no CSS has to be understood for that.
+ */
+function selectorShape(selector: string): string {
+  let shape = "";
+  let gap = "";
+  let at = 0;
+  while (true) {
+    PLAIN_PART.lastIndex = at;
+    const [part = "", tag] = PLAIN_PART.exec(selector) ?? [];
+    if (!part || (tag && tag !== "*" && !TAGS.has(tag.toLowerCase()))) break;
+    shape += gap + part;
+    at += part.length;
+    if (at === selector.length) return shape;
+    COMBINATOR.lastIndex = at;
+    gap = COMBINATOR.exec(selector)?.[0] ?? "";
+    if (!gap) break;
+    at += gap.length;
+  }
+  return shape ? `${shape}…` : "Element";
+}
+
+const selectorDetail = (selector: unknown, label = "Selector"): string =>
+  clean(`${label} ${selectorShape(String(selector).trim())}`, 90);
+
+const FAILED = "The action failed.";
+/** What an error says itself may quote the page, a typed key or an address, so it is not kept. */
+const ERROR_TEXT: Readonly<Record<string, string>> = {
+  [TOOL_CODES.advancedDisabled]: "Developer tools are off.",
+  [TOOL_CODES.sessionRequired]: "The access window is not open.",
+  [TOOL_CODES.outsideGroup]: "That tab is not shared with agents.",
+  [TOOL_CODES.hostNotAllowed]: "That site is not allowed.",
+  [TOOL_CODES.noTab]: "There was no tab to work in.",
+  [TOOL_CODES.unsupported]: "This browser does not know that action.",
+  [TOOL_CODES.failed]: FAILED,
+  [TOOL_CODES.timeout]: "It took too long.",
+  [TOOL_CODES.screenshotBlocked]: "That page may not be pictured.",
+  [TOOL_CODES.userPaused]: "You took over.",
+  RESULT_NOT_RETURNED: "The answer did not reach the server.",
+};
+const KNOWN_ERRORS = new Set(Object.values(ERROR_TEXT));
+
+const errorText = (code: unknown): string =>
+  typeof code === "string" && Object.hasOwn(ERROR_TEXT, code) ? ERROR_TEXT[code]! : FAILED;
 
 function operationSummary(
   tool: string,
@@ -84,9 +201,9 @@ function operationSummary(
     }
     case "tabs.open":
     case "open_tab":
-      return { summary: "Opened a controlled tab", detail: clean(redactUrl(args.url)) };
+      return { summary: "Opened a controlled tab", detail: siteOf(args.url) };
     case "navigate":
-      return { summary: "Navigated a controlled tab", detail: clean(redactUrl(args.url)) };
+      return { summary: "Navigated a controlled tab", detail: siteOf(args.url) };
     case "tabs.activate":
       return { summary: "Activated a controlled tab", detail: `Tab ${args.tabId ?? ""}`.trim() };
     case "tabs.close":
@@ -112,7 +229,7 @@ function operationSummary(
     }
     case "click": {
       const target = args.selector
-        ? `Selector ${clean(args.selector, 80)}`
+        ? selectorDetail(args.selector)
         : Number.isInteger(args.nodeIndex)
           ? `Snapshot node ${args.nodeIndex}`
           : Number.isFinite(args.x) && Number.isFinite(args.y)
@@ -125,19 +242,23 @@ function operationSummary(
       return {
         summary: args.submit ? "Typed into a page and submitted" : "Typed into a page",
         detail: args.selector
-          ? `Field ${clean(args.selector, 80)}`
+          ? selectorDetail(args.selector, "Field")
           : "Focused field (text not retained)",
       };
     case "dblclick":
     case "hover":
     case "focus":
-    case "press":
     case "select":
     case "check":
     case "scroll":
       return {
         summary: `Used ${tool} on a page`,
-        detail: clean(args.selector || args.key || ""),
+        detail: args.selector ? selectorDetail(args.selector) : "",
+      };
+    case "press":
+      return {
+        summary: "Used press on a page",
+        detail: keyDetail([...(Array.isArray(args.modifiers) ? args.modifiers : []), args.key]),
       };
     case "screenshot":
     case "capture_screenshot":
@@ -149,7 +270,11 @@ function operationSummary(
     case "wait":
       return {
         summary: tool === "find" ? "Found page elements" : "Waited for page state",
-        detail: clean(args.selector || args.text || redactUrl(args.url || "")),
+        detail: args.selector
+          ? selectorDetail(args.selector)
+          : args.text || !siteOf(args.url)
+            ? TEXT_NOT_KEPT
+            : `Site ${siteOf(args.url)}`,
       };
     case "upload": {
       const count = Array.isArray(args.files) ? args.files.length : 0;
@@ -166,7 +291,10 @@ function operationSummary(
         detail: `${args.fromX}, ${args.fromY} to ${args.toX}, ${args.toY}`,
       };
     case "hotkey":
-      return { summary: "Pressed a key combination", detail: hotkeyDetail(args.keys) };
+      return {
+        summary: "Pressed a key combination",
+        detail: keyDetail(Array.isArray(args.keys) ? args.keys : []),
+      };
     case "session.sync.status":
       return { summary: "Checked session sync", detail: "" };
     case "downloads.list": {
@@ -207,37 +335,110 @@ function targetFrom(
   const id = typeof rawId === "number" && Number.isFinite(rawId) ? rawId : null;
   return {
     id,
-    title: clean(tab?.title, 100),
-    url: clean(redactUrl(tab?.url || snapshot?.url || args.url || ""), 300),
+    title: "",
+    url: siteOf(tab?.url || snapshot?.url || args.url),
   };
 }
 
 const RETIRED_PHRASING: ReadonlyArray<readonly [RegExp, string]> = [
   [/^reverse bridge session\b.*/i, "Agent control connected"],
-  [/^reverse channel unavailable\b.*/i, "Agent control unavailable on this Executor"],
+  [/^reverse channel unavailable\b.*/i, "Agent control is not available on this server"],
   [/^reverse session open failed\b.*/i, "Could not open agent control; retrying shortly"],
   [/^reverse (bridge|channel|session) (closed|ended|stopped)\b.*/i, "Agent control disconnected"],
   [/^extension reverse bridge$/i, "Agent control channel"],
   [/reverse|bridge/i, "Agent control activity"],
 ];
 
-function modernizeText(value: unknown): unknown {
-  if (typeof value !== "string" || !value) return value;
+/** Only the site: a path can hold a secret, such as a link to reset a password. */
+export function siteOf(url: unknown): string {
+  try {
+    return new URL(String(url ?? "")).host;
+  } catch {
+    return "";
+  }
+}
+
+/** Earlier versions put titles and whole addresses into the list. */
+const withoutAddresses = (text: string): string =>
+  text
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (url) => siteOf(url) || "a site")
+    .replace(/^(Added|Removed) .*[\s/].* (to|from) (?=\S)/, "$1 a tab $2 ");
+
+function modernizeText(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw) return raw;
+  const value = withoutAddresses(raw);
   for (const [pattern, replacement] of RETIRED_PHRASING) {
     if (pattern.test(value)) return replacement;
   }
   return value;
 }
 
+/** "Control++" is Control and "+". */
+const splitKeys = (text: string): readonly string[] => {
+  const cut = text.length > 1 ? text.lastIndexOf("+", text.length - 2) : -1;
+  return cut < 0 ? [text] : [...text.slice(0, cut).split("+"), text.slice(cut + 1)];
+};
+
+/**
+ * Earlier versions kept typed keys, searched text and whole selectors. What is clean stays as it
+ * is, so this runs over every entry. Null: this kind of entry never had any.
+ */
+function withoutPageText(summary: unknown, detail: string, scrubbed: boolean): string | null {
+  switch (summary) {
+    case "Used press on a page":
+    case "Pressed a key combination":
+      return keyDetail(splitKeys(detail));
+    case "Found page elements":
+    case "Waited for page state":
+      // Without the mark it may be the searched text itself, whatever it looks like.
+      if (!scrubbed) return TEXT_NOT_KEPT;
+      return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
+    case "Clicked a page element":
+      return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
+    case "Typed into a page":
+    case "Typed into a page and submitted":
+      return detail.startsWith("Field ") ? selectorDetail(detail.slice(6), "Field") : detail;
+    case "Used dblclick on a page":
+    case "Used hover on a page":
+    case "Used focus on a page":
+    case "Used select on a page":
+    case "Used check on a page":
+    case "Used scroll on a page":
+      return selectorDetail(detail.replace(/^Selector /, ""));
+    default:
+      return null;
+  }
+}
+
 export function modernizeActivityEntry<T extends Record<string, unknown>>(entry: T): T {
   let changed = false;
   const next: Record<string, unknown> = { ...entry };
-  for (const field of ["message", "summary", "detail"] as const) {
+  const detail =
+    typeof entry.detail === "string" && entry.detail
+      ? withoutPageText(entry.summary, entry.detail, entry.scrubbed === true)
+      : null;
+  if (detail !== null && (detail !== entry.detail || entry.scrubbed !== true)) {
+    next.detail = detail;
+    next.scrubbed = true;
+    changed = true;
+  }
+  // The detail of a cleaned entry is as it should be.
+  const fields = next.scrubbed === true ? ["message", "summary"] : ["message", "summary", "detail"];
+  for (const field of fields) {
     const updated = modernizeText(entry[field]);
     if (updated !== entry[field]) {
       next[field] = updated;
       changed = true;
     }
+  }
+  if (entry.error && !KNOWN_ERRORS.has(String(entry.error))) {
+    next.error = FAILED;
+    changed = true;
+  }
+  const target = entry.target as Partial<ActivityTarget> | null | undefined;
+  if (target && (target.title || /[/]/.test(String(target.url ?? "")))) {
+    next.target = { ...target, title: "", url: siteOf(target.url) };
+    changed = true;
   }
   return changed ? (next as T) : entry;
 }
@@ -291,7 +492,8 @@ export function browserActivityEntry(
     detail: operation.detail,
     target: targetFrom(effective.args, result),
     outcome: ok ? "ok" : "error",
-    error: ok ? "" : clean(redactText(result?.error || "Browser tool failed")),
+    error: ok ? "" : errorText(result?.code),
     message: `${actor}: ${operation.summary}`,
+    scrubbed: true,
   };
 }

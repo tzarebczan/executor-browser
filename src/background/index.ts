@@ -11,7 +11,7 @@ import {
   Schema,
   Semaphore,
 } from "effect";
-import type { IconState } from "../contracts/activity.ts";
+import { AGENT_USE_KEY, type ActiveUse, type IconState } from "../contracts/activity.ts";
 import {
   BRIDGE_PROBE_PATH,
   type CredentialCheckResult,
@@ -24,11 +24,13 @@ import { ChromeAction, ChromeRuntime, ChromeStorage, HttpFetch } from "../contra
 import type { SessionSyncError } from "../contracts/session-sync.ts";
 import {
   activeAuthMethod,
+  DEFAULT_GROUP_TITLE,
   activeBearerToken,
   originOf,
   redactSettings,
   type ExtensionSettings,
 } from "../contracts/settings.ts";
+import { siteOf } from "../implementation/activity.ts";
 import {
   accessAdvertisement,
   endControlSession,
@@ -85,9 +87,10 @@ interface PersistedDeviceSignIn {
 }
 
 const RESTING_TITLES: Readonly<Record<Exclude<IconState, "active">, string>> = {
-  live: "Tank Browser, agents can control this browser",
-  error: "Tank Browser, set up, but not connected",
-  off: "Tank Browser, not set up yet",
+  live: "Tank Browser: agents can use this browser",
+  paused: "Tank Browser: agents are paused",
+  error: "Tank Browser: not connected",
+  off: "Tank Browser: not set up yet",
 };
 
 const BaseLive = Layer.mergeAll(
@@ -189,7 +192,7 @@ const cachedProbeExecutor = (url: string, force = false) =>
   Effect.gen(function* () {
     const trimmed = url.trim().replace(/\/$/, "");
     if (!trimmed) {
-      return { ok: false, verdict: "no-url", error: "No Executor URL" } satisfies ProbeResult;
+      return { ok: false, verdict: "no-url", error: "No Tank address yet" } satisfies ProbeResult;
     }
     const now = yield* Clock.currentTimeMillis;
     if (!force) {
@@ -207,6 +210,33 @@ const cachedProbeExecutor = (url: string, force = false) =>
     return result;
   });
 
+/** Only a sign that something changed. The panel asks the worker what it is. */
+const announceUse = (activeUse: ActiveUse | null) =>
+  Effect.tryPromise({
+    try: async () => {
+      await chrome.storage?.session?.set({ [AGENT_USE_KEY]: activeUse?.startedAt ?? 0 });
+    },
+    catch: () => undefined,
+  }).pipe(Effect.ignore);
+
+/** For a change that is not in the settings. */
+const announceChange = Effect.tryPromise({
+  try: async () => {
+    await chrome.storage?.session?.set({ [AGENT_USE_KEY]: -Date.now() });
+  },
+  catch: () => undefined,
+}).pipe(Effect.ignore);
+
+/** A setting that can't be read counts as a pause, as it does for the calls themselves. */
+const areAgentsPaused = Effect.gen(function* () {
+  const channel = yield* BrowserChannel;
+  const settingsStore = yield* SettingsStore;
+  return yield* settingsStore.getSettings().pipe(
+    Effect.map((settings) => settings.agentsPaused || channel.agentsHeld()),
+    Effect.catch(() => Effect.succeed(true)),
+  );
+});
+
 const updateOwnedGroup = (active: boolean) =>
   Effect.gen(function* () {
     const settingsStore = yield* SettingsStore;
@@ -220,13 +250,14 @@ const updateOwnedGroup = (active: boolean) =>
         typeof tab.groupId === "number" && Number.isInteger(tab.groupId),
     )?.groupId;
     if (groupId === undefined) return;
-    const title = settings?.groupTitle || "Executor";
+    const title = settings?.groupTitle || DEFAULT_GROUP_TITLE;
     const color = (settings?.groupColor || "blue") as chrome.tabGroups.Color;
+    const paused = settings?.agentsPaused === true || (yield* BrowserChannel).agentsHeld();
     yield* Effect.tryPromise({
       try: () =>
         chrome.tabGroups.update(groupId, {
-          title: active ? `${title} [ACTIVE]` : title,
-          color: active ? "yellow" : color,
+          title: paused ? `${title} · Paused` : active ? `${title} · Agent active` : title,
+          color: paused ? "grey" : active ? "orange" : color,
           collapsed: false,
         }),
       catch: () => undefined,
@@ -238,9 +269,12 @@ const setReadyIndicators = Effect.gen(function* () {
   const settingsStore = yield* SettingsStore;
   const action = yield* ChromeAction;
   const status = yield* channel.getStatus();
+  const agentsPaused = yield* areAgentsPaused;
   const state: Exclude<IconState, "active"> =
     status.mode === "reverse"
-      ? "live"
+      ? agentsPaused
+        ? "paused"
+        : "live"
       : yield* settingsStore.getSettings().pipe(
           Effect.map((settings) =>
             settings.executorUrl && activeAuthMethod(settings) !== "none"
@@ -250,8 +284,9 @@ const setReadyIndicators = Effect.gen(function* () {
           Effect.catch(() => Effect.succeed("off" as const)),
         );
   yield* action.clearBadge();
-  yield* action.paintIcon(state);
-  yield* action.setTitle(RESTING_TITLES[state]);
+  const problem = state === "paused" ? pauseProblem : null;
+  yield* action.paintIcon(problem === null ? state : "error");
+  yield* action.setTitle(problem === null ? RESTING_TITLES[state] : `Tank Browser: ${problem}`);
   yield* updateOwnedGroup(false);
 });
 
@@ -265,12 +300,15 @@ const cancelPendingIndicatorReset = Effect.gen(function* () {
 const onUseState = (event: UseStateEvent) =>
   Effect.gen(function* () {
     const action = yield* ChromeAction;
+    yield* announceUse(event.activeUse ?? null);
     if (event.active) {
+      // Only a question about the status is answered now, and the user is in control.
+      if (yield* areAgentsPaused) return;
       yield* cancelPendingIndicatorReset;
       yield* action.clearBadge();
       yield* action.paintIcon("active");
       yield* action.setTitle(
-        `Tank Browser, ${event.activeUse?.actor || "an agent"} is using ${event.activeUse?.tool || "the browser"}`,
+        `Tank Browser: ${event.activeUse?.summary ?? "an agent is using this browser"} Click to take over.`,
       );
       yield* updateOwnedGroup(true);
       return;
@@ -404,7 +442,8 @@ const probeBearer = (executorUrl: string, bearer: string) =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Use https:// for remote Executor servers (http:// is only allowed on localhost).",
+        error:
+          "Use https:// for a server on another computer (http:// is only allowed on localhost).",
       } satisfies CredentialCheckResult;
     }
     const http = yield* HttpFetch;
@@ -488,7 +527,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Set Executor base URL",
+        error: "Enter your Tank address first",
       } satisfies CredentialCheckResult;
     }
     const method = activeAuthMethod(initial);
@@ -497,7 +536,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Sign in with Executor or paste an API key",
+        error: "Sign in or paste an API key",
       } satisfies CredentialCheckResult;
     }
     const snapshotGen = initial.credentialGeneration;
@@ -506,7 +545,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: true,
         status: 410,
-        error: initial.disconnectReason || "Disconnected from Executor.",
+        error: initial.disconnectReason || "Disconnected.",
       } satisfies CredentialCheckResult;
     }
     if (reason === "manual") {
@@ -536,7 +575,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Executor connection changed while verifying.",
+        error: "The connection changed while it was checked.",
       } satisfies CredentialCheckResult;
     }
     let bearer = activeBearerToken(settings);
@@ -545,7 +584,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Sign in with Executor or paste an API key",
+        error: "Sign in or paste an API key",
       } satisfies CredentialCheckResult;
     }
     let verdict = yield* probeBearer(settings.executorUrl, bearer);
@@ -584,7 +623,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         ok: false,
         invalid: false,
         status: 0,
-        error: "Executor connection changed while verifying.",
+        error: "The connection changed while it was checked.",
       } satisfies CredentialCheckResult;
     }
 
@@ -611,8 +650,7 @@ const verifyExecutorAuth = (reason: "auto" | "manual" = "manual") =>
         yield* settingsStore
           .pushActivity({
             kind: "executor",
-            message:
-              method === "oauth" ? "Signed in with Executor" : "API key verified with Executor",
+            message: method === "oauth" ? "Signed in" : "API key accepted",
           })
           .pipe(Effect.ignore);
         yield* startChannel(reason);
@@ -655,7 +693,7 @@ const runDevicePollFiber = (
         yield* Ref.set(deviceSignInRef, {
           status: "error",
           executorUrl: targetUrl,
-          error: "Sign-in was denied in Executor.",
+          error: "Sign-in was denied.",
         });
         yield* writeSessionDeviceSignIn(null);
         return;
@@ -701,7 +739,7 @@ const runDevicePollFiber = (
             yield* Ref.set(deviceSignInRef, {
               status: "error",
               executorUrl: targetUrl,
-              error: verdict.error || "Could not complete sign-in with Executor.",
+              error: verdict.error || "Could not complete the sign-in.",
             });
             yield* writeSessionDeviceSignIn(null);
             return;
@@ -740,7 +778,7 @@ const runDevicePollFiber = (
           yield* settingsStore
             .pushActivity({
               kind: "executor",
-              message: "Signed in with Executor",
+              message: "Signed in",
             })
             .pipe(Effect.ignore);
           yield* Ref.set(deviceSignInRef, null);
@@ -791,7 +829,7 @@ const describeActiveTab = (
       title,
       inGroup: false,
       canAdd: false,
-      reason: "Executor pages can't be added",
+      reason: "Tank's own pages can't be added",
     };
   }
   if (!isAllowedPageUrl(url)) {
@@ -818,6 +856,87 @@ const answerSync = <A extends object>(
       Effect.succeed({ ok: false as const, error: error.message, code: error.code }),
     ),
   );
+
+/** The tab that the agent works in: the one it named, or else the one in front of its group. */
+const showAgentTab = (activeUse: ActiveUse | null) =>
+  Effect.gen(function* () {
+    const tools = yield* BrowserTools;
+    const tabs = yield* tools.listAgentTabs();
+    const tabId = activeUse?.tabId ?? (tabs.find((tab) => tab.active) ?? tabs[0])?.id;
+    if (tabId === undefined) return;
+    yield* Effect.tryPromise({
+      try: async () => {
+        const tab = await chrome.tabs.update(tabId, { active: true });
+        if (tab?.windowId !== undefined) {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      },
+      catch: () => undefined,
+    }).pipe(Effect.ignore);
+  });
+
+/** So that a slow change can tell whether the user has pressed again meanwhile. */
+let pauseChanges = 0;
+/** Why the last change of the pause does not hold as it should. The toolbar and the panel show it. */
+let pauseProblem: string | null = null;
+
+/**
+ * Taking over works at once and also when Chrome can't store it: the running call ends, Tank lets go
+ * of the tabs, and only then does the answer wait for the storage. Letting agents continue does not
+ * work without the storage: then they stay out.
+ */
+const setAgentsPaused = (paused: boolean, showTab: boolean) =>
+  Effect.gen(function* () {
+    const change = ++pauseChanges;
+    const settingsStore = yield* SettingsStore;
+    const channel = yield* BrowserChannel;
+    const tools = yield* BrowserTools;
+    const { activeUse } = yield* channel.getStatus();
+    if (paused) {
+      yield* channel.holdAgents(true);
+    }
+    // Side by side: the debugger goes at once, and the settings are still written in the order of
+    // the presses.
+    const [, saved] = yield* Effect.all(
+      [
+        paused ? tools.detachAll() : Effect.void,
+        settingsStore.setSettings({ agentsPaused: paused }).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (paused) {
+      yield* tools.clearSnapshots();
+      if (showTab) yield* showAgentTab(activeUse);
+    }
+    const problem = saved
+      ? null
+      : paused
+        ? "Agents are paused, but Chrome could not save it. The pause lasts only while the extension stays awake. Let agents continue and pause again to save it."
+        : "Chrome could not save that, so agents are still paused. Try again.";
+    // An earlier press that took longer says nothing about how things are now.
+    if (change === pauseChanges) pauseProblem = problem;
+    if (saved) {
+      // Somebody may have taken over again while this was stored.
+      if (!paused && change === pauseChanges) yield* channel.holdAgents(false);
+      yield* settingsStore
+        .pushActivity({
+          kind: "session",
+          message: paused ? "You took over" : "You let agents continue",
+        })
+        .pipe(Effect.ignore);
+    }
+    yield* cancelPendingIndicatorReset;
+    yield* setReadyIndicators;
+    // Nothing in the settings changed, so an open panel would not hear of it.
+    if (problem !== null) yield* announceChange;
+    return problem === null ? { ok: true as const } : { ok: false as const, error: problem };
+  });
+
+/** For the activity list. An address or a title can hold a secret; the name of the site can't. */
+const siteLabel = (url: string | undefined): string => siteOf(url) || "a tab";
 
 const handleRequest = (request: RuntimeRequest) =>
   Match.value(request).pipe(
@@ -850,6 +969,8 @@ const handleRequest = (request: RuntimeRequest) =>
             Ref.get(deviceSignInRef),
             sessionSync.receipts(),
           ]);
+          // For the very settings shown here, or a switch in between would mix two workspaces.
+          const chosenSites = yield* sessionSync.chosenSites(settings);
           const activeTab = describeActiveTab(activeRaw, settings, tabs);
           const signInActive =
             deviceSignIn?.status === "pending" || deviceSignIn?.status === "verifying";
@@ -859,13 +980,16 @@ const handleRequest = (request: RuntimeRequest) =>
               : signInActive
                 ? { ok: true, verdict: "executor", url: settings.executorUrl }
                 : yield* cachedProbeExecutor(settings.executorUrl)
-            : { ok: false, verdict: "no-url", error: "No Executor URL" };
+            : { ok: false, verdict: "no-url", error: "No Tank address yet" };
           const oauth: OAuthDiscovery =
             settings.executorUrl && executor.ok
               ? yield* cachedDiscoverOAuth(settings.executorUrl)
               : { supported: false };
           return {
-            settings: redactSettings(settings),
+            settings: {
+              ...redactSettings(settings),
+              agentsPaused: settings.agentsPaused || channel.agentsHeld(),
+            },
             executor,
             oauth,
             deviceSignIn,
@@ -878,7 +1002,9 @@ const handleRequest = (request: RuntimeRequest) =>
             activeTab,
             activity: [...activity],
             receiptsByWorkspace,
+            chosenSites,
             manifestVersion: runtime.manifestVersion(),
+            ...(pauseProblem !== null ? { pauseProblem } : {}),
           } satisfies ExtensionStatus;
         }),
       SaveSettings: ({ settings: patch }) =>
@@ -1045,7 +1171,7 @@ const handleRequest = (request: RuntimeRequest) =>
           if (!discovery.supported) {
             return {
               ok: false as const,
-              error: "This Executor does not offer browser sign-in. Paste an API key instead.",
+              error: "This server has no browser sign-in. Paste an API key instead.",
             };
           }
           const start = yield* startDeviceAuthorization(discovery);
@@ -1113,7 +1239,7 @@ const handleRequest = (request: RuntimeRequest) =>
           yield* settingsStore
             .pushActivity({
               kind: "session",
-              message: `${session.mode === "full" ? "All Chrome tabs" : "Executor tabs"} access window started`,
+              message: `${session.mode === "full" ? "All Chrome tabs" : "Agent tabs"} access window started`,
             })
             .pipe(Effect.ignore);
           yield* channel.refreshAdvertisedAccess();
@@ -1191,7 +1317,7 @@ const handleRequest = (request: RuntimeRequest) =>
             yield* settingsStore
               .pushActivity({
                 kind: "tab",
-                message: `Added ${active.title || active.url || "current tab"} to ${settings.groupTitle || "Executor"}`,
+                message: `Added ${siteLabel(active.url)} to ${settings.groupTitle || DEFAULT_GROUP_TITLE}`,
               })
               .pipe(Effect.ignore);
             return { ok: true as const, tabId: active.id };
@@ -1204,7 +1330,7 @@ const handleRequest = (request: RuntimeRequest) =>
           if (tab?.id != null) {
             yield* tools.ensureAgentTabGroup([tab.id]);
             yield* settingsStore
-              .pushActivity({ kind: "tab", message: `Opened ${target}` })
+              .pushActivity({ kind: "tab", message: `Opened ${siteLabel(target)}` })
               .pipe(Effect.ignore);
           }
           return { ok: true as const, tabId: tab?.id ?? null };
@@ -1232,14 +1358,11 @@ const handleRequest = (request: RuntimeRequest) =>
             catch: () => false,
           }).pipe(Effect.catch(() => Effect.succeed(false)));
           if (ungrouped) {
-            const label =
-              existingAgentTabs.find((item) => item.id === targetId)?.title ||
-              active?.title ||
-              "current tab";
+            const label = siteLabel(existingAgentTabs.find((item) => item.id === targetId)?.url);
             yield* settingsStore
               .pushActivity({
                 kind: "tab",
-                message: `Removed ${label} from ${settings.groupTitle || "Executor"}`,
+                message: `Removed ${label} from ${settings.groupTitle || DEFAULT_GROUP_TITLE}`,
               })
               .pipe(Effect.ignore);
           }
@@ -1260,11 +1383,31 @@ const handleRequest = (request: RuntimeRequest) =>
       DiscoverSyncSites: ({ _tag, ...binding }) =>
         answerSync((sync) => sync.discoverSites(binding)),
       PatchSessionSync: ({ patch }) =>
-        SettingsStore.pipe(
-          Effect.flatMap((store) => store.patchSessionSync(patch)),
-          Effect.as({ ok: true as const }),
-          Effect.catch(() =>
-            Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
+        Effect.gen(function* () {
+          const store = yield* SettingsStore;
+          const { removeWorkspace } = patch;
+          yield* store.patchSessionSync(patch);
+          if (removeWorkspace === undefined) return { ok: true as const };
+          // Only now: a change that was refused or not saved must take nothing away.
+          return yield* (yield* SessionSync).forgetWorkspace(removeWorkspace).pipe(
+            Effect.as({ ok: true as const }),
+            Effect.catch(() =>
+              Effect.succeed({
+                ok: true as const,
+                warning:
+                  "The workspace is forgotten, but some local sync data for it could not be removed.",
+              }),
+            ),
+          );
+        }).pipe(
+          Effect.catch((error) =>
+            Effect.succeed({
+              ok: false as const,
+              error:
+                error._tag === "PolicyPatchRefused"
+                  ? error.message
+                  : "Chrome could not save that setting.",
+            }),
           ),
         ),
       PushSessions: ({ _tag, origins, ...binding }) =>
@@ -1275,12 +1418,45 @@ const handleRequest = (request: RuntimeRequest) =>
         answerSync((sync) =>
           sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
         ),
+      ListSynced: ({ _tag, ...binding }) => answerSync((sync) => sync.listSynced(binding)),
+      RemoveSynced: ({ _tag, id, origin, ...binding }) =>
+        answerSync((sync) =>
+          sync.removeSynced(binding, { id, origin }).pipe(Effect.map((outcome) => ({ outcome }))),
+        ),
+      ClearSynced: ({ _tag, ...binding }) =>
+        answerSync((sync) => sync.clearSynced(binding).pipe(Effect.map((count) => ({ count })))),
+      SetAgentsPaused: ({ paused, showTab }) => setAgentsPaused(paused, showTab === true),
       GetSyncKey: () =>
         answerSync((sync) => sync.getSyncKey().pipe(Effect.map((syncKey) => ({ syncKey })))),
       SetSyncKey: ({ syncKey }) =>
         answerSync((sync) => sync.setSyncKey(syncKey).pipe(Effect.as({}))),
     }),
   );
+
+// Sign-ins and the sync key are kept there, and what runs in a page must never read them.
+chrome.storage?.local?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+
+/**
+ * The same as the button in the panel, for when the panel is closed. Nobody waits for the answer
+ * here: `setAgentsPaused` puts what went wrong on the toolbar icon, and the panel shows it too.
+ */
+chrome.commands?.onCommand?.addListener((command) => {
+  if (command !== "toggle-agents") return;
+  appRuntime
+    .runPromise(
+      Effect.gen(function* () {
+        const settingsStore = yield* SettingsStore;
+        const channel = yield* BrowserChannel;
+        // Whoever presses it while the setting can't be read wants agents out.
+        const agentsPaused = yield* settingsStore.getSettings().pipe(
+          Effect.map((settings) => settings.agentsPaused || channel.agentsHeld()),
+          Effect.catch(() => Effect.succeed(channel.agentsHeld())),
+        );
+        yield* setAgentsPaused(!agentsPaused, false);
+      }),
+    )
+    .catch(() => {});
+});
 
 chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 

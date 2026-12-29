@@ -34,7 +34,7 @@ describe("access-policy", () => {
       if (Exit.isFailure(exit)) {
         const failure = Cause.squash(exit.cause);
         expect(failure).toBeInstanceOf(BrowserAccessError);
-        expect((failure as BrowserAccessError).message).toMatch(/Executor group/);
+        expect((failure as BrowserAccessError).message).toMatch(/agent's tab group/);
       }
       expect(hostAllowed("https://notexample.com", ["example.com"])).toBe(false);
     }).pipe(Effect.provide(makeMemoryStorageLayer(store)));

@@ -3,7 +3,7 @@
 @source "../../panel";
 @source "../../options";
 
-/* Executor v2 design tokens and vendored Geist faces (zero network fetches). */
+/* The colours of Desk's Instrument theme, and vendored Geist faces (zero network fetches). */
 @font-face {
   font-family: "Geist";
   src: url("/fonts/geist-sans.woff2") format("woff2");
@@ -36,61 +36,84 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
   --color-destructive-surface: var(--destructive-surface);
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
   --color-live: var(--live);
   --color-live-surface: var(--live-surface);
+  --color-agent: var(--agent);
+  --color-agent-surface: var(--agent-surface);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --radius-sm: 5px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
 }
 
 :root {
   color-scheme: light;
-  --background: #ffffff;
-  --card: #ffffff;
-  --foreground: #111111;
-  --primary: #0a0a0a;
-  --primary-foreground: #ffffff;
-  --muted: #fafafa;
-  --muted-foreground: #666666;
-  --accent: #f4f4f5;
-  --destructive: #b4261a;
-  --destructive-surface: #fef2f2;
-  --warning: #99651a;
-  --warning-surface: #fefaf0;
-  --live: #15803d;
-  --live-surface: #f0fdf4;
-  --border: #eaeaea;
-  --input: #d4d4d4;
-  --ring: #888888;
+  --background: #eef0f4;
+  --card: #fafbfc;
+  --foreground: #16191f;
+  --primary: #f2a65a;
+  --primary-foreground: #1a1206;
+  --muted: #f1f3f6;
+  --muted-foreground: #525b68;
+  --accent: #e5e9ef;
+  --destructive: #a8291d;
+  --destructive-foreground: #ffffff;
+  --destructive-surface: #fdeeec;
+  --warning: #7a4d08;
+  --warning-surface: #fdf4e1;
+  --live: #1b6b36;
+  --live-surface: #e9f6ec;
+  --agent: #8a4a0f;
+  --agent-surface: #fdf0e1;
+  --border: #d7dce4;
+  --input: #a9b3c1;
+  --ring: #c46a1c;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --background: #0a0a0a;
-    --card: #111111;
-    --foreground: #ededed;
-    --primary: #ffffff;
-    --primary-foreground: #0a0a0a;
-    --muted: #141414;
-    --muted-foreground: #9a9a9a;
-    --accent: #1c1c1c;
-    --destructive: #e0726a;
-    --destructive-surface: #221010;
-    --warning: #d6aa65;
-    --warning-surface: #1d1609;
-    --live: #3ddc84;
-    --live-surface: #0b1f12;
-    --border: #242424;
-    --input: #333333;
-    --ring: #777777;
+    --background: #0a0c0f;
+    --card: #101318;
+    --foreground: #e8ebf0;
+    --primary: #f2a65a;
+    --primary-foreground: #1a1206;
+    --muted: #161b22;
+    --muted-foreground: #98a2b0;
+    --accent: #1d232c;
+    --destructive: #ef7a6d;
+    --destructive-foreground: #240a06;
+    --destructive-surface: #26120f;
+    --warning: #e8c15a;
+    --warning-surface: #211b0c;
+    --live: #7fd18b;
+    --live-surface: #0f2014;
+    --agent: #f2a65a;
+    --agent-surface: #22180d;
+    --border: #232a34;
+    --input: #3f4a5b;
+    --ring: #f2a65a;
   }
+}
+
+/*
+ * Outside every layer: Chrome gives extension pages its own `body` rule with the font and size of the
+ * system. That rule has no layer, so it would win over one that has.
+ */
+body {
+  font-family: var(--font-sans);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.45;
+  letter-spacing: -0.006em;
+  -webkit-font-smoothing: antialiased;
 }
 
 @layer base {
@@ -105,16 +128,6 @@
     margin: 0;
     min-height: 100%;
     height: 100%;
-  }
-
-  body {
-    font-family: var(--font-sans);
-    background: var(--background);
-    color: var(--foreground);
-    font-size: 13px;
-    line-height: 1.45;
-    letter-spacing: -0.011em;
-    -webkit-font-smoothing: antialiased;
   }
 
   button:not(:disabled) {
@@ -134,6 +147,17 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+}
+
+@keyframes agent-pulse {
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--agent) 0%, transparent);
+  }
+}
+
+.agent-dot {
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--agent) 55%, transparent);
+  animation: agent-pulse 1.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

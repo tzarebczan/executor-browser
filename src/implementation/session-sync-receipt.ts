@@ -41,6 +41,14 @@ export const writeSyncReceipt = (receipt: SyncReceipt) =>
     yield* storage.set({ [SYNC_RECEIPTS_KEY]: { ...stored, [receipt.workspaceId]: receipt } });
   });
 
+/** Once the workspace is cleared, "Synced 3 sites" would no longer be true. */
+export const removeSyncReceipt = (workspaceId: string) =>
+  Effect.gen(function* () {
+    const storage = yield* ChromeStorage;
+    const { [workspaceId]: _gone, ...others } = yield* storedReceipts;
+    yield* storage.set({ [SYNC_RECEIPTS_KEY]: others });
+  });
+
 /** Never another workspace's receipt, and never something inherited by the object. */
 export const receiptOf = (
   receipts: SyncReceipts | null | undefined,

@@ -57,7 +57,9 @@ const UNPRINTABLE =
 const Uint = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
 const Version = Uint.check(Schema.isGreaterThanOrEqualTo(1));
 const Id = Schema.String.check(Schema.isPattern(BROWSER_SESSION_ID));
-const WorkspaceId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9._:-]{1,64}$/));
+/** Desk names its workspaces with UUIDs. */
+export const TANK_WORKSPACE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const WorkspaceId = Schema.String.check(Schema.isPattern(TANK_WORKSPACE_ID));
 const Origin = Schema.String.check(
   Schema.isMaxLength(MAX_TANK_ORIGIN_CHARS),
   Schema.makeFilter(isPageOrigin),
@@ -128,7 +130,7 @@ export function sealedOfEnvelope(envelope: TankSessionEnvelope): SealedSessionBu
 }
 
 const SENDER_FIELDS = {
-  /** SHA-256 of the sync key's 32 bytes, so that a wrong key is seen before anything is opened. */
+  /** SHA-256 of the sync key's text, so that a wrong key is seen before anything is opened. */
   keyFingerprint: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
   sourceDevice: Schema.optionalKey(SourceDevice),
   /** What the sender says about its own hardware. Nobody checks it. */

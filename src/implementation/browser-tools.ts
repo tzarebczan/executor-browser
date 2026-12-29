@@ -3,7 +3,11 @@ import { ACCESS_CODES, BrowserAccessError, TOOL_CODES } from "../contracts/error
 import { BROWSER_TOOL_NAMES, TOOL_PREFIX_RE, type ControlledTab } from "../contracts/protocol.ts";
 import type { ElementBox } from "../contracts/cua.ts";
 import { ChromeStorage } from "../contracts/services.ts";
-import { GROUP_MIGRATION_KEY, GROUP_STORAGE_KEY } from "../contracts/settings.ts";
+import {
+  DEFAULT_GROUP_TITLE,
+  GROUP_MIGRATION_KEY,
+  GROUP_STORAGE_KEY,
+} from "../contracts/settings.ts";
 import {
   accessAdvertisement,
   accessHostLabel,
@@ -39,7 +43,6 @@ import { isExcludedUrl } from "./session-policy.ts";
 import { readSyncReceipts, receiptOf } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 
-const GROUP_TITLE_DEFAULT = "Executor";
 const SNAPSHOT_HANDLE_MAX = 24;
 const NAV_COMMIT_MS = 400;
 const NAV_SETTLE_MS = 15_000;
@@ -226,8 +229,8 @@ export const BrowserToolsLive = Layer.effect(
       });
 
     const getGroupTitle = settingsStore.getSettings().pipe(
-      Effect.map((settings) => settings.groupTitle || GROUP_TITLE_DEFAULT),
-      Effect.catch(() => Effect.succeed(GROUP_TITLE_DEFAULT)),
+      Effect.map((settings) => settings.groupTitle || DEFAULT_GROUP_TITLE),
+      Effect.catch(() => Effect.succeed(DEFAULT_GROUP_TITLE)),
     );
 
     const getOwnedGroupId = Effect.gen(function* () {
@@ -252,6 +255,12 @@ export const BrowserToolsLive = Layer.effect(
       if (stored[GROUP_MIGRATION_KEY]) return null;
 
       const title = yield* getGroupTitle;
+      // Earlier versions stored their own title. Without one this is a new installation, and a group
+      // that is there already is the user's own, whatever its name.
+      if (title === DEFAULT_GROUP_TITLE) {
+        yield* storage.set({ [GROUP_MIGRATION_KEY]: true }).pipe(Effect.ignore);
+        return null;
+      }
       const legacyGroups = yield* Effect.tryPromise({
         try: () => chrome.tabGroups.query({ title }),
         catch: () => [] as chrome.tabGroups.TabGroup[],
@@ -1055,7 +1064,7 @@ export const BrowserToolsLive = Layer.effect(
     const typeText = (tabId: number | null, args: Record<string, unknown> = {}) =>
       Effect.gen(function* () {
         const tab = yield* resolveTab(tabId, "type");
-        if (!tab?.id) return { ok: false, error: "No Executor-group tab", code: TOOL_CODES.noTab };
+        if (!tab?.id) return { ok: false, error: "No agent tab", code: TOOL_CODES.noTab };
         const dialogBlocked = openDialogFailure(tab.id);
         if (dialogBlocked) return dialogBlocked;
         if (isRestrictedUrl(tab.url)) return { ok: false, error: "Restricted URL" };
@@ -1329,7 +1338,7 @@ export const BrowserToolsLive = Layer.effect(
         if (isExecutorOrigin(url, access.settings)) {
           return {
             ok: false,
-            error: "Cannot navigate to the Executor server itself.",
+            error: "Cannot open the connected server itself.",
             code: TOOL_CODES.hostNotAllowed,
           };
         }
@@ -1391,7 +1400,7 @@ export const BrowserToolsLive = Layer.effect(
             }
             return {
               ok: false as const,
-              error: "Navigation redirected to a restricted Executor page.",
+              error: "The page redirected to a protected Tank page.",
               code: TOOL_CODES.hostNotAllowed,
             };
           });
@@ -1536,10 +1545,11 @@ export const BrowserToolsLive = Layer.effect(
       });
 
     /** Why a picture of this tab must not be given to an agent. Null: it may. */
-    const screenshotBlock = (tab: chrome.tabs.Tab) =>
+    const screenshotBlock = (tab: chrome.tabs.Tab, as: "screenshot" | "pdf" = "screenshot") =>
       Effect.gen(function* () {
         const settings = yield* settingsStore.getSettings();
         const error = screenshotRefusal({
+          as,
           excluded: [tab.url, tab.pendingUrl].some((url) =>
             isExcludedUrl(url, settings.sessionSync.excludedDomains),
           ),
@@ -2878,8 +2888,8 @@ export const BrowserToolsLive = Layer.effect(
               ? (access.session?.expiresAt ?? null)
               : null,
         };
-        if (tool === "screenshot") {
-          const privacyBlock = yield* screenshotBlock(tab);
+        if (tool === "screenshot" || tool === "pdf") {
+          const privacyBlock = yield* screenshotBlock(tab, tool);
           if (privacyBlock) return privacyBlock;
         }
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);
@@ -2973,7 +2983,8 @@ export const BrowserToolsLive = Layer.effect(
         const tabId = rawTabId != null ? Number(rawTabId) : null;
 
         if (name === "session.status" || name === "session_status") {
-          return { ok: true, ...(yield* accessAdvertisement) };
+          const { agentsPaused } = yield* settingsStore.getSettings();
+          return { ok: true, ...(yield* accessAdvertisement), paused: agentsPaused };
         }
         if (name === "session.stop" || name === "session_stop") {
           yield* endControlSession;
@@ -2995,7 +3006,8 @@ export const BrowserToolsLive = Layer.effect(
         if (access.settings.accessMode === "full" && !reachesAllTabs(access) && name !== "ping") {
           return {
             ok: false,
-            error: "Full access is paused. Start a control session in Executor Browser.",
+            error:
+              "Full access is paused. Ask the user to allow it in the Tank Browser side panel.",
             code: ACCESS_CODES.sessionRequired,
           };
         }

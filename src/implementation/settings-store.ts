@@ -3,7 +3,7 @@ import type { ActivityEntry } from "../contracts/activity.ts";
 import type { CdpMode } from "../contracts/access.ts";
 import type { ChromeApiError } from "../contracts/errors.ts";
 import { ChromeStorage } from "../contracts/services.ts";
-import type { SessionSyncPatch } from "../contracts/session-sync.ts";
+import { PolicyPatchRefused, type SessionSyncPatch } from "../contracts/session-sync.ts";
 import {
   ACTIVITY_KEY,
   MAX_ACTIVITY,
@@ -20,7 +20,11 @@ import {
   normalizeHosts,
 } from "./access-policy.ts";
 import { modernizeActivity } from "./activity.ts";
-import { applySessionSyncPatch, normalizeSessionSyncPolicy } from "./session-policy.ts";
+import {
+  applySessionSyncPatch,
+  normalizeSessionSyncPolicy,
+  patchProblem,
+} from "./session-policy.ts";
 
 function resolveCdpMode(
   raw: Record<string, unknown> | undefined,
@@ -147,6 +151,8 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
       Math.min(240, Number(raw.sessionMinutes) || SETTINGS_DEFAULTS.sessionMinutes),
     ),
     allowSensitiveScreenshots: raw.allowSensitiveScreenshots === true,
+    // Anything stored that is not a plain "no" keeps agents out.
+    agentsPaused: raw.agentsPaused !== undefined && raw.agentsPaused !== false,
     sessionSync: normalizeSessionSyncPolicy(raw.sessionSync),
   };
 }
@@ -161,7 +167,7 @@ export class SettingsStore extends Context.Service<
     /** Merges with what is stored at that moment, never with what the caller last saw. */
     readonly patchSessionSync: (
       patch: SessionSyncPatch,
-    ) => Effect.Effect<ExtensionSettings, ChromeApiError>;
+    ) => Effect.Effect<ExtensionSettings, ChromeApiError | PolicyPatchRefused>;
     readonly setSettingsIfGeneration: (
       expectedGeneration: number,
       partial: SettingsPatch,
@@ -189,10 +195,14 @@ export const SettingsStoreLive = Layer.effect(
 
     const readRawSettings = Effect.gen(function* () {
       const stored = yield* storage.get(SETTINGS_KEY);
-      const raw =
-        stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
-          ? { ...(stored[SETTINGS_KEY] as Record<string, unknown>) }
-          : {};
+      const value = stored[SETTINGS_KEY];
+      const raw: Record<string, unknown> =
+        value === undefined
+          ? {}
+          : value !== null && typeof value === "object" && !Array.isArray(value)
+            ? { ...value }
+            : // Damaged as a whole: a pause may have been in it, so agents wait for the user.
+              { agentsPaused: true };
       delete raw.activity;
       return raw;
     });
@@ -246,6 +256,9 @@ export const SettingsStoreLive = Layer.effect(
         Effect.gen(function* () {
           const raw = yield* readRawSettings;
           const existing = hydrateSettings(raw, normalizeCdpMode(raw));
+          // In here, or two windows could both be told that they got the last place.
+          const problem = patchProblem(existing.sessionSync, patch);
+          if (problem !== null) return yield* new PolicyPatchRefused({ message: problem });
           return yield* writeMerged(raw, existing, {
             sessionSync: applySessionSyncPatch(existing.sessionSync, patch),
           });

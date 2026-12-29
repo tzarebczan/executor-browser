@@ -1,29 +1,40 @@
-import { useAtomSet } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Cause, Exit, Option } from "effect";
+import { Exit } from "effect";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   SENSITIVE_DOMAINS,
+  SESSION_SYNC_DEFAULTS,
   type DomainChange,
   type SessionSyncPatch,
   type SessionSyncPolicy,
   type SyncReceipt,
   type SyncReceipts,
   type SyncSite,
+  type SyncedSite,
+  type SyncedSites,
   type SyncWhat,
 } from "../contracts/session-sync.ts";
 import type { RedactedSettings } from "../contracts/settings.ts";
 import { normalizeHosts } from "../implementation/access-policy.ts";
-import { policyAllows, sameBinding, syncBinding } from "../implementation/session-policy.ts";
+import {
+  exclusionsOf,
+  isWorkspaceId,
+  patchProblem,
+  policyAllows,
+  sameBinding,
+  syncBinding,
+} from "../implementation/session-policy.ts";
 import { receiptOf } from "../implementation/session-sync-receipt.ts";
 import { Button } from "../ui/components/button.tsx";
 import { Input } from "../ui/components/input.tsx";
 import { cn } from "../ui/lib/utils.ts";
 import type { ExtensionAtoms } from "./atoms.ts";
+import { errorOf, failureText } from "./failure.ts";
 
 const WHAT: ReadonlyArray<readonly [keyof SyncWhat, string, string]> = [
-  ["cookiesAndAuth", "Cookies & sign-ins", "What keeps you signed in"],
+  ["cookiesAndAuth", "Sign-in sessions & cookies", "What keeps you signed in"],
   ["openTabs", "Open tabs", "Addresses and titles of the synced sites"],
   ["siteStorage", "Site storage", "Read from sites that are open in a tab"],
   ["indexedDb", "Database names", "Names and versions only, never contents"],
@@ -34,7 +45,31 @@ const SHARED_ACCESS =
 
 const plural = (count: number) => `${count} site${count === 1 ? "" : "s"}`;
 
-const workspaceName = (id: string) => id.charAt(0).toUpperCase() + id.slice(1);
+/** Desk gives its workspaces UUIDs, of which the start is enough to tell them apart. */
+export const workspaceName = (id: string): string =>
+  /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(id)
+    ? `Desk ${id.slice(0, 8)}`
+    : /^[a-z]+$/.test(id)
+      ? id.charAt(0).toUpperCase() + id.slice(1)
+      : id;
+
+const when = (at: number): string => {
+  const minutes = Math.round((Date.now() - at) / 60_000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 12 * 60) return `${Math.round(minutes / 60)} h ago`;
+  return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+};
+
+/** The site in front, when it is one that sync could be about. */
+const hostOfUrl = (url: string | undefined): string | null => {
+  try {
+    const parsed = new URL(url ?? "");
+    return parsed.protocol === "https:" ? parsed.hostname : null;
+  } catch {
+    return null;
+  }
+};
 
 export function syncStatusLine(
   policy: Pick<SessionSyncPolicy, "enabled" | "problem" | "workspaceId">,
@@ -46,10 +81,9 @@ export function syncStatusLine(
   if (!receipt) return "Ready · Nothing sent yet";
   const verb = receipt.direction === "push" ? "Synced" : "Updated";
   const partly = receipt.partial > 0 ? ` · ${receipt.partial} only in part` : "";
-  const to = receipt.direction === "push" ? " to the Tank workspace" : "";
   const { interrupted = 0 } = receipt;
   const early = interrupted > 0 ? ` · Stopped early, ${plural(interrupted)} not confirmed` : "";
-  return `${verb} · ${plural(receipt.origins)}${to}${partly}${early} · End-to-end encrypted`;
+  return `${verb} · ${plural(receipt.origins)}${partly}${early} · End-to-end encrypted`;
 }
 
 export function receiptNotice(receipt: SyncReceipt): string {
@@ -92,9 +126,6 @@ const hasProblem = (receipt: SyncReceipt): boolean =>
     receipt.overLimit,
   ].some((count = 0) => count > 0);
 
-const errorOf = (exit: Exit.Exit<unknown, unknown>): unknown =>
-  Exit.isFailure(exit) ? Option.getOrNull(Cause.findErrorOption(exit.cause)) : null;
-
 const lostCookieAccess = (exit: Exit.Exit<unknown, unknown>): boolean => {
   const error = errorOf(exit);
   return (
@@ -103,13 +134,6 @@ const lostCookieAccess = (exit: Exit.Exit<unknown, unknown>): boolean => {
     "code" in error &&
     error.code === "no_cookie_access"
   );
-};
-
-const failureText = (exit: Exit.Exit<unknown, unknown>): string => {
-  const error = errorOf(exit);
-  return error !== null && typeof error === "object" && "message" in error
-    ? String(error.message)
-    : "That did not work. Try again.";
 };
 
 function Chip({
@@ -133,10 +157,10 @@ function Chip({
       disabled={disabled}
       onClick={onToggle}
       className={cn(
-        "max-w-full truncate rounded-md border px-2 py-1 text-[11px] transition-colors",
+        "max-w-full truncate rounded-md border px-2 py-1 text-xs transition-colors",
         pressed
-          ? "border-primary bg-primary text-primary-foreground"
-          : "border-border bg-background text-muted-foreground hover:text-foreground",
+          ? "border-agent bg-agent-surface font-medium text-agent"
+          : "border-input bg-card text-muted-foreground hover:text-foreground",
       )}
     >
       {children}
@@ -167,7 +191,7 @@ function DomainList({
   };
   return (
     <div className="flex flex-col gap-1.5">
-      <label htmlFor={id} className="text-xs text-muted-foreground">
+      <label htmlFor={id} className="text-xs font-medium">
         {label}
       </label>
       <Input
@@ -188,7 +212,9 @@ function DomainList({
         }}
       />
       {domains.length > 0 && (
-        <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+        // A row at the edge fades out, which says that there is more. The space below the last one
+        // keeps it clear of that.
+        <div className="-mb-2 flex max-h-28 scroll-pb-4 flex-wrap gap-1.5 overflow-y-auto mask-[linear-gradient(to_bottom,black_calc(100%-1.25rem),transparent)] pb-4">
           {domains.map((domain) => (
             <span
               key={domain}
@@ -212,40 +238,154 @@ function DomainList({
   );
 }
 
+const ADD_WORKSPACE = "+";
+
 function WorkspacePicker({
   policy,
   disabled,
-  onPick,
+  onChange,
 }: {
   readonly policy: SessionSyncPolicy;
   readonly disabled: boolean;
-  readonly onPick: (workspaceId: string) => void;
+  readonly onChange: (patch: SessionSyncPatch) => void;
 }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const problemId = useId();
+  const id = draft?.trim() ?? "";
+  const edit = (text: string | null) => {
+    setDraft(text);
+    setProblem(null);
+  };
+  const own = SESSION_SYNC_DEFAULTS.workspaces.some((item) => item.id === policy.workspaceId);
   return (
-    <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-      <span>Workspace</span>
-      <select
-        value={policy.workspaceId}
-        disabled={disabled}
-        onChange={(event) => onPick(event.target.value)}
-        className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-      >
-        {policy.problem && (
-          <option value="" disabled>
-            Pick one
-          </option>
-        )}
-        {policy.workspaces.map(({ id }) => (
-          <option key={id} value={id}>
-            {workspaceName(id)}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-3 text-xs">
+        <label htmlFor="syncWorkspace" className="font-medium">
+          Workspace
+        </label>
+        <select
+          id="syncWorkspace"
+          value={policy.workspaceId}
+          disabled={disabled}
+          onChange={(event) =>
+            event.target.value === ADD_WORKSPACE
+              ? edit("")
+              : onChange({ workspaceId: event.target.value })
+          }
+          className="h-8 max-w-[60%] min-w-0 rounded-md border border-input bg-card px-2 text-xs text-foreground"
+        >
+          {policy.problem && (
+            <option value="" disabled>
+              Pick one
+            </option>
+          )}
+          {policy.workspaces.map((item) => (
+            <option key={item.id} value={item.id}>
+              {workspaceName(item.id)}
+            </option>
+          ))}
+          <option value={ADD_WORKSPACE}>Add another…</option>
+        </select>
+      </div>
+      {draft !== null && (
+        <form
+          aria-label="Add a workspace"
+          className="flex gap-1.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!isWorkspaceId(id)) return;
+            const patch = { addWorkspace: id, workspaceId: id };
+            const refusal = patchProblem(policy, patch);
+            setProblem(refusal);
+            if (refusal !== null) return;
+            onChange(patch);
+            setDraft(null);
+          }}
+        >
+          <Input
+            aria-label="Workspace ID"
+            placeholder="Workspace ID"
+            autoComplete="off"
+            autoFocus
+            spellCheck={false}
+            className="h-8 text-xs"
+            aria-invalid={problem !== null}
+            aria-describedby={problem !== null ? problemId : undefined}
+            value={draft}
+            onChange={(event) => edit(event.target.value)}
+          />
+          <Button
+            type="submit"
+            variant="outline"
+            size="sm"
+            disabled={disabled || !isWorkspaceId(id)}
+          >
+            Add
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => edit(null)}>
+            Cancel
+          </Button>
+        </form>
+      )}
+      {problem !== null && (
+        <p id={problemId} role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
+      )}
+      {!own && !policy.problem && (
+        <button
+          type="button"
+          disabled={disabled}
+          className="self-end text-xs text-muted-foreground hover:text-foreground"
+          onClick={() =>
+            onChange({
+              removeWorkspace: policy.workspaceId,
+              workspaceId: SESSION_SYNC_DEFAULTS.workspaceId,
+            })
+          }
+        >
+          Forget this workspace here
+        </button>
+      )}
+    </div>
   );
 }
 
-type Operation = "review" | "push" | "apply" | "key";
+function SyncedRow({
+  site,
+  disabled,
+  onRemove,
+}: {
+  readonly site: SyncedSite;
+  readonly disabled: boolean;
+  readonly onRemove: () => void;
+}) {
+  return (
+    <li className="flex items-center justify-between gap-2 py-2">
+      <div className="min-w-0">
+        <p className="truncate text-xs font-medium">{site.host}</p>
+        <p className="truncate text-xs text-muted-foreground">
+          {when(site.updatedAt)}
+          {site.from && ` · ${site.from}`}
+          {!site.ownKey && <span className="text-warning"> · Another sync key</span>}
+        </p>
+      </div>
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        aria-label={`Remove ${site.host} from Tank`}
+        disabled={disabled}
+        onClick={onRemove}
+      >
+        Remove
+      </Button>
+    </li>
+  );
+}
+
+type Operation = "review" | "push" | "apply" | "key" | "list" | "remove" | "clear";
 interface Notice {
   readonly text: string;
   readonly bad: boolean;
@@ -263,10 +403,15 @@ export function SessionSyncCard({
   atoms,
   settings,
   receipts,
+  chosen = [],
+  activeUrl,
 }: {
   readonly atoms: ExtensionAtoms;
   readonly settings: RedactedSettings;
   readonly receipts: SyncReceipts | null | undefined;
+  /** The sites sent before in this workspace. "Sync now" sends them again. */
+  readonly chosen?: readonly string[] | undefined;
+  readonly activeUrl?: string | undefined;
 }) {
   const policy = settings.sessionSync;
   const patchPolicy = useAtomSet(atoms.patchSessionSyncAtom, { mode: "promiseExit" });
@@ -277,9 +422,18 @@ export function SessionSyncCard({
   const getSyncKey = useAtomSet(atoms.getSyncKeyAtom, { mode: "promiseExit" });
   const setSyncKey = useAtomSet(atoms.setSyncKeyAtom, { mode: "promiseExit" });
 
+  const listSynced = useAtomSet(atoms.listSyncedAtom, { mode: "promiseExit" });
+  const removeSynced = useAtomSet(atoms.removeSyncedAtom, { mode: "promiseExit" });
+  const clearSynced = useAtomSet(atoms.clearSyncedAtom, { mode: "promiseExit" });
+
+  const [synced, setSynced] = useState<SyncedSites | null>(null);
+  /** Known here before the status says so; until then "Sync now" must not send them again. */
+  const [takenAway, setTakenAway] = useState<ReadonlySet<string>>(new Set());
+  const [confirmClear, setConfirmClear] = useState(false);
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [notice, setNotice] = useState<(Notice & { readonly scope: string }) | null>(null);
+  /** Its scope is null when it is about none of what is shown, so that a switch can't hide it. */
+  const [notice, setNotice] = useState<(Notice & { readonly scope: string | null }) | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
   const [operation, setOperation] = useState<Operation | null>(null);
   const [saves, setSaves] = useState(0);
@@ -298,7 +452,12 @@ export function SessionSyncCard({
   const [reviewed, setReviewed] = useState({ binding, scope, what });
   if (!sameBinding(reviewed.binding, binding)) {
     setReviewed({ binding, scope, what });
-    if (reviewed.scope !== scope) setNotice(null);
+    if (reviewed.scope !== scope) {
+      setNotice((current) => (current?.scope === null ? current : null));
+      setSynced(null);
+      setTakenAway(new Set());
+      setConfirmClear(false);
+    }
     // Which sites are found, and which look signed in, depends on the kinds of data.
     if (!policy.enabled || reviewed.scope !== scope || reviewed.what !== what) {
       setSites(null);
@@ -329,6 +488,7 @@ export function SessionSyncCard({
       try {
         const exit = await patchPolicy(patch);
         if (Exit.isFailure(exit)) failed(`Not saved. ${failureText(exit)}`);
+        else if (exit.value) setNotice({ text: exit.value, bad: true, scope: null });
       } catch {
         failed("Not saved. Try again.");
       } finally {
@@ -346,11 +506,13 @@ export function SessionSyncCard({
   const run = async (
     name: Operation,
     work: () => Promise<(Notice & { readonly scope?: string }) | null>,
+    /** For what the user did not ask for: it leaves the last answer where it is. */
+    quiet = false,
   ) => {
     if (running.current) return;
     running.current = true;
     setOperation(name);
-    setNotice(null);
+    if (!quiet) setNotice(null);
     try {
       const outcome = await work();
       if (outcome) setNotice({ scope, ...outcome });
@@ -368,7 +530,7 @@ export function SessionSyncCard({
     // Sites on review were found with access to cookies that is gone now.
     closeDrawer();
     return {
-      text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Cookies & sign-ins under Sync controls. Everything else keeps working.",
+      text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Sign-in sessions & cookies under Sync controls. Everything else keeps working.",
       bad: true,
     };
   };
@@ -394,7 +556,10 @@ export function SessionSyncCard({
         };
       }
       setSites(exit.value.sites);
-      setSelected(new Set());
+      const before = new Set(chosen);
+      setSelected(
+        new Set(exit.value.sites.flatMap(({ origin }) => (before.has(origin) ? [origin] : []))),
+      );
       return null;
     });
 
@@ -405,13 +570,73 @@ export function SessionSyncCard({
       return next;
     });
 
-  const handlePush = () =>
+  /** What Tank has now, as long as the panel still shows the same workspace. */
+  const readSynced = async (): Promise<Notice | SyncedSites> => {
+    const exit = await listSynced(syncBinding(latest.current));
+    if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+    if (scopeOf(latest.current) === scope) setSynced(exit.value);
+    return exit.value;
+  };
+
+  const handleList = () =>
+    run("list", async () => {
+      const answer = await readSynced();
+      return "text" in answer ? answer : null;
+    });
+
+  /** The question names the number, so it is asked for first. */
+  const handleAskClear = () =>
+    run("list", async () => {
+      const answer = await readSynced();
+      if ("text" in answer) return answer;
+      if (answer.sites.length === 0) {
+        return { text: "Nothing is synced in this workspace.", bad: false };
+      }
+      if (scopeOf(latest.current) === scope) setConfirmClear(true);
+      return null;
+    });
+
+  const handleClear = () =>
+    run("clear", async () => {
+      const exit = await clearSynced(binding);
+      setConfirmClear(false);
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      // What was picked before must not go straight back with one more press.
+      closeDrawer();
+      setTakenAway((gone) => new Set([...gone, ...chosen]));
+      await readSynced();
+      return { text: `Removed ${plural(exit.value)} from Tank.`, bad: false };
+    });
+
+  const handleRemove = (site: SyncedSite) =>
+    run("remove", async () => {
+      const exit = await removeSynced({ ...binding, id: site.id, origin: site.origin });
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      const replaced = exit.value === "replaced";
+      if (!replaced) {
+        setSelected((current) => new Set([...current].filter((origin) => origin !== site.origin)));
+        setTakenAway((gone) => new Set([...gone, site.origin]));
+      }
+      const answer = await readSynced();
+      if ("text" in answer) return answer;
+      const text = replaced
+        ? `${site.host} was synced again meanwhile, so it is still in Tank. Press Remove again to take it out.`
+        : exit.value === "absent"
+          ? `${site.host} was already gone from Tank.`
+          : `Removed ${site.host} from Tank.`;
+      return { text, bad: replaced };
+    });
+
+  const handlePush = (origins: readonly string[]) =>
     run("push", async () => {
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
-      const exit = await push({ ...binding, origins: [...selected] });
+      const exit = await push({ ...binding, origins });
+      setTakenAway((gone) => new Set([...gone].filter((origin) => !origins.includes(origin))));
       if (Exit.isFailure(exit)) return syncFailure(exit);
       closeDrawer();
+      // A list that is open would otherwise show how things were.
+      if (synced) await readSynced();
       const text = receiptNotice(exit.value);
       return text ? { text, bad: hasProblem(exit.value) } : null;
     });
@@ -432,7 +657,7 @@ export function SessionSyncCard({
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       try {
         await navigator.clipboard.writeText(exit.value);
-        return { text: "Sync key copied. Paste it in Tank, and nowhere else.", bad: false };
+        return { text: "Sync key copied. Paste it in Desk, and nowhere else.", bad: false };
       } catch {
         return { text: "Could not copy the sync key.", bad: true };
       }
@@ -442,23 +667,42 @@ export function SessionSyncCard({
     run("key", async () => {
       const exit = await setSyncKey(keyDraft);
       setKeyDraft("");
-      return Exit.isFailure(exit)
-        ? { text: failureText(exit), bad: true }
-        : { text: "This browser now uses that sync key.", bad: false };
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      return { text: "This browser now uses that sync key.", bad: false };
     });
+
+  // Which sessions have another key was worked out with the old one, so a list on screen is read
+  // again, after whatever runs now. This also covers a key that was taken in another panel.
+  const keyChanges = useAtomValue(atoms.syncKeyChangesAtom);
+  const keySeen = useRef(keyChanges);
+  useEffect(() => {
+    if (busy || keySeen.current === keyChanges) return;
+    keySeen.current = keyChanges;
+    if (!synced) return;
+    const readAgain = async (): Promise<Notice | null> => {
+      setSynced(null);
+      setConfirmClear(false);
+      const answer = await readSynced();
+      if (!("text" in answer)) return null;
+      const text = `The sync key changed, but the synced sessions could not be read again: ${answer.text}`;
+      return { text, bad: true };
+    };
+    queueMicrotask(() => void run("list", readAgain, true));
+  });
+
+  const activeHost = hostOfUrl(activeUrl);
+  const activeExclusions = activeHost ? exclusionsOf(`https://${activeHost}`, policy) : [];
+  // An exclusion of the whole parent domain also protects its other sites, so it is not undone here.
+  const wider = activeExclusions.find((domain) => domain !== activeHost);
+  const ready = policy.enabled && policy.sharedAccessConfirmed;
+  const again = chosen.filter((origin) => !takenAway.has(origin) && policyAllows(origin, policy));
 
   const dataLabels =
     WHAT.filter(([key]) => policy.what[key])
       .map(([, label]) => label)
       .join(", ") || "Nothing";
 
-  const picker = (
-    <WorkspacePicker
-      policy={policy}
-      disabled={blocked}
-      onPick={(workspaceId) => save({ workspaceId })}
-    />
-  );
+  const picker = <WorkspacePicker policy={policy} disabled={blocked} onChange={save} />;
 
   return (
     <section
@@ -467,8 +711,8 @@ export function SessionSyncCard({
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-xs font-medium text-foreground">Session sync</h2>
-          <p id="syncStatus" role="status" className="mt-1 text-xs text-muted-foreground">
+          <h2 className="text-[13px] font-semibold">Session sync</h2>
+          <p id="syncStatus" role="status" className="mt-0.5 text-xs text-muted-foreground">
             {syncStatusLine(policy, receipts)}
           </p>
         </div>
@@ -484,7 +728,7 @@ export function SessionSyncCard({
           }}
           className={cn(
             "relative h-5 w-9 shrink-0 rounded-full border transition-colors",
-            policy.enabled ? "border-primary bg-primary" : "border-input bg-muted",
+            policy.enabled ? "border-primary bg-primary" : "border-muted-foreground bg-muted",
           )}
         >
           <span
@@ -532,20 +776,48 @@ export function SessionSyncCard({
         </div>
       )}
 
-      {policy.enabled && policy.sharedAccessConfirmed && sites === null && (
-        <Button
-          type="button"
-          size="sm"
-          className="w-full"
-          disabled={blocked}
-          loading={operation === "review"}
-          onClick={() => void handleReview()}
-        >
-          Pull sessions into Tank
-        </Button>
+      {ready && sites === null && (
+        <div className="flex flex-col gap-2">
+          {again.length > 0 && (
+            <Button
+              type="button"
+              disabled={blocked}
+              loading={operation === "push"}
+              title={again.map((origin) => new URL(origin).host).join(", ")}
+              onClick={() => void handlePush(again)}
+            >
+              Sync now
+            </Button>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              type="button"
+              size={again.length > 0 ? "sm" : "default"}
+              variant={again.length > 0 ? "outline" : "default"}
+              className={again.length > 0 ? undefined : "col-span-2"}
+              disabled={blocked}
+              loading={operation === "review"}
+              onClick={() => void handleReview()}
+            >
+              {again.length > 0 ? "Change sites" : "Choose sites to sync"}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={again.length > 0 ? undefined : "col-span-2"}
+              title="Bring newer sessions from Tank into Chrome"
+              disabled={blocked}
+              loading={operation === "apply"}
+              onClick={() => void handleApply()}
+            >
+              Bring updates back
+            </Button>
+          </div>
+        </div>
       )}
 
-      {policy.enabled && policy.sharedAccessConfirmed && sites !== null && (
+      {ready && sites !== null && (
         <div
           role="group"
           aria-label="Review sites"
@@ -599,11 +871,11 @@ export function SessionSyncCard({
           </div>
           <dl
             aria-label="What will be sent"
-            className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground"
+            className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs text-muted-foreground"
           >
             <dt>To</dt>
             <dd className="text-foreground">
-              The shared Tank workspace {workspaceName(policy.workspaceId)}
+              Workspace {workspaceName(policy.workspaceId)}, shared
               {policy.requireVerifiedHardware && " (only if Tank is on verified hardware)"}
             </dd>
             <dt>Opens in</dt>
@@ -618,7 +890,7 @@ export function SessionSyncCard({
               className="flex-1"
               disabled={blocked || selected.size === 0}
               loading={operation === "push"}
-              onClick={() => void handlePush()}
+              onClick={() => void handlePush([...selected])}
             >
               Sync {plural(selected.size)}
             </Button>
@@ -629,7 +901,7 @@ export function SessionSyncCard({
         </div>
       )}
 
-      {notice?.scope === scope && (
+      {notice && (notice.scope === null || notice.scope === scope) && (
         <p
           role={notice.bad ? "alert" : "status"}
           className={cn("text-xs", notice.bad ? "text-destructive" : "text-muted-foreground")}
@@ -638,8 +910,161 @@ export function SessionSyncCard({
         </p>
       )}
 
+      {activeHost && !policy.problem && (
+        <div className="flex items-center justify-between gap-2 rounded-md bg-muted px-2.5 py-1.5 text-xs">
+          <span className="min-w-0 truncate">
+            <span className="font-medium">{activeHost}</span>
+            <span className="text-muted-foreground">
+              {activeExclusions.length === 0
+                ? " · May be synced"
+                : wider
+                  ? ` · Excluded by ${wider}`
+                  : " · Never synced"}
+            </span>
+          </span>
+          {!wider && (
+            <button
+              type="button"
+              disabled={busy}
+              className="shrink-0 font-medium underline-offset-4 hover:underline"
+              aria-label={
+                activeExclusions.length > 0
+                  ? `Allow sync of ${activeHost}`
+                  : `Exclude ${activeHost}`
+              }
+              onClick={() =>
+                save({
+                  excludedDomains:
+                    activeExclusions.length > 0 ? { remove: [activeHost] } : { add: [activeHost] },
+                })
+              }
+            >
+              {activeExclusions.length > 0 ? "Allow" : "Exclude"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!policy.problem && (
+        <details
+          className="group border-t border-border pt-2.5"
+          onToggle={(event) => {
+            if (event.currentTarget.open && !synced) void handleList();
+          }}
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium select-none [&::-webkit-details-marker]:hidden">
+            <span>Synced sessions</span>
+            <HugeiconsIcon
+              icon={ArrowDown01Icon}
+              size={14}
+              className="text-muted-foreground transition-transform group-open:rotate-180"
+              aria-hidden
+            />
+          </summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>
+                {synced
+                  ? `${synced.sites.length} synced session${synced.sites.length === 1 ? "" : "s"} in this workspace`
+                  : operation === "list"
+                    ? "Reading from Tank…"
+                    : "Not read yet"}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={busy}
+                onClick={() => void handleList()}
+              >
+                Refresh
+              </Button>
+            </div>
+            {synced && synced.sites.length > 0 && (
+              <ul className="flex max-h-56 flex-col divide-y divide-border overflow-y-auto">
+                {synced.sites.map((site) => (
+                  <SyncedRow
+                    key={site.id}
+                    site={site}
+                    disabled={blocked}
+                    onRemove={() => void handleRemove(site)}
+                  />
+                ))}
+              </ul>
+            )}
+            {synced?.otherWorkspaces.map(({ id, count }) => (
+              <div key={id} className="flex items-center justify-between gap-2 text-xs">
+                <span className="min-w-0 truncate text-muted-foreground" title={id}>
+                  {workspaceName(id)} · {count} more
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  aria-label={`Switch to workspace ${workspaceName(id)}`}
+                  disabled={blocked}
+                  onClick={() => save({ addWorkspace: id, workspaceId: id })}
+                >
+                  Switch
+                </Button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+
+      {confirmClear && synced ? (
+        <div
+          role="group"
+          aria-label="Confirm clearing"
+          className="flex flex-col gap-2.5 rounded-md border border-destructive bg-destructive-surface p-3"
+        >
+          <p className="text-xs">
+            Remove{" "}
+            {synced.sites.length === 1 ? "the session" : `all ${synced.sites.length} sessions`} from
+            Tank? Only the workspace{" "}
+            <code className="font-mono text-[11px] font-medium break-all">
+              {policy.workspaceId}
+            </code>{" "}
+            is affected. You stay signed in on your browsers.
+          </p>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={blocked}
+              loading={operation === "clear"}
+              onClick={() => void handleClear()}
+            >
+              Clear
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => setConfirmClear(false)}
+            >
+              Keep
+            </Button>
+          </div>
+        </div>
+      ) : (
+        !policy.problem && (
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => void handleAskClear()}
+            className="self-start text-xs font-medium text-destructive underline-offset-4 hover:underline disabled:opacity-50"
+          >
+            Clear synced sessions
+          </button>
+        )
+      )}
+
       <details className="group border-t border-border pt-2.5">
-        <summary className="flex cursor-pointer list-none items-center justify-between text-xs text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium select-none [&::-webkit-details-marker]:hidden">
           <span>Sync controls</span>
           <HugeiconsIcon
             icon={ArrowDown01Icon}
@@ -651,7 +1076,7 @@ export function SessionSyncCard({
         </summary>
         <div className="mt-3 flex flex-col gap-4">
           <div role="group" aria-label="What to sync" className="flex flex-col gap-1.5">
-            <p className="text-xs text-muted-foreground">What</p>
+            <p className="text-xs font-medium">What to sync</p>
             <div className="flex flex-wrap gap-1.5">
               {WHAT.map(([key, label, title]) => (
                 <Chip
@@ -668,19 +1093,19 @@ export function SessionSyncCard({
           </div>
 
           <div role="group" aria-label="Who can open it" className="flex flex-col gap-1.5">
-            <p className="text-xs text-muted-foreground">Who can open it</p>
-            <p className="text-[11px] text-muted-foreground">{SHARED_ACCESS}</p>
+            <p className="text-xs font-medium">Who can open it</p>
+            <p className="text-xs text-muted-foreground">{SHARED_ACCESS}</p>
             <label className="mt-1 flex items-start gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
-                className="mt-0.5 accent-foreground"
+                className="mt-0.5 accent-primary"
                 checked={policy.requireVerifiedHardware}
                 disabled={busy}
                 onChange={(event) => save({ requireVerifiedHardware: event.target.checked })}
               />
               <span>
                 Only sync to verified hardware
-                <span className="block text-[11px] text-muted-foreground">
+                <span className="block text-xs text-muted-foreground">
                   Nothing is sent unless your Tank says it runs on verified hardware.
                 </span>
               </span>
@@ -711,7 +1136,7 @@ export function SessionSyncCard({
             {missingSensitive.length > 0 && (
               <button
                 type="button"
-                className="self-start text-[11px] text-muted-foreground hover:text-foreground"
+                className="self-start text-xs text-muted-foreground hover:text-foreground"
                 disabled={busy}
                 onClick={() => save({ excludedDomains: { add: missingSensitive } })}
               >
@@ -722,7 +1147,7 @@ export function SessionSyncCard({
 
           <div className="flex flex-col gap-2 border-t border-border pt-3">
             <p className="text-xs text-muted-foreground">
-              Tank needs your sync key once to open these sessions. The server never gets it.
+              Desk needs your sync key once to open these sessions. Tank never gets it.
             </p>
             <div className="flex flex-wrap gap-2">
               <Button
@@ -733,16 +1158,6 @@ export function SessionSyncCard({
                 onClick={() => void handleCopyKey()}
               >
                 Copy sync key
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={!policy.enabled || blocked}
-                loading={operation === "apply"}
-                onClick={() => void handleApply()}
-              >
-                Bring updates back
               </Button>
             </div>
             <form
@@ -755,7 +1170,7 @@ export function SessionSyncCard({
               <Input
                 type="password"
                 aria-label="Sync key from another browser"
-                placeholder="Use a key from another browser"
+                placeholder="Paste a key from Desk"
                 autoComplete="off"
                 className="h-7 text-xs"
                 disabled={busy}

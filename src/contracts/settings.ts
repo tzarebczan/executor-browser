@@ -44,6 +44,8 @@ export const ExtensionSettings = Schema.Struct({
   sessionMinutes: Schema.Number,
   /** Lets an agent take pictures of password fields and excluded sites, and of nothing else. */
   allowSensitiveScreenshots: Schema.Boolean,
+  /** The user has taken over: nothing an agent asks for runs until they say so. */
+  agentsPaused: Schema.Boolean,
   sessionSync: SessionSyncPolicy,
 });
 export type ExtensionSettings = typeof ExtensionSettings.Type;
@@ -73,11 +75,16 @@ export const RedactedSettings = Schema.Struct({
   sessionMinutes: Schema.Number,
   /** Lets an agent take pictures of password fields and excluded sites, and of nothing else. */
   allowSensitiveScreenshots: Schema.Boolean,
+  /** The user has taken over: nothing an agent asks for runs until they say so. */
+  agentsPaused: Schema.Boolean,
   sessionSync: SessionSyncPolicy,
 });
 export type RedactedSettings = typeof RedactedSettings.Type;
 
 export type SettingsPatch = Partial<ExtensionSettings>;
+
+/** The name of the tab group, until the user gives it another. */
+export const DEFAULT_GROUP_TITLE = "Tank";
 
 export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   executorUrl: "",
@@ -96,7 +103,7 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   oauthResource: "",
   registeredAt: 0,
   mode: "existing",
-  groupTitle: "Executor",
+  groupTitle: DEFAULT_GROUP_TITLE,
   groupColor: "blue",
   connectionLabel: "",
   connectionName: "",
@@ -104,6 +111,7 @@ export const SETTINGS_DEFAULTS: ExtensionSettings = Object.freeze({
   protectedExecutorOrigins: [],
   ...ACCESS_DEFAULTS,
   allowSensitiveScreenshots: false,
+  agentsPaused: false,
   sessionSync: SESSION_SYNC_DEFAULTS,
 });
 
@@ -194,6 +202,7 @@ export const redactSettings = (settings: ExtensionSettings): RedactedSettings =>
     fullAccess: settings.fullAccess,
     sessionMinutes: settings.sessionMinutes,
     allowSensitiveScreenshots: settings.allowSensitiveScreenshots,
+    agentsPaused: settings.agentsPaused,
     sessionSync: settings.sessionSync,
   };
 };

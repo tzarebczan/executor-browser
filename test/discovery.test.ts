@@ -93,7 +93,7 @@ describe("discovery", () => {
     );
     expect(probe.ok).toBe(false);
     expect(probe.verdict).toBe("bridge-missing");
-    expect(probe.error).toMatch(/browser control is not enabled/);
+    expect(probe.error).toMatch(/browser control is not turned on/i);
   });
 
   test("Executor v2 health at /health is still Executor without browser control", async () => {
@@ -310,7 +310,7 @@ describe("discovery", () => {
     expect(interpretCredentialCheck(403, "").invalid).toBe(true);
     const outage = interpretCredentialCheck(
       503,
-      JSON.stringify({ error: "Executor could not check the credential. Try again." }),
+      JSON.stringify({ error: "The server could not check the credential. Try again." }),
     );
     expect(outage.ok).toBe(false);
     expect(outage.invalid).toBe(false);

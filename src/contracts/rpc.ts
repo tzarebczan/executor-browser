@@ -20,9 +20,11 @@ import {
   SessionSyncPatch,
   SyncBinding,
   SyncReceipts,
+  type RemovalOutcome,
   type SyncDiscovery,
   type SyncErrorCode,
   type SyncReceipt,
+  type SyncedSites,
 } from "./session-sync.ts";
 import { RedactedSettings } from "./settings.ts";
 
@@ -49,7 +51,11 @@ export const ExtensionStatus = Schema.Struct({
   activeTab: Schema.optionalKey(Schema.NullOr(ActiveTabState)),
   activity: Schema.Array(ActivityEntry),
   receiptsByWorkspace: Schema.optionalKey(SyncReceipts),
+  /** What "Sync now" would send again in the workspace in use. */
+  chosenSites: Schema.optionalKey(Schema.Array(Schema.String)),
   manifestVersion: Schema.String,
+  /** Why the last change of the pause does not hold as it should. */
+  pauseProblem: Schema.optionalKey(Schema.String),
 });
 export type ExtensionStatus = typeof ExtensionStatus.Type;
 
@@ -123,6 +129,20 @@ export const RuntimeRequest = Schema.Union([
     origins: Schema.Array(Schema.String),
   }),
   Schema.Struct({ _tag: Schema.Literal("ApplySessions"), ...SyncBinding.fields }),
+  Schema.Struct({ _tag: Schema.Literal("ListSynced"), ...SyncBinding.fields }),
+  Schema.Struct({
+    _tag: Schema.Literal("RemoveSynced"),
+    ...SyncBinding.fields,
+    id: Schema.String,
+    origin: Schema.String,
+  }),
+  Schema.Struct({ _tag: Schema.Literal("ClearSynced"), ...SyncBinding.fields }),
+  Schema.Struct({
+    _tag: Schema.Literal("SetAgentsPaused"),
+    paused: Schema.Boolean,
+    /** Bring the tab that the agent used to the front. */
+    showTab: Schema.optionalKey(Schema.Boolean),
+  }),
   Schema.Struct({ _tag: Schema.Literal("GetSyncKey") }),
   Schema.Struct({ _tag: Schema.Literal("SetSyncKey"), syncKey: Schema.String }),
 ]);
@@ -155,9 +175,14 @@ export interface RuntimeResponses {
   readonly RemoveActivity: { readonly ok: true; readonly activity: readonly ActivityEntry[] };
   readonly ClearActivity: { readonly ok: true };
   readonly DiscoverSyncSites: OrRefused<SyncDiscovery>;
-  readonly PatchSessionSync: OrRefused<unknown>;
+  /** `warning`: the change was saved, but something it should have taken along is still there. */
+  readonly PatchSessionSync: OrRefused<{ readonly warning?: string }>;
   readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
+  readonly ListSynced: OrRefused<SyncedSites>;
+  readonly RemoveSynced: OrRefused<{ readonly outcome: RemovalOutcome }>;
+  readonly ClearSynced: OrRefused<{ readonly count: number }>;
+  readonly SetAgentsPaused: OrRefused<unknown>;
   readonly GetSyncKey: OrRefused<{ readonly syncKey: string }>;
   readonly SetSyncKey: OrRefused<unknown>;
 }

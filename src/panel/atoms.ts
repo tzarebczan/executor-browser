@@ -189,8 +189,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   const patchSessionSyncAtom = runtime.fn((patch: SessionSyncPatch, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
-      yield* accepted(yield* client.call({ _tag: "PatchSessionSync", patch }));
+      const { warning } = yield* accepted(yield* client.call({ _tag: "PatchSessionSync", patch }));
       get.refresh(statusAtom);
+      return warning;
     }),
   );
 
@@ -211,6 +212,41 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
       get.refresh(statusAtom);
       return result.receipt;
     }),
+  );
+
+  const listSyncedAtom = runtime.fn((binding: SyncBinding) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      return yield* accepted(yield* client.call({ _tag: "ListSynced", ...binding }));
+    }),
+  );
+
+  const removeSyncedAtom = runtime.fn(
+    (input: SyncBinding & { readonly id: string; readonly origin: string }, get) =>
+      Effect.gen(function* () {
+        const client = yield* ExtensionClient;
+        const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
+        get.refresh(statusAtom);
+        return outcome;
+      }),
+  );
+
+  const clearSyncedAtom = runtime.fn((binding: SyncBinding, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const { count } = yield* accepted(yield* client.call({ _tag: "ClearSynced", ...binding }));
+      get.refresh(statusAtom);
+      return count;
+    }),
+  );
+
+  const setAgentsPausedAtom = runtime.fn(
+    (input: { readonly paused: boolean; readonly showTab?: boolean }, get) =>
+      Effect.gen(function* () {
+        const client = yield* ExtensionClient;
+        yield* accepted(yield* client.call({ _tag: "SetAgentsPaused", ...input }));
+        // Also after a failure: a pause that could not be saved holds all the same.
+      }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const getSyncKeyAtom = runtime.fn(() =>
@@ -235,13 +271,27 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
+  const shortcutAtom = runtime.atom(
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      return yield* client.readShortcut();
+    }),
+  );
+
+  /** Counts the changes of the sync key, wherever they were made. */
+  const syncKeyChangesAtom = Atom.make(0);
+
   const subscribeStorageAtom = runtime.atom((get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
       const unsubscribe = client.onStorageChange(() => {
         get.refresh(statusAtom);
+        // Also runs when the user comes back, such as from Chrome's page for shortcuts.
+        get.refresh(shortcutAtom);
       });
       get.addFinalizer(unsubscribe);
+      let changes = 0;
+      get.addFinalizer(client.onSyncKeyChange(() => get.set(syncKeyChangesAtom, ++changes)));
       return true;
     }),
   );
@@ -267,9 +317,15 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     patchSessionSyncAtom,
     pushSessionsAtom,
     applySessionsAtom,
+    listSyncedAtom,
+    removeSyncedAtom,
+    clearSyncedAtom,
+    setAgentsPausedAtom,
     getSyncKeyAtom,
     setSyncKeyAtom,
     openSidePanelAtom,
+    shortcutAtom,
+    syncKeyChangesAtom,
     subscribeStorageAtom,
   };
 }
@@ -283,22 +339,22 @@ export function deriveGlance(
   busyLabel?: string | null,
 ): { readonly state: PanelGlanceState; readonly text: string } {
   if (busyLabel) return { state: "checking", text: busyLabel };
-  if (!status) return { state: "checking", text: "Looking for Executor…" };
+  if (!status) return { state: "checking", text: "Looking for Tank…" };
 
   const { settings, executor, channel, deviceSignIn, oauth } = status;
   if (deviceSignIn?.status === "pending") {
-    return { state: "checking", text: "Waiting for approval in Executor…" };
+    return { state: "checking", text: "Waiting for your approval…" };
   }
   if (deviceSignIn?.status === "verifying") {
     return { state: "checking", text: "Finishing sign-in…" };
   }
   if (!settings.executorUrl && !executor.ok) {
-    return { state: "attention", text: "Enter your Executor URL to connect" };
+    return { state: "attention", text: "Enter your Tank address" };
   }
   if (!executor.ok) {
     return {
       state: executor.verdict === "bridge-missing" ? "failed" : "offline",
-      text: executor.error || "Executor is not reachable",
+      text: executor.error || "Tank can't be reached",
     };
   }
   if (!settings.hasCredential) {
@@ -319,7 +375,7 @@ export function deriveGlance(
     return { state: "connected", text: "Connected" };
   }
   if (channel.mode === "unsupported") {
-    return { state: "failed", text: "This Executor has no browser control" };
+    return { state: "failed", text: "Browser control is not turned on for this server" };
   }
   if (channel.lastError) {
     return { state: "failed", text: channel.lastError };
@@ -327,7 +383,7 @@ export function deriveGlance(
   if (settings.authRejected) {
     return {
       state: "failed",
-      text: settings.disconnectReason || "Disconnected from Executor. Reconnect to resume.",
+      text: settings.disconnectReason || "Disconnected. Reconnect to go on.",
     };
   }
   return { state: "checking", text: "Connecting…" };

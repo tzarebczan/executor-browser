@@ -596,6 +596,42 @@ describe("screenshots", () => {
     expect((await once("screenshot")).ok).toBe(true);
   });
 
+  test("a PDF shows the same page, so it is refused wherever a screenshot is", async () => {
+    world.onSend = async ({ method }) =>
+      method === "Page.printToPDF" ? { data: "JVBERi0=" } : undefined;
+    const printed = () => world.sent.some(({ method }) => method === "Page.printToPDF");
+    const refused = async (patch: Result, reason: string) => {
+      settings({ cdpMode: "always", ...patch });
+      const result = await once("pdf");
+      expect(result).toMatchObject({ ok: false, code: "SCREENSHOT_BLOCKED" });
+      expect(result.error).toContain(reason);
+      expect(result.error).not.toMatch(/screenshot/i);
+      expect(printed()).toBe(false);
+    };
+
+    world.url = "https://secure.chase.com/";
+    openPage(`<p>Balance</p>`);
+    await refused({}, "excluded list");
+
+    world.url = "https://example.test/";
+    openPage(`<iframe></iframe>`);
+    world.childFrames = [child({ origin: "https://secure.chase.com" })];
+    await refused({}, "excluded list");
+    world.childFrames = [child({ origin: "https://tank.example" })];
+    for (const allowSensitiveScreenshots of [false, true]) {
+      const tank = { executorUrl: "https://tank.example", allowSensitiveScreenshots };
+      await refused(tank, "protected Tank page");
+    }
+    world.childFrames = [];
+    await refused({}, "no PDF was made");
+
+    openPage(`<input type="password" value="hunter2">`);
+    await refused({}, "password field");
+    settings({ cdpMode: "always", allowSensitiveScreenshots: true });
+    expect(await once("pdf")).toMatchObject({ ok: true, mime: "application/pdf" });
+    expect(printed()).toBe(true);
+  });
+
   test("checks completeness, then protected servers, then the setting, then the rest", () => {
     const viewport = { width: 1, height: 1, scale: 1 };
     const frame = (patch: Result = {}) => ({
@@ -610,7 +646,7 @@ describe("screenshots", () => {
         screenshotRefusal({ frames, excluded, allowSensitive }),
       );
     const unchecked = expect.stringContaining("Could not check every part");
-    const guarded = expect.stringContaining("protected Executor or Tank page");
+    const guarded = expect.stringContaining("protected Tank page");
     for (const frames of [null, [], [null], [frame({ childFrames: 1, blocked: true })]]) {
       expect(refusal(frames, true)).toEqual([unchecked, unchecked]);
     }

@@ -1,18 +1,21 @@
 import { Effect, Layer, Match } from "effect";
 import { version } from "../../package.json";
 import { BROWSER_TOOL_NAMES } from "../contracts/protocol.ts";
+import { DEFAULT_GROUP_TITLE } from "../contracts/settings.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
 import {
   SESSION_SYNC_DEFAULTS,
   type SyncBinding,
   type SyncReceipt,
   type SyncSite,
+  type SyncedSite,
 } from "../contracts/session-sync.ts";
 import {
   applySessionSyncPatch,
   meetsHardwarePolicy,
   policyAllows,
   normalizeSessionSyncPolicy,
+  patchProblem,
   sameBinding,
   syncBinding,
 } from "../implementation/session-policy.ts";
@@ -22,6 +25,7 @@ import { ExtensionClient } from "./client.ts";
 export type DevPreset =
   | "connected"
   | "active-call"
+  | "paused"
   | "needs-key-hosted"
   | "signing-in"
   | "needs-key-local"
@@ -49,7 +53,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       disconnectReason: "",
       registeredAt: now - 300_000,
       mode: "existing",
-      groupTitle: "Executor",
+      groupTitle: DEFAULT_GROUP_TITLE,
       groupColor: "blue",
       connectionLabel: "",
       connectionName: "chrome-linux",
@@ -66,6 +70,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       fullAccess: "session",
       sessionMinutes: 30,
       allowSensitiveScreenshots: false,
+      agentsPaused: false,
       sessionSync: SESSION_SYNC_DEFAULTS,
     },
     executor: {
@@ -240,7 +245,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       executor: {
         ok: false,
         verdict: "unreachable",
-        error: "Unreachable, check the URL, or join the tailnet",
+        error: "Can't reach it. Check the address and your network.",
         url: base.settings.executorUrl,
       },
       oauth: { supported: false },
@@ -254,7 +259,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       executor: {
         ok: false,
         verdict: "bridge-missing",
-        error: "Executor is here, but browser control is not enabled on it",
+        error: "Browser control is not turned on for this server",
         url: base.settings.executorUrl,
       },
       channel: { ...base.channel, running: false, mode: "unsupported" },
@@ -314,6 +319,9 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
       },
     };
   }
+  if (preset === "paused") {
+    return { ...base, settings: { ...base.settings, agentsPaused: true } };
+  }
   if (preset === "active-call") {
     return {
       ...base,
@@ -323,7 +331,7 @@ function buildPreset(preset: DevPreset): ExtensionStatus {
           startedAt: now - 1_200,
           actor: "Claude",
           tool: "click",
-          summary: "Claude is running click…",
+          summary: "Claude is clicking…",
         },
       },
     };
@@ -352,6 +360,8 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
   let syncKey = PREVIEW_KEY;
   /** The key that the pretended server's sessions are sealed with. */
   let sealedWith = PREVIEW_KEY;
+  /** What the pretended Tank has, by workspace. */
+  let onTank = new Map<string, readonly SyncedSite[]>();
   /** Workspaces whose update from Tank was already brought back. */
   let upToDate = new Set<string>();
   const listeners = new Set<() => void>();
@@ -374,6 +384,12 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
       ? refuse("This server does not support session sync yet.")
       : null);
 
+  const setOnTank = (workspaceId: string, sites: readonly SyncedSite[]) => {
+    onTank.set(workspaceId, sites);
+    state = { ...state, chosenSites: sites.map(({ origin }) => origin) };
+    notify();
+  };
+
   const keepReceipt = (receipt: SyncReceipt) => {
     state = {
       ...state,
@@ -389,6 +405,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
     syncKey = PREVIEW_KEY;
     sealedWith = PREVIEW_KEY;
     upToDate = new Set();
+    onTank = new Map();
     notify();
   };
 
@@ -508,8 +525,16 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               return { ok: true as const };
             },
             PatchSessionSync: ({ patch }) => {
+              const problem = patchProblem(state.settings.sessionSync, patch);
+              if (problem) return refuse(problem);
               const sessionSync = applySessionSyncPatch(state.settings.sessionSync, patch);
-              state = { ...state, settings: { ...state.settings, sessionSync } };
+              state = {
+                ...state,
+                settings: { ...state.settings, sessionSync },
+                chosenSites: (onTank.get(sessionSync.workspaceId) ?? []).map(
+                  ({ origin }) => origin,
+                ),
+              };
               notify();
               return { ok: true as const };
             },
@@ -541,6 +566,18 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 );
               }
               sealedWith = syncKey;
+              setOnTank(
+                sessionSync.workspaceId,
+                allowed.map((origin, index) => ({
+                  id: `bsess_${String(index).padStart(32, "0")}`,
+                  origin,
+                  host: new URL(origin).host,
+                  updatedAt: Date.now(),
+                  bytes: 2_048,
+                  from: "Chrome",
+                  ownKey: true,
+                })),
+              );
               const tooLarge = preset === "sync-partial" && allowed.length > 1 ? 1 : 0;
               return keepReceipt({
                 direction: "push",
@@ -578,6 +615,42 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 at: Date.now(),
               });
             },
+            ListSynced: (binding) => {
+              if (preset === "sync-unsupported") {
+                return refuse("This server does not support session sync yet.");
+              }
+              const { _tag, ...given } = binding;
+              return {
+                ok: true as const,
+                ...given,
+                sites: onTank.get(binding.workspaceId) ?? [],
+                otherWorkspaces: [...onTank]
+                  .filter(([id, sites]) => id !== binding.workspaceId && sites.length > 0)
+                  .map(([id, sites]) => ({ id, count: sites.length })),
+              };
+            },
+            RemoveSynced: ({ id, workspaceId }) => {
+              const left = (onTank.get(workspaceId) ?? []).filter((item) => item.id !== id);
+              setOnTank(workspaceId, left);
+              return { ok: true as const, outcome: "removed" as const };
+            },
+            ClearSynced: ({ workspaceId }) => {
+              const count = onTank.get(workspaceId)?.length ?? 0;
+              const { [workspaceId]: _gone, ...receiptsByWorkspace } =
+                state.receiptsByWorkspace ?? {};
+              state = { ...state, receiptsByWorkspace };
+              setOnTank(workspaceId, []);
+              return { ok: true as const, count };
+            },
+            SetAgentsPaused: ({ paused }) => {
+              state = {
+                ...state,
+                settings: { ...state.settings, agentsPaused: paused },
+                channel: { ...state.channel, activeUse: null },
+              };
+              notify();
+              return { ok: true as const };
+            },
             GetSyncKey: () => ({ ok: true as const, syncKey }),
             SetSyncKey: (request) => {
               if (!isSyncKey(request.syncKey)) return refuse("That is not a sync key.");
@@ -591,6 +664,9 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
     requestCookieAccess: () => Effect.sync(() => preset !== "sync-no-cookies"),
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
+    readShortcut: () => Effect.succeed("Alt+Shift+P"),
+    // The sessions of the preview all have the key in use.
+    onSyncKeyChange: () => () => undefined,
     onStorageChange: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
