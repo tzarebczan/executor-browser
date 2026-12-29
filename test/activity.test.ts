@@ -19,7 +19,7 @@ describe("activity", () => {
     expect(changed).toBe(true);
     expect(entries.map((entry) => entry.message ?? entry.detail)).toEqual([
       "Agent control connected",
-      "Agent control unavailable on this Executor",
+      "Agent control is not available on this server",
       "Could not open agent control; retrying shortly",
       "Agent control channel",
     ]);
@@ -51,7 +51,7 @@ describe("activity", () => {
     expect(spoofed.principal).toBe("user_9f2");
 
     const anonymous = attributionFrom({ name: "unknown", principal: "user_9f2" });
-    expect(anonymous.actor).toBe("Agent via Executor");
+    expect(anonymous.actor).toBe("An agent");
     expect(anonymous.principal).toBe("user_9f2");
   });
 
@@ -70,10 +70,35 @@ describe("activity", () => {
     expect(displayActor({ name: "codex-mcp", version: "1" })).toBe("Codex");
     expect(displayActor({ name: "claude-code" })).toBe("Claude");
     expect(displayActor({ name: "grok-agent" })).toBe("Grok");
-    expect(displayActor(undefined)).toBe("Agent via Executor");
+    expect(displayActor(undefined)).toBe("An agent");
 
-    const active = buildActiveUse({ name: "claude-code" }, "click", 100);
-    expect(active.summary).toBe("Claude is running click…");
+    const active = buildActiveUse({ name: "claude-code" }, "click", {}, 100);
+    expect(active.summary).toBe("Claude is clicking…");
+  });
+
+  test("keeps the site of a page, never its path or title, also in older entries", () => {
+    const secret = "https://mail.example/reset/tok-secret?code=1";
+    const entry = browserActivityEntry(
+      { id: "job", tool: "navigate", args: { url: secret }, caller: { name: "codex" } },
+      { ok: true, tab: { id: 7, title: "Inbox of Ann", url: secret } },
+      1,
+      2,
+    );
+    expect(entry.detail).toBe("mail.example");
+    expect(JSON.stringify(entry)).not.toMatch(/tok-secret|Inbox/);
+    const { entries } = modernizeActivity([
+      { id: "a", message: `Opened ${secret}` },
+      { id: "b", message: "Added Inbox of Ann to Executor" },
+      { id: "c", message: "Added github.com to Tank" },
+      { id: "d", message: "x", target: { id: 1, title: "Inbox of Ann", url: secret } },
+    ]);
+    expect(JSON.stringify(entries)).not.toMatch(/tok-secret|Inbox/);
+    expect(entries.map(({ message }) => message)).toEqual([
+      "Opened mail.example",
+      "Added a tab to Executor",
+      "Added github.com to Tank",
+      "x",
+    ]);
   });
 
   test("records useful snapshot attribution and target details", () => {
@@ -96,7 +121,7 @@ describe("activity", () => {
     expect(entry.actor).toBe("Codex");
     expect(entry.summary).toBe("Inspected page structure");
     expect(entry.detail).toBe("2 accessible nodes");
-    expect(entry.target?.title).toBe("Example");
+    expect(entry.target).toEqual({ id: 7, title: "", url: "example.test" });
     expect(entry.durationMs).toBe(45);
     expect(entry.outcome).toBe("ok");
   });

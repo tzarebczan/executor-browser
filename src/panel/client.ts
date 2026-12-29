@@ -1,5 +1,6 @@
 import { Context, Effect, Layer } from "effect";
 import { ExtensionRpcError } from "../contracts/errors.ts";
+import { AGENT_USE_KEY } from "../contracts/activity.ts";
 import type { RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
 
 export class ExtensionClient extends Context.Service<
@@ -87,8 +88,13 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
 
     if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
       const handler = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-        if (area !== "local") return;
-        if (changes.settings || changes.activity || changes.browserControlSession) {
+        if (area === "session" ? !changes[AGENT_USE_KEY] : area !== "local") return;
+        if (
+          changes[AGENT_USE_KEY] ||
+          changes.settings ||
+          changes.activity ||
+          changes.browserControlSession
+        ) {
           listener();
         }
       };

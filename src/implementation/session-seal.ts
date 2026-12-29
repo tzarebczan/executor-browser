@@ -54,22 +54,37 @@ function rootBytes(syncKey: string): Bytes {
   throw new SessionSyncError({ code: "invalid", message: "That is not a sync key." });
 }
 
-export function isSyncKey(syncKey: string): boolean {
+/** The key in its one regular spelling, or null when it is none. Base64url allows others. */
+export function regularSyncKey(syncKey: string): string | null {
   try {
-    rootBytes(syncKey);
-    return true;
+    return SYNC_KEY_PREFIX + toBase64Url(rootBytes(syncKey));
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** For a key that is entered: another spelling has another fingerprint in Desk, so it is a typo. */
+export const isSyncKey = (syncKey: string): boolean => regularSyncKey(syncKey) === syncKey.trim();
 
 const importRoot = (syncKey: string) =>
   crypto.subtle.importKey("raw", rootBytes(syncKey), "HKDF", false, ["deriveBits", "deriveKey"]);
 
-/** SHA-256 of the key's 32 random bytes, as Tank's `keyFingerprint`. It can't be turned back. */
-export async function syncKeyFingerprint(syncKey: string): Promise<string> {
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", rootBytes(syncKey))));
-}
+const sha256Hex = async (bytes: Bytes) =>
+  toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+
+/**
+ * SHA-256 of the key's text, as Tank's `keyFingerprint` and exactly as Desk makes it. It can't be
+ * turned back. It is made from the bytes, so a pasted space does not change it.
+ */
+export const syncKeyFingerprint = async (syncKey: string): Promise<string> =>
+  sha256Hex(utf8(SYNC_KEY_PREFIX + toBase64Url(rootBytes(syncKey))));
+
+/**
+ * Every fingerprint that means this key. Up to 0.1.1 the extension hashed the key's 32 bytes, and
+ * what it stored then must still count as the user's own.
+ */
+export const syncKeyFingerprints = async (syncKey: string): Promise<ReadonlySet<string>> =>
+  new Set([await syncKeyFingerprint(syncKey), await sha256Hex(rootBytes(syncKey))]);
 
 /** Names a key without telling anything about it. */
 export async function syncKeyId(syncKey: string): Promise<string> {

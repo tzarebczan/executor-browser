@@ -406,7 +406,7 @@ export const assertToolAccess = (input: {
     if (input.advanced) {
       if (state.settings.cdpMode === "off") {
         return yield* new BrowserAccessError({
-          message: "Advanced mode is disabled in Executor Browser settings",
+          message: "Developer tools are off in the Tank Browser side panel",
           code: ACCESS_CODES.advancedDisabled,
         });
       }
@@ -419,7 +419,7 @@ export const assertToolAccess = (input: {
     }
     if (state.settings.accessMode === "full" && !reachesAllTabs(state)) {
       return yield* new BrowserAccessError({
-        message: "Full access is paused. Start a control session in Executor Browser.",
+        message: "Full access is paused. Ask the user to allow it in the Tank Browser side panel.",
         code: ACCESS_CODES.sessionRequired,
       });
     }
@@ -428,7 +428,7 @@ export const assertToolAccess = (input: {
     const isOwned = Number.isInteger(input.groupId) && tab.groupId === input.groupId;
     if (state.settings.accessMode === "limited" && !isOwned) {
       return yield* new BrowserAccessError({
-        message: "Limited access only permits tabs in the Executor group",
+        message: "Limited access only permits tabs in the agent's tab group",
         code: ACCESS_CODES.outsideGroup,
       });
     }

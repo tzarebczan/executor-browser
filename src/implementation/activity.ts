@@ -4,9 +4,9 @@ import type {
   ActivityTarget,
   CallerClaim,
 } from "../contracts/activity.ts";
-import type { WireJob } from "../contracts/protocol.ts";
+import { TOOL_PREFIX_RE, type WireJob } from "../contracts/protocol.ts";
 import { effectiveToolCall, parseHotkey } from "./cua-tools.ts";
-import { redactText, redactUrl } from "./redact.ts";
+import { redactText } from "./redact.ts";
 
 const MAX_DETAIL_LENGTH = 160;
 
@@ -18,7 +18,7 @@ const clean = (value: unknown, max = MAX_DETAIL_LENGTH): string =>
 
 export function displayActor(caller: CallerClaim | undefined): string {
   const raw = clean(caller?.name, 60);
-  if (!raw || raw === "unknown") return "Agent via Executor";
+  if (!raw || raw === "unknown") return "An agent";
   if (/codex/i.test(raw)) return "Codex";
   if (/claude/i.test(raw)) return "Claude";
   if (/grok/i.test(raw)) return "Grok";
@@ -37,23 +37,71 @@ export function attributionFrom(caller: CallerClaim | undefined): {
   };
 }
 
+/** What the user would call it. Tool names mean nothing to them. */
+const DOING: Readonly<Record<string, string>> = {
+  "tabs.list": "looking at its tabs",
+  "tabs.open": "opening a tab",
+  "tabs.activate": "switching tabs",
+  "tabs.close": "closing a tab",
+  navigate: "opening a page",
+  back: "going back",
+  forward: "going forward",
+  reload: "reloading the page",
+  snapshot: "reading the page",
+  take_snapshot: "reading the page",
+  find: "looking for something on the page",
+  wait: "waiting for the page",
+  click: "clicking",
+  clickAt: "clicking",
+  dblclick: "clicking",
+  hover: "pointing at something",
+  focus: "picking a field",
+  press: "pressing a key",
+  hotkey: "pressing a key",
+  type: "typing",
+  fill: "typing",
+  input_text: "typing",
+  select: "choosing an option",
+  check: "ticking a box",
+  scroll: "scrolling",
+  drag: "dragging",
+  upload: "attaching a file",
+  screenshot: "taking a screenshot",
+  capture_screenshot: "taking a screenshot",
+  capture: "taking a screenshot",
+  "downloads.list": "looking at downloads",
+  "dialog.handle": "answering a dialog",
+  "console.list": "reading the console",
+  "network.list": "reading network activity",
+  evaluate: "running a script",
+  pdf: "saving a PDF",
+  "viewport.set": "resizing the page",
+};
+
 export function activeUseSummary(actor: string, tool: string): string {
   const safeActor = clean(actor, 60) || "An agent";
-  const safeTool = clean(tool, 60) || "the browser";
-  return `${safeActor} is running ${safeTool}…`;
+  const doing = Object.hasOwn(DOING, tool) ? DOING[tool] : "using this browser";
+  return `${safeActor} is ${doing}…`;
 }
 
 export function buildActiveUse(
   caller: CallerClaim | undefined,
-  tool: string,
+  requestedTool: string,
+  requestedArgs: Record<string, unknown>,
   startedAt: number,
 ): ActiveUse {
   const actor = displayActor(caller);
+  const { tool, args } = effectiveToolCall(
+    requestedTool.replace(TOOL_PREFIX_RE, ""),
+    requestedArgs,
+  );
+  const tabId = args.tabId ?? args.tab_id;
   return {
     startedAt,
     actor,
     tool,
     summary: activeUseSummary(actor, tool),
+    ...(typeof tabId === "number" && Number.isInteger(tabId) ? { tabId } : {}),
   };
 }
 
@@ -84,9 +132,9 @@ function operationSummary(
     }
     case "tabs.open":
     case "open_tab":
-      return { summary: "Opened a controlled tab", detail: clean(redactUrl(args.url)) };
+      return { summary: "Opened a controlled tab", detail: siteOf(args.url) };
     case "navigate":
-      return { summary: "Navigated a controlled tab", detail: clean(redactUrl(args.url)) };
+      return { summary: "Navigated a controlled tab", detail: siteOf(args.url) };
     case "tabs.activate":
       return { summary: "Activated a controlled tab", detail: `Tab ${args.tabId ?? ""}`.trim() };
     case "tabs.close":
@@ -149,7 +197,7 @@ function operationSummary(
     case "wait":
       return {
         summary: tool === "find" ? "Found page elements" : "Waited for page state",
-        detail: clean(args.selector || args.text || redactUrl(args.url || "")),
+        detail: clean(args.selector || args.text || siteOf(args.url)),
       };
     case "upload": {
       const count = Array.isArray(args.files) ? args.files.length : 0;
@@ -207,22 +255,38 @@ function targetFrom(
   const id = typeof rawId === "number" && Number.isFinite(rawId) ? rawId : null;
   return {
     id,
-    title: clean(tab?.title, 100),
-    url: clean(redactUrl(tab?.url || snapshot?.url || args.url || ""), 300),
+    title: "",
+    url: siteOf(tab?.url || snapshot?.url || args.url),
   };
 }
 
 const RETIRED_PHRASING: ReadonlyArray<readonly [RegExp, string]> = [
   [/^reverse bridge session\b.*/i, "Agent control connected"],
-  [/^reverse channel unavailable\b.*/i, "Agent control unavailable on this Executor"],
+  [/^reverse channel unavailable\b.*/i, "Agent control is not available on this server"],
   [/^reverse session open failed\b.*/i, "Could not open agent control; retrying shortly"],
   [/^reverse (bridge|channel|session) (closed|ended|stopped)\b.*/i, "Agent control disconnected"],
   [/^extension reverse bridge$/i, "Agent control channel"],
   [/reverse|bridge/i, "Agent control activity"],
 ];
 
-function modernizeText(value: unknown): unknown {
-  if (typeof value !== "string" || !value) return value;
+/** Only the site: a path can hold a secret, such as a link to reset a password. */
+export function siteOf(url: unknown): string {
+  try {
+    return new URL(String(url ?? "")).host;
+  } catch {
+    return "";
+  }
+}
+
+/** Earlier versions put titles and whole addresses into the list. */
+const withoutAddresses = (text: string): string =>
+  text
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (url) => siteOf(url) || "a site")
+    .replace(/^(Added|Removed) .*[\s/].* (to|from) (?=\S)/, "$1 a tab $2 ");
+
+function modernizeText(raw: unknown): unknown {
+  if (typeof raw !== "string" || !raw) return raw;
+  const value = withoutAddresses(raw);
   for (const [pattern, replacement] of RETIRED_PHRASING) {
     if (pattern.test(value)) return replacement;
   }
@@ -238,6 +302,11 @@ export function modernizeActivityEntry<T extends Record<string, unknown>>(entry:
       next[field] = updated;
       changed = true;
     }
+  }
+  const target = entry.target as Partial<ActivityTarget> | null | undefined;
+  if (target && (target.title || /[/]/.test(String(target.url ?? "")))) {
+    next.target = { ...target, title: "", url: siteOf(target.url) };
+    changed = true;
   }
   return changed ? (next as T) : entry;
 }

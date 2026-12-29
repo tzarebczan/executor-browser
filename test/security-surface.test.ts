@@ -5,7 +5,7 @@ import { describe, expect, test } from "vitest";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
-const STATES = ["off", "error", "live", "active"] as const;
+const STATES = ["off", "error", "live", "active", "paused"] as const;
 
 async function* walk(
   dir: string,
@@ -133,9 +133,16 @@ describe("security and shipped-asset invariants", () => {
   });
 
   test("the mark is the product's, not a look-alike", async () => {
-    await access(join(ROOT, "design/source/executor-mark.png"));
+    // Desk's own icon is kept next to the generator, and the panel draws the same shapes.
+    const mark = await readFile(join(ROOT, "design/source/tank-mark.svg"), "utf8");
+    const brand = await readFile(join(ROOT, "src/ui/components/brand.tsx"), "utf8");
     const generator = await readFile(join(ROOT, "design/make-icons.py"), "utf8");
-    expect(generator).toMatch(/favicon-192\.png/);
+    for (const shape of ["M11 25h10", "#0b0d10", "#f2a65a"]) {
+      expect(mark).toContain(shape);
+      expect(brand).toContain(shape);
+    }
+    expect(generator).toMatch(/GROUND = \(11, 13, 16, 255\)/);
+    expect(generator).toMatch(/AMBER = \(242, 166, 90, 255\)/);
     for (const googleColour of ["8ab4f8", "34a853", "ea4335"]) {
       expect(generator).not.toMatch(new RegExp(googleColour, "i"));
     }

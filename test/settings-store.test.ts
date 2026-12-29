@@ -18,6 +18,22 @@ function makeStoreLayer(store: Record<string, unknown>) {
 }
 
 describe("settings-store", () => {
+  it.effect("damaged settings keep agents out, and a new installation lets them in", () =>
+    Effect.gen(function* () {
+      const paused = (store: Record<string, unknown>) =>
+        SettingsStore.pipe(
+          Effect.flatMap((svc) => svc.getSettings()),
+          Effect.map((settings) => settings.agentsPaused),
+          Effect.provide(makeStoreLayer(store)),
+        );
+      for (const damaged of [null, [], 7, "text"]) {
+        expect(yield* paused({ [SETTINGS_KEY]: damaged })).toBe(true);
+      }
+      expect(yield* paused({})).toBe(false);
+      expect(yield* paused({ [SETTINGS_KEY]: { groupTitle: "Executor" } })).toBe(false);
+    }),
+  );
+
   it.effect("an activity write cannot revert a security setting made alongside it", () => {
     const store: Record<string, unknown> = {};
     return Effect.gen(function* () {

@@ -1,5 +1,5 @@
 import { Effect, Layer } from "effect";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
 import { BrowserTools, BrowserToolsLive } from "../src/implementation/browser-tools.ts";
 import { CdpTools } from "../src/implementation/cdp-tools.ts";
@@ -413,6 +413,17 @@ describe("browser-tools", () => {
     expect((result.tabs as unknown[]).length).toBe(1);
     expect(state.store.executorAgentGroupId).toBe(11);
     expect(state.store.executorAgentGroupMigrated).toBe(true);
+  });
+
+  test("a new installation never takes over a group that is there already", async () => {
+    delete state.store.executorAgentGroupId;
+    delete state.store.settings;
+    state.store.executorAgentGroupMigrated = false;
+    const query = vi.spyOn(chrome.tabGroups, "query");
+    const result = await runTool("tabs.list", {});
+    expect(result.tabs).toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+    expect(state.store.executorAgentGroupId).toBeUndefined();
   });
 
   test("submits a form exactly once", async () => {
@@ -1505,7 +1516,7 @@ describe("browser-tools", () => {
     const res = await runTool("navigate", { tabId: 1, url: "https://evil.example/redirect" });
     expect(res.ok).toBe(false);
     expect(res.code).toBe("HOST_NOT_IN_ALLOWLIST");
-    expect(res.error).toContain("Navigation redirected to a restricted Executor page.");
+    expect(res.error).toContain("The page redirected to a protected Tank page.");
     expect(state.tabs.get(1)?.url).toBe("about:blank");
     chrome.tabs.update = origUpdate;
   });

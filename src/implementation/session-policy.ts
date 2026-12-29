@@ -9,7 +9,7 @@ import {
   type SyncWorkspace,
 } from "../contracts/session-sync.ts";
 import type { ExtensionSettings } from "../contracts/settings.ts";
-import type { TankPosture } from "../contracts/tank-browser-sessions.ts";
+import { TANK_WORKSPACE_ID, type TankPosture } from "../contracts/tank-browser-sessions.ts";
 import {
   hostAllowed,
   isAllowedPageUrl,
@@ -18,7 +18,7 @@ import {
   normalizeHosts,
 } from "./access-policy.ts";
 
-const WORKSPACE_ID = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export const isWorkspaceId = (id: string): boolean => TANK_WORKSPACE_ID.test(id);
 const MAX_WORKSPACES = 32;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -53,7 +53,7 @@ function readWorkspaces(raw: unknown): {
   for (const item of items) {
     const { id, allowedDomains: rawDomains } = asRecord(item);
     const allowedDomains = readDomains(rawDomains);
-    if (typeof id !== "string" || !WORKSPACE_ID.test(id) || !allowedDomains) continue;
+    if (typeof id !== "string" || !isWorkspaceId(id) || !allowedDomains) continue;
     byId.set(id, { id, allowedDomains });
   }
   const workspaces = [...byId.values()].slice(0, MAX_WORKSPACES);
@@ -131,18 +131,29 @@ export function applySessionSyncPatch(
   policy: SessionSyncPolicy,
   patch: SessionSyncPatch,
 ): SessionSyncPolicy {
-  const { what, allowedDomains, excludedDomains, ...plain } = patch;
+  const { what, allowedDomains, excludedDomains, addWorkspace, removeWorkspace, ...plain } = patch;
+  const kept = policy.workspaces.filter(({ id }) => id !== removeWorkspace);
+  const adds =
+    addWorkspace !== undefined &&
+    isWorkspaceId(addWorkspace) &&
+    kept.length < MAX_WORKSPACES &&
+    !kept.some(({ id }) => id === addWorkspace);
+  const workspaces = adds ? [...kept, { id: addWorkspace, allowedDomains: [] }] : kept;
+  // One that could not be added must not be picked either, because that would switch sync off.
+  if (addWorkspace !== undefined && !workspaces.some(({ id }) => id === addWorkspace)) {
+    return policy;
+  }
   return normalizeSessionSyncPolicy({
     ...policy,
     ...plain,
     what: { ...policy.what, ...what },
     workspaces: allowedDomains
-      ? policy.workspaces.map((item) =>
+      ? workspaces.map((item) =>
           item.id === allowedDomains.workspaceId
             ? { ...item, allowedDomains: changeDomains(item.allowedDomains, allowedDomains) }
             : item,
         )
-      : policy.workspaces,
+      : workspaces,
     excludedDomains: excludedDomains
       ? changeDomains(policy.excludedDomains, excludedDomains)
       : policy.excludedDomains,
@@ -191,6 +202,10 @@ export function policyAllows(origin: string, policy: SessionSyncPolicy): boolean
   const workspace = policy.workspaces.find(({ id }) => id === policy.workspaceId);
   return workspace !== undefined && hostAllowed(origin, workspace.allowedDomains);
 }
+
+/** The entries that keep this site out, or none: a site can be excluded through its parent domain. */
+export const exclusionsOf = (url: string, policy: Pick<SessionSyncPolicy, "excludedDomains">) =>
+  policy.excludedDomains.filter((domain) => isExcludedUrl(url, [domain]));
 
 /** Whether an origin may be synced at all, in either direction. */
 export function isSyncableOrigin(origin: string, settings: SyncScopeSettings): boolean {

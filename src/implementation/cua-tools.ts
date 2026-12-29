@@ -369,7 +369,7 @@ export function screenshotRefusal(input: {
     return "Could not check every part of this page, so no screenshot was taken.";
   }
   if (frames.some((frame) => frame.blocked)) {
-    return "Screenshots are off: this page shows a protected Executor or Tank page.";
+    return "Screenshots are off: this page shows a protected Tank page.";
   }
   if (allowSensitive) return null;
   const allow = "The user can allow this in the side panel.";

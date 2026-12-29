@@ -147,6 +147,8 @@ function hydrateSettings(raw: Record<string, unknown>, cdpMode: CdpMode): Extens
       Math.min(240, Number(raw.sessionMinutes) || SETTINGS_DEFAULTS.sessionMinutes),
     ),
     allowSensitiveScreenshots: raw.allowSensitiveScreenshots === true,
+    // Anything stored that is not a plain "no" keeps agents out.
+    agentsPaused: raw.agentsPaused !== undefined && raw.agentsPaused !== false,
     sessionSync: normalizeSessionSyncPolicy(raw.sessionSync),
   };
 }
@@ -189,10 +191,14 @@ export const SettingsStoreLive = Layer.effect(
 
     const readRawSettings = Effect.gen(function* () {
       const stored = yield* storage.get(SETTINGS_KEY);
-      const raw =
-        stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
-          ? { ...(stored[SETTINGS_KEY] as Record<string, unknown>) }
-          : {};
+      const value = stored[SETTINGS_KEY];
+      const raw: Record<string, unknown> =
+        value === undefined
+          ? {}
+          : value !== null && typeof value === "object" && !Array.isArray(value)
+            ? { ...value }
+            : // Damaged as a whole: a pause may have been in it, so agents wait for the user.
+              { agentsPaused: true };
       delete raw.activity;
       return raw;
     });

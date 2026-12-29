@@ -2,6 +2,7 @@ import { Clock, Context, Effect, Layer, Option, Schema, Semaphore } from "effect
 import {
   MAX_BUNDLE_BYTES,
   SESSION_BUNDLE_SCHEMA,
+  SYNC_CHOICES_KEY,
   SYNC_KEY_STORAGE_KEY,
   SYNC_LEDGER_KEY,
   SealedSessionBundle,
@@ -14,6 +15,8 @@ import {
   type SyncReceipt,
   type SyncReceipts,
   type SyncSite,
+  type SyncedSite,
+  type SyncedSites,
 } from "../contracts/session-sync.ts";
 import { ChromeRuntime, ChromeStorage, HttpFetch } from "../contracts/services.ts";
 import { activeBearerToken, type ExtensionSettings } from "../contracts/settings.ts";
@@ -39,12 +42,14 @@ import {
 import {
   createSyncKey,
   isSyncKey,
+  regularSyncKey,
   openSessionBundle,
   sealSessionBundle,
   sha256Digest,
   syncKeyFingerprint,
+  syncKeyFingerprints,
 } from "./session-seal.ts";
-import { readSyncReceipts, writeSyncReceipt } from "./session-sync-receipt.ts";
+import { readSyncReceipts, removeSyncReceipt, writeSyncReceipt } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 import { makeTankSessionTransport } from "./tank-session-transport.ts";
 
@@ -169,6 +174,15 @@ function writePageStorage(
 
 const decodeSealed = Schema.decodeUnknownOption(SealedSessionBundle);
 
+/** A remembered choice counts only for the server and sign-in it was made under. */
+const SyncChoices = Schema.Struct({
+  executorUrl: Schema.String,
+  credentialGeneration: Schema.Number,
+  origins: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+});
+type SyncChoices = typeof SyncChoices.Type;
+const decodeChoices = Schema.decodeUnknownOption(SyncChoices);
+
 const ledgerKey = (workspaceId: string, origin: string) => `${workspaceId} ${origin}`;
 
 export interface AppliedSession {
@@ -262,6 +276,19 @@ export class SessionSync extends Context.Service<
     readonly applySealedSessionBundle: (
       sealed: unknown,
     ) => Effect.Effect<AppliedSession, SessionSyncError>;
+    /** What Tank has. Like taking it away, it also works while sync is paused. */
+    readonly listSynced: (binding: SyncBinding) => Effect.Effect<SyncedSites, SessionSyncError>;
+    /** Takes one site out of the workspace in Tank. Chrome stays as it is. */
+    readonly removeSynced: (
+      binding: SyncBinding,
+      site: Pick<SyncedSite, "id" | "origin">,
+    ) => Effect.Effect<void, SessionSyncError>;
+    /** Takes every site of this one workspace out of Tank, and says how many there were. */
+    readonly clearSynced: (binding: SyncBinding) => Effect.Effect<number, SessionSyncError>;
+    /** The sites last sent in the workspace in use, as far as they may still be synced. */
+    readonly chosenSites: (settings: ExtensionSettings) => Effect.Effect<readonly string[]>;
+    /** Forgets here what was chosen and sent in a workspace. Tank keeps what it has. */
+    readonly forgetWorkspace: (workspaceId: string) => Effect.Effect<void, SessionSyncError>;
     readonly receipts: () => Effect.Effect<SyncReceipts>;
     readonly getSyncKey: () => Effect.Effect<string, SessionSyncError>;
     readonly setSyncKey: (syncKey: string) => Effect.Effect<void, SessionSyncError>;
@@ -298,7 +325,9 @@ export const SessionSyncLive = Layer.effect(
     const getSyncKey = () =>
       Effect.gen(function* () {
         const saved = (yield* stored(storage.get(SYNC_KEY_STORAGE_KEY)))[SYNC_KEY_STORAGE_KEY];
-        if (typeof saved === "string" && isSyncKey(saved)) return saved;
+        // An earlier version also took other spellings. Such a key still opens what it sealed.
+        const own = typeof saved === "string" ? regularSyncKey(saved) : null;
+        if (own !== null) return own;
         const created = createSyncKey();
         yield* stored(storage.set({ [SYNC_KEY_STORAGE_KEY]: created }));
         return created;
@@ -323,6 +352,59 @@ export const SessionSyncLive = Layer.effect(
         yield* stored(storage.set({ [SYNC_LEDGER_KEY]: Object.fromEntries(ledger) }));
       });
 
+    const readChoices = (settings: ExtensionSettings) =>
+      storage.get(SYNC_CHOICES_KEY).pipe(
+        Effect.map((all) => Option.getOrNull(decodeChoices(all[SYNC_CHOICES_KEY]))),
+        Effect.map((choices): SyncChoices["origins"] =>
+          choices?.executorUrl === settings.executorUrl &&
+          choices.credentialGeneration === settings.credentialGeneration
+            ? choices.origins
+            : {},
+        ),
+      );
+
+    /** Site names only. An empty choice forgets the workspace. */
+    const rememberChoice = (settings: ExtensionSettings, origins: readonly string[]) =>
+      Effect.gen(function* () {
+        const { [settings.sessionSync.workspaceId]: _old, ...others } =
+          yield* readChoices(settings);
+        const choices: SyncChoices = {
+          executorUrl: settings.executorUrl,
+          credentialGeneration: settings.credentialGeneration,
+          origins:
+            origins.length > 0
+              ? { ...others, [settings.sessionSync.workspaceId]: origins }
+              : others,
+        };
+        yield* storage.set({ [SYNC_CHOICES_KEY]: choices });
+      });
+
+    const choiceIn = (settings: ExtensionSettings) =>
+      readChoices(settings).pipe(
+        Effect.map((choices) => {
+          const { workspaceId } = settings.sessionSync;
+          return Object.hasOwn(choices, workspaceId) ? (choices[workspaceId] ?? []) : [];
+        }),
+      );
+
+    const chosenSites = (settings: ExtensionSettings) =>
+      choiceIn(settings).pipe(
+        Effect.map((origins) => origins.filter((origin) => isSyncableOrigin(origin, settings))),
+        Effect.catch(() => Effect.succeed([] as readonly string[])),
+      );
+
+    const forgetWorkspace = (workspaceId: string) =>
+      Effect.gen(function* () {
+        const choices = Option.getOrNull(
+          decodeChoices((yield* storage.get(SYNC_CHOICES_KEY))[SYNC_CHOICES_KEY]),
+        );
+        if (choices) {
+          const { [workspaceId]: _gone, ...origins } = choices.origins;
+          yield* storage.set({ [SYNC_CHOICES_KEY]: { ...choices, origins } });
+        }
+        yield* removeSyncReceipt(workspaceId).pipe(Effect.provideService(ChromeStorage, storage));
+      }).pipe(stored);
+
     const openTabs = chromeCall(() => chrome.tabs.query({}), "Chrome did not list the open tabs.");
     const assertCookieAccess = chromeCall(
       () => chrome.permissions.contains({ permissions: ["cookies"] }),
@@ -333,7 +415,7 @@ export const SessionSyncLive = Layer.effect(
           ? Effect.void
           : syncError(
               "no_cookie_access",
-              "Chrome has not allowed access to cookies. Allow it, or turn off Cookies & sign-ins.",
+              "Chrome has not allowed access to cookies. Allow it, or turn off Sign-in sessions & cookies.",
             ),
       ),
     );
@@ -371,12 +453,25 @@ export const SessionSyncLive = Layer.effect(
     const activeFor = (binding: SyncBinding) =>
       activeSettings.pipe(Effect.flatMap((settings) => boundTo(binding, settings)));
 
-    const connectedFor = (binding: SyncBinding) =>
+    /** To look at Tank or to take something away, sync need not be on. A workspace must be picked. */
+    const manageableFor = (binding: SyncBinding) =>
+      stored(settingsStore.getSettings()).pipe(
+        Effect.flatMap((settings) =>
+          settings.sessionSync.problem
+            ? Effect.fail(syncError("paused", "Pick a workspace first."))
+            : boundTo(binding, settings),
+        ),
+      );
+
+    const connectedFor = (
+      binding: SyncBinding,
+      check: typeof activeFor | typeof manageableFor = activeFor,
+    ) =>
       Effect.gen(function* () {
-        yield* activeFor(binding);
+        yield* check(binding);
         const fresh = yield* channel.ensureFreshSettings(false);
         if (!fresh.ok) {
-          return yield* syncError("not_connected", "Connect to Tank or Executor first.");
+          return yield* syncError("not_connected", "Connect to Tank first.");
         }
         // Renewing the sign-in takes a while, so it is looked at once more.
         return yield* boundTo(binding, fresh.settings);
@@ -499,7 +594,7 @@ export const SessionSyncLive = Layer.effect(
             kind: "sync",
             message:
               receipt.direction === "push"
-                ? `Synced ${sites} to the shared Tank workspace, end-to-end encrypted`
+                ? `Synced ${sites}, end-to-end encrypted`
                 : `Applied ${sites} from Tank`,
           })
           .pipe(Effect.ignore);
@@ -541,6 +636,7 @@ export const SessionSyncLive = Layer.effect(
 
         const syncKey = yield* getSyncKey();
         const keyFingerprint = yield* sealCall(() => syncKeyFingerprint(syncKey));
+        const ownPrints = yield* sealCall(() => syncKeyFingerprints(syncKey));
         const [tabs, cookies] = yield* Effect.all([openTabs, wantedCookies(settings)]);
         const now = yield* Clock.currentTimeMillis;
         const ledger = yield* readLedger;
@@ -563,7 +659,7 @@ export const SessionSyncLive = Layer.effect(
          */
         const sealedVersionOf = ({ id, origin, version, ...summary }: TankSessionSummary) =>
           Effect.gen(function* () {
-            if (summary.keyFingerprint !== undefined && summary.keyFingerprint !== keyFingerprint) {
+            if (summary.keyFingerprint !== undefined && !ownPrints.has(summary.keyFingerprint)) {
               return yield* unopened();
             }
             // The capture takes a while, and the user may have withdrawn meanwhile.
@@ -679,7 +775,10 @@ export const SessionSyncLive = Layer.effect(
             ),
           );
         }
-        if (sent.length > 0) return yield* receipt;
+        if (sent.length > 0) {
+          yield* rememberChoice(settings, allowed).pipe(Effect.ignore);
+          return yield* receipt;
+        }
         if (refused.conflict > 0) {
           return yield* syncError(
             "conflict",
@@ -835,7 +934,7 @@ export const SessionSyncLive = Layer.effect(
         const tank = yield* tankOf(settings);
         const { bundles: offered } = yield* tank.list({ workspaceId });
         const syncKey = yield* getSyncKey();
-        const ownFingerprint = yield* sealCall(() => syncKeyFingerprint(syncKey));
+        const ownPrints = yield* sealCall(() => syncKeyFingerprints(syncKey));
         /** What the summary already rules out is not fetched. */
         const fetchAndApply = (
           { id, origin, keyFingerprint }: TankSessionSummary,
@@ -845,7 +944,7 @@ export const SessionSyncLive = Layer.effect(
             if (!isSyncableOrigin(origin, settings)) {
               return yield* syncError("excluded", "That site may not be synced.");
             }
-            if (keyFingerprint !== undefined && keyFingerprint !== ownFingerprint) {
+            if (keyFingerprint !== undefined && !ownPrints.has(keyFingerprint)) {
               return yield* syncError("wrong_key", "That session has another sync key.");
             }
             const { bundle } = yield* tank.get(id);
@@ -914,6 +1013,95 @@ export const SessionSyncLive = Layer.effect(
         return yield* receipt;
       });
 
+    const listSynced = (binding: SyncBinding) =>
+      Effect.gen(function* () {
+        const settings = yield* connectedFor(binding, manageableFor);
+        const { workspaceId } = settings.sessionSync;
+        const tank = yield* tankOf(settings);
+        const { bundles } = yield* tank.list();
+        const ownPrints = yield* getSyncKey().pipe(
+          Effect.flatMap((syncKey) => sealCall(() => syncKeyFingerprints(syncKey))),
+        );
+        const others = new Map<string, number>();
+        for (const bundle of bundles) {
+          if (bundle.workspaceId === workspaceId) continue;
+          others.set(bundle.workspaceId, (others.get(bundle.workspaceId) ?? 0) + 1);
+        }
+        return {
+          ...syncBinding(settings),
+          sites: bundles
+            .filter((bundle) => bundle.workspaceId === workspaceId)
+            .map((bundle) => ({
+              id: bundle.id,
+              origin: bundle.origin,
+              host: new URL(bundle.origin).host,
+              updatedAt: bundle.updatedAt,
+              bytes: bundle.byteLength,
+              from: bundle.sourceDevice ?? null,
+              ownKey: bundle.keyFingerprint === undefined || ownPrints.has(bundle.keyFingerprint),
+            })),
+          otherWorkspaces: [...others].map(([id, count]) => ({ id, count })),
+        };
+      });
+
+    // "Sync now" must not bring back what is taken away. So the choice goes first, and when that
+    // can't be stored nothing is deleted.
+    const removeSynced = (
+      binding: SyncBinding,
+      { id, origin }: Pick<SyncedSite, "id" | "origin">,
+    ) =>
+      Effect.gen(function* () {
+        const settings = yield* connectedFor(binding, manageableFor);
+        const { workspaceId } = settings.sessionSync;
+        const tank = yield* tankOf(settings);
+        // An id says nothing about its workspace, and only this one may be touched.
+        const { bundles } = yield* tank.list({ workspaceId });
+        // The list took a while, and the user may have switched meanwhile.
+        yield* manageableFor(binding);
+        yield* stored(
+          choiceIn(settings).pipe(
+            Effect.flatMap((origins) =>
+              rememberChoice(
+                settings,
+                origins.filter((chosen) => chosen !== origin),
+              ),
+            ),
+          ),
+        );
+        if (!bundles.some((bundle) => bundle.id === id && bundle.origin === origin)) return;
+        yield* tank
+          .remove(id)
+          .pipe(
+            Effect.catch((error) =>
+              error.code === "not_found" ? Effect.void : Effect.fail(error),
+            ),
+          );
+        yield* settingsStore
+          .pushActivity({ kind: "sync", message: "Removed 1 synced site from Tank" })
+          .pipe(Effect.ignore);
+      });
+
+    const clearSynced = (binding: SyncBinding) =>
+      Effect.gen(function* () {
+        const settings = yield* connectedFor(binding, manageableFor);
+        const { workspaceId } = settings.sessionSync;
+        const tank = yield* tankOf(settings);
+        yield* stored(rememberChoice(settings, []));
+        const { deletedCount } = yield* tank.clear({ workspaceId });
+        // The ledger stays: an old bundle played back later must still be refused.
+        yield* removeSyncReceipt(workspaceId).pipe(
+          Effect.provideService(ChromeStorage, storage),
+          Effect.ignore,
+        );
+        yield* settingsStore
+          .pushActivity({
+            kind: "sync",
+            message: `Cleared ${deletedCount} synced site${deletedCount === 1 ? "" : "s"} from Tank`,
+          })
+          .pipe(Effect.ignore);
+        return deletedCount;
+      });
+
     const applySealedSessionBundle = (raw: unknown) =>
       Effect.gen(function* () {
         const settings = yield* activeSettings;
@@ -927,6 +1115,11 @@ export const SessionSyncLive = Layer.effect(
       pushSessions: (binding, origins) => lock.withPermits(1)(pushSessions(binding, origins)),
       applySessions: (binding) => lock.withPermits(1)(applySessions(binding)),
       applySealedSessionBundle: (sealed) => lock.withPermits(1)(applySealedSessionBundle(sealed)),
+      listSynced: (binding) => lock.withPermits(1)(listSynced(binding)),
+      removeSynced: (binding, site) => lock.withPermits(1)(removeSynced(binding, site)),
+      clearSynced: (binding) => lock.withPermits(1)(clearSynced(binding)),
+      chosenSites,
+      forgetWorkspace: (workspaceId) => lock.withPermits(1)(forgetWorkspace(workspaceId)),
       receipts: () => readReceipts,
       getSyncKey: () => lock.withPermits(1)(getSyncKey()),
       setSyncKey: (syncKey) =>

@@ -32,9 +32,7 @@ export interface TankRecord {
 }
 
 export const fingerprintOf = (syncKey: string): string =>
-  createHash("sha256")
-    .update(Buffer.from(syncKey.slice("tank-sync-1.".length), "base64url"))
-    .digest("hex");
+  createHash("sha256").update(syncKey).digest("hex");
 
 const bytesOf = (value: unknown): number =>
   typeof value === "string" && /^[A-Za-z0-9_-]*$/.test(value)
@@ -103,9 +101,10 @@ export class FakeTank {
   fingerprint: string | undefined;
   readonly token: string;
   #records: TankRecord[] = [];
-  #clock = 1_000;
+  #clock: number;
 
-  constructor(options: { readonly token?: string } = {}) {
+  constructor(options: { readonly token?: string; readonly clock?: number } = {}) {
+    this.#clock = options.clock ?? 1_000;
     this.token = options.token ?? "key";
   }
 

@@ -610,7 +610,7 @@ describe("screenshots", () => {
         screenshotRefusal({ frames, excluded, allowSensitive }),
       );
     const unchecked = expect.stringContaining("Could not check every part");
-    const guarded = expect.stringContaining("protected Executor or Tank page");
+    const guarded = expect.stringContaining("protected Tank page");
     for (const frames of [null, [], [null], [frame({ childFrames: 1, blocked: true })]]) {
       expect(refusal(frames, true)).toEqual([unchecked, unchecked]);
     }

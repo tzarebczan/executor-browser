@@ -1,6 +1,7 @@
 import {
   Clock,
   Context,
+  Deferred,
   Duration,
   Effect,
   Fiber,
@@ -188,6 +189,26 @@ const CDP_TOOL_NAMES = new Set([
   "hotkey",
 ]);
 
+/** These only say how things are, or end access. An agent may use them to see that it is paused. */
+const RUNS_WHILE_PAUSED: ReadonlySet<string> = new Set([
+  "ping",
+  "session.status",
+  "session_status",
+  "session.stop",
+  "session_stop",
+  "session.sync.status",
+]);
+const PAUSED_RESULT: Record<string, unknown> = Object.freeze({
+  ok: false,
+  code: TOOL_CODES.userPaused,
+  error:
+    "The user has taken over this browser. Stop and tell them what you still need. Check session.status before you go on; `paused` is false once they let agents continue.",
+});
+const INTERRUPTED_RESULT: Record<string, unknown> = Object.freeze({
+  ...PAUSED_RESULT,
+  error: `${String(PAUSED_RESULT.error)} This action was stopped while it ran, so a part of it may be done.`,
+});
+
 function normalizeToolName(tool: string): string {
   const bare = String(tool || "").replace(TOOL_PREFIX_RE, "");
   if (bare === "open") return "navigate";
@@ -318,7 +339,7 @@ function formatForbiddenMessage(bodyText: string): string {
   if (code === "forbidden") {
     return error || "This account does not have access to this organization's browser channel.";
   }
-  return error || "Executor refused browser access (403).";
+  return error || "The server refused browser access (403).";
 }
 
 function decodeWireJobs(body: Record<string, unknown>): readonly WireJob[] {
@@ -384,6 +405,12 @@ export class BrowserChannel extends Context.Service<
     ) => Effect.Effect<ChannelStatus>;
     readonly stop: (options?: { readonly notifyServer?: boolean }) => Effect.Effect<void>;
     readonly refreshAdvertisedAccess: () => Effect.Effect<boolean>;
+    /**
+     * Keeps agents out from this moment, before anything is stored, and ends what runs now. It holds
+     * until it is taken back or the service worker ends; the stored setting covers the time after.
+     */
+    readonly holdAgents: (held: boolean) => Effect.Effect<void>;
+    readonly agentsHeld: () => boolean;
     readonly ensureFreshSettings: (force?: boolean) => Effect.Effect<FreshSettingsOutcome>;
   }
 >()("executor-browser/BrowserChannel") {}
@@ -402,6 +429,17 @@ export const BrowserChannelLive = Layer.effect(
     );
     const stateRef = yield* Ref.make<ChannelState>(initialState);
     const refreshLock = yield* Semaphore.make(1);
+    const runningJobs = new Set<Deferred.Deferred<void>>();
+    let held = false;
+    const holdAgents = (hold: boolean) =>
+      Effect.suspend(() => {
+        held = hold;
+        return hold
+          ? Effect.forEach([...runningJobs], (job) => Deferred.succeed(job, undefined), {
+              discard: true,
+            })
+          : Effect.void;
+      });
 
     const storageEnv = Layer.mergeAll(
       Layer.succeed(ChromeStorage, storage),
@@ -475,7 +513,7 @@ export const BrowserChannelLive = Layer.effect(
               ok: false as const,
               settings: saved.settings,
               invalid: false,
-              error: "Executor sign-in changed during refresh",
+              error: "The sign-in changed meanwhile",
             };
           }
           return { ok: true as const, settings: saved.settings };
@@ -585,7 +623,7 @@ export const BrowserChannelLive = Layer.effect(
             Effect.catch(() => Effect.succeed(null)),
           );
           if (!fresh || !fresh.ok) {
-            lastError = fresh?.error || "Could not refresh Executor sign-in";
+            lastError = fresh?.error || "Could not renew the sign-in";
             break;
           }
           let settings = fresh.settings;
@@ -594,7 +632,7 @@ export const BrowserChannelLive = Layer.effect(
             originOf(settings.executorUrl) !== boundOrigin ||
             !activeBearerToken(settings)
           ) {
-            lastError = "Executor connection changed before result was sent";
+            lastError = "The connection changed before the result was sent";
             break;
           }
           const base = baseUrl(settings);
@@ -663,9 +701,9 @@ export const BrowserChannelLive = Layer.effect(
             if (outcome.response.status === 401 || outcome.response.status === 403) {
               const message =
                 outcome.response.status === 403
-                  ? "Your Executor credential no longer has access to browser control."
+                  ? "Your credential no longer has access to browser control."
                   : activeAuthMethod(settings) === "oauth"
-                    ? "Your Executor sign-in was rejected. Sign in again."
+                    ? "Your sign-in was rejected. Sign in again."
                     : "Invalid API key.";
               yield* Ref.update(stateRef, (state) => ({ ...state, lastError: message }));
               return {
@@ -708,7 +746,7 @@ export const BrowserChannelLive = Layer.effect(
                   running: false,
                   mode: "error",
                   lastError:
-                    "Use https:// for remote Executor servers (http:// is only allowed on localhost).",
+                    "Use https:// for a server on another computer (http:// is only allowed on localhost).",
                 }
               : state,
           );
@@ -799,7 +837,7 @@ export const BrowserChannelLive = Layer.effect(
 
         if (response.status === 410) {
           const { error } = parseBridgeError(text);
-          const message = error || "Disconnected from Executor dashboard.";
+          const message = error || "Disconnected from the server.";
           yield* markAuthRejected(boundCredentialGen, message);
           yield* browserTools.detachAll().pipe(Effect.ignore);
           yield* Ref.update(stateRef, (state): ChannelState =>
@@ -828,14 +866,14 @@ export const BrowserChannelLive = Layer.effect(
                   mode: "unsupported",
                   advertisedAccess: advertised,
                   lastError:
-                    "This Executor cannot accept browser control yet; the extension is ready and waiting on the server",
+                    "This server does not accept browser control yet. The extension is ready.",
                 }
               : state,
           );
           yield* settingsStore
             .pushActivity({
               kind: "bridge",
-              message: "Agent control unavailable on this Executor",
+              message: "Agent control is not available on this server",
             })
             .pipe(Effect.ignore);
           return { ok: false as const, retryable: false };
@@ -872,7 +910,7 @@ export const BrowserChannelLive = Layer.effect(
                   advertisedAccess: advertised,
                   lastError:
                     activeAuthMethod(settings) === "oauth"
-                      ? "Your Executor sign-in was rejected. Sign in again."
+                      ? "Your sign-in was rejected. Sign in again."
                       : "Invalid API key.",
                 }
               : state,
@@ -1031,7 +1069,34 @@ export const BrowserChannelLive = Layer.effect(
         const tool = job.tool ?? job.name ?? job.method ?? "";
         const args = job.args ?? {};
         const startedAt = yield* Clock.currentTimeMillis;
-        const activeUse = buildActiveUse(job.caller, tool, startedAt);
+        const activeUse = buildActiveUse(job.caller, tool, args, startedAt);
+
+        // Known before the setting is read, so that no pause falls between the two.
+        const takenOver = yield* Deferred.make<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() => runningJobs.add(takenOver)),
+          () => Effect.sync(() => runningJobs.delete(takenOver)),
+        );
+        // Settings that can't be read may hold a pause, so they count as one.
+        const agentsPaused =
+          !RUNS_WHILE_PAUSED.has(normalizeToolName(tool)) &&
+          (yield* settingsStore.getSettings().pipe(
+            Effect.map((settings) => settings.agentsPaused || held),
+            Effect.catch(() => Effect.succeed(true)),
+          ));
+        if (agentsPaused) {
+          const answer = yield* postResult(
+            boundOrigin,
+            boundCredentialGen,
+            sessionId,
+            id,
+            PAUSED_RESULT,
+          );
+          return {
+            authRejected: !answer.ok && answer.authRejected,
+            error: answer.ok ? "" : answer.error,
+          };
+        }
 
         yield* Ref.update(stateRef, (state) =>
           state.generation === generation ? { ...state, activeUse } : state,
@@ -1041,9 +1106,12 @@ export const BrowserChannelLive = Layer.effect(
         }
 
         const toolTimeoutMs = toolExecutionTimeoutMs(tool, args);
-        const maybeResult = yield* browserTools
-          .runBrowserTool(tool, args)
-          .pipe(Effect.timeoutOption(Duration.millis(toolTimeoutMs)));
+        // The pause comes first: one that is already there leaves the tool unstarted.
+        const maybeResult = yield* Deferred.await(takenOver).pipe(
+          Effect.as(INTERRUPTED_RESULT),
+          Effect.raceFirst(browserTools.runBrowserTool(tool, args)),
+          Effect.timeoutOption(Duration.millis(toolTimeoutMs)),
+        );
         let result: Record<string, unknown>;
         if (Option.isNone(maybeResult)) {
           if (isCdpToolCall(tool, args)) {
@@ -1062,6 +1130,8 @@ export const BrowserChannelLive = Layer.effect(
         } else {
           result = maybeResult.value;
         }
+        // A pause that could not be stored is one all the same.
+        if (held && "paused" in result) result = { ...result, paused: true };
         const delivery = yield* postResult(boundOrigin, boundCredentialGen, sessionId, id, result);
         if (!delivery.ok) {
           result = { ok: false, error: `Could not return result: ${delivery.error}` };
@@ -1086,6 +1156,7 @@ export const BrowserChannelLive = Layer.effect(
           error: delivery.ok ? "" : delivery.error,
         };
       }).pipe(
+        Effect.scoped,
         Effect.catch(() =>
           Ref.update(stateRef, (state) =>
             state.generation === generation ? { ...state, activeUse: null } : state,
@@ -1228,7 +1299,7 @@ export const BrowserChannelLive = Layer.effect(
                       authRejected: true,
                       lastError:
                         activeAuthMethod(settings) === "oauth"
-                          ? "Your Executor sign-in expired or was rejected. Sign in again."
+                          ? "Your sign-in expired or was rejected. Sign in again."
                           : "Auth failed on poll",
                     }
                   : state,
@@ -1238,7 +1309,7 @@ export const BrowserChannelLive = Layer.effect(
 
             if (response.status === 410) {
               const { error } = parseBridgeError(text);
-              const message = error || "Disconnected from Executor dashboard.";
+              const message = error || "Disconnected from the server.";
               yield* markAuthRejected(boundCredentialGen, message);
               yield* browserTools.detachAll().pipe(Effect.ignore);
               yield* Ref.update(stateRef, (state): ChannelState =>
@@ -1299,7 +1370,7 @@ export const BrowserChannelLive = Layer.effect(
               }
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
-                  ? { ...state, mode: "error", lastError: "Executor ended the session." }
+                  ? { ...state, mode: "error", lastError: "The server ended the session." }
                   : state,
               );
               return "break" as const;
@@ -1358,7 +1429,7 @@ export const BrowserChannelLive = Layer.effect(
                   yield* markCredentialRejected(
                     generation,
                     boundCredentialGen,
-                    execOutcome.error || "Your Executor credential was rejected.",
+                    execOutcome.error || "Your credential was rejected.",
                   );
                   return "break" as const;
                 }
@@ -1685,7 +1756,7 @@ export const BrowserChannelLive = Layer.effect(
             yield* markCredentialRejected(
               generation,
               boundCredentialGen,
-              event.error || "Your Executor credential was rejected.",
+              event.error || "Your credential was rejected.",
             );
             return { outcome: "stop" as const, healthy };
           }
@@ -1697,7 +1768,7 @@ export const BrowserChannelLive = Layer.effect(
             yield* markDashboardDisconnect(
               generation,
               boundCredentialGen,
-              "Disconnected from Executor dashboard.",
+              "Disconnected from the server.",
             );
             return { outcome: "stop" as const, healthy };
           }
@@ -1707,7 +1778,7 @@ export const BrowserChannelLive = Layer.effect(
                 Effect.succeed({
                   ok: false as const,
                   invalid: false,
-                  error: "Your Executor credential was revoked.",
+                  error: "Your credential was revoked.",
                   settings,
                 }),
               ),
@@ -1716,7 +1787,7 @@ export const BrowserChannelLive = Layer.effect(
               yield* markCredentialRejected(
                 generation,
                 boundCredentialGen,
-                refreshed.error || "Your Executor credential was revoked.",
+                refreshed.error || "Your credential was revoked.",
               );
               return { outcome: "stop" as const, healthy };
             }
@@ -1724,7 +1795,7 @@ export const BrowserChannelLive = Layer.effect(
               yield* markCredentialRejected(
                 generation,
                 boundCredentialGen,
-                "Your Executor API key was revoked.",
+                "Your API key was revoked.",
               );
               return { outcome: "stop" as const, healthy };
             }
@@ -1806,7 +1877,7 @@ export const BrowserChannelLive = Layer.effect(
             if (retries > MAX_CONSECUTIVE_WS_RETRIES) {
               yield* Ref.update(stateRef, (state): ChannelState =>
                 state.generation === generation
-                  ? { ...state, mode: "error", lastError: "Connection to Executor lost; retrying" }
+                  ? { ...state, mode: "error", lastError: "Connection lost. Trying again." }
                   : state,
               );
               return;
@@ -1927,7 +1998,7 @@ export const BrowserChannelLive = Layer.effect(
                   ...state,
                   running: false,
                   mode: "error",
-                  lastError: "Need Executor URL and sign-in",
+                  lastError: "Enter your Tank address and sign in",
                 }
               : state,
           );
@@ -1959,6 +2030,8 @@ export const BrowserChannelLive = Layer.effect(
       start,
       stop,
       refreshAdvertisedAccess,
+      holdAgents,
+      agentsHeld: () => held,
       ensureFreshSettings,
     };
   }),

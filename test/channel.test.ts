@@ -64,6 +64,7 @@ function makeChannelLayer(
     readonly connector?: Layer.Layer<WebSocketConnector>;
     readonly onDetachAll?: () => void;
     readonly onTool?: (name: string) => void;
+    readonly runTool?: (name: string) => Effect.Effect<Record<string, unknown>>;
   },
 ) {
   const storageLayer = makeMemoryStorageLayer(store);
@@ -86,6 +87,7 @@ function makeChannelLayer(
     hasAttachedTab: () => false,
     checkTabScope: () => Effect.succeed(true),
     runBrowserTool: (tool) =>
+      options?.runTool?.(tool) ??
       Effect.sync(() => {
         options?.onTool?.(tool);
         return { ok: true, tool, mode: "extension-reverse" };
@@ -372,7 +374,7 @@ describe("channel", () => {
           expect(status.running).toBe(false);
           expect(status.authRejected).toBe(true);
           const settings = yield* settingsStore.getSettings();
-          expect(settings.disconnectReason).toBe("Disconnected from Executor dashboard.");
+          expect(settings.disconnectReason).toBe("Disconnected from the server.");
           expect(detached).toBeGreaterThan(0);
           expect(sessionOpens).toBe(1);
           expect(connector.sockets).toHaveLength(1);
@@ -470,7 +472,7 @@ describe("channel", () => {
       checkTabScope: () => Effect.succeed(true),
       runBrowserTool: (tool) => {
         executed.push(tool);
-        return Effect.succeed({ ok: true, tool });
+        return Effect.succeed({ ok: true, tool, paused: false });
       },
     });
     const layer = BrowserChannelLive.pipe(Layer.provideMerge(Layer.mergeAll(settings, tools)));
@@ -1053,7 +1055,7 @@ describe("channel", () => {
         return new Response(
           JSON.stringify({
             code: "session_disconnected",
-            error: "Disconnected from Executor dashboard.",
+            error: "Disconnected from the server.",
           }),
           { status: 410, headers: { "content-type": "application/json" } },
         );
@@ -1075,11 +1077,11 @@ describe("channel", () => {
         expect(status.mode).toBe("idle");
         expect(status.sessionId).toBeNull();
         expect(status.authRejected).toBe(true);
-        expect(status.lastError).toBe("Disconnected from Executor dashboard.");
+        expect(status.lastError).toBe("Disconnected from the server.");
         expect(reopenCalls).toBe(1);
         const persisted = yield* (yield* SettingsStore).getSettings();
         expect(persisted.authRejectedGeneration).toBe(4);
-        expect(persisted.disconnectReason).toBe("Disconnected from Executor dashboard.");
+        expect(persisted.disconnectReason).toBe("Disconnected from the server.");
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -1113,7 +1115,7 @@ describe("channel", () => {
         return new Response(
           JSON.stringify({
             code: "session_disconnected",
-            error: "Disconnected from Executor dashboard.",
+            error: "Disconnected from the server.",
           }),
           { status: 410, headers: { "content-type": "application/json" } },
         );
@@ -1129,10 +1131,10 @@ describe("channel", () => {
         expect(status.running).toBe(false);
         expect(status.mode).toBe("idle");
         expect(status.authRejected).toBe(true);
-        expect(status.lastError).toBe("Disconnected from Executor dashboard.");
+        expect(status.lastError).toBe("Disconnected from the server.");
         const persisted = yield* (yield* SettingsStore).getSettings();
         expect(persisted.authRejectedGeneration).toBe(2);
-        expect(persisted.disconnectReason).toBe("Disconnected from Executor dashboard.");
+        expect(persisted.disconnectReason).toBe("Disconnected from the server.");
       }).pipe(Effect.provide(layer)),
     );
   });
@@ -1261,5 +1263,133 @@ describe("channel", () => {
     expect(toolExecutionTimeoutMs("tools.browser.user.chrome-linux.pdf", {})).toBe(115_000);
     expect(toolExecutionTimeoutMs("tools.browser.user.brave-mac.navigate", {})).toBe(115_000);
     expect(toolExecutionTimeoutMs("tools.browser.user.chrome-linux.snapshot", {})).toBe(42_000);
+  });
+});
+
+describe("pause and take over", () => {
+  /** Runs jobs over a socket, and gives back what the server was told. */
+  async function runJobs(
+    settings: Record<string, unknown>,
+    use: (world: {
+      readonly send: (id: string, tool: string) => void;
+      readonly answers: Map<string, Record<string, unknown>>;
+      readonly ran: string[];
+      readonly store: Record<string, unknown>;
+      readonly tick: Effect.Effect<void>;
+      readonly channel: BrowserChannel["Service"];
+    }) => Effect.Effect<void>,
+  ) {
+    vi.useFakeTimers();
+    try {
+      const store: Record<string, unknown> = {
+        settings: {
+          executorUrl: "https://exec.example:4400",
+          executorApiKey: "exp_test",
+          ...settings,
+        },
+      };
+      const answers = new Map<string, Record<string, unknown>>();
+      const ran: string[] = [];
+      const connector = makeFakeConnector((socket) => socket.handlers.onOpen());
+      const layer = makeChannelLayer(
+        store,
+        (url, init = {}) => {
+          if (url.endsWith("/session")) return wsSessionResponse("bbs_pause");
+          if (url.endsWith("/result")) {
+            const { jobId, result } = JSON.parse(String(init.body));
+            answers.set(jobId, result);
+          }
+          return Response.json({});
+        },
+        {
+          connector: connector.layer,
+          runTool: (tool) =>
+            Effect.suspend(() => {
+              ran.push(tool);
+              return tool === "wait"
+                ? Effect.never
+                : Effect.succeed({ ok: true, tool, paused: false });
+            }),
+        },
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const channel = yield* BrowserChannel;
+          const tick = Effect.promise(() => vi.advanceTimersByTimeAsync(200)).pipe(Effect.asVoid);
+          yield* channel.start();
+          yield* tick;
+          const send = (id: string, tool: string) =>
+            connector.sockets[0]!.handlers.onMessage(
+              JSON.stringify({ type: "job", job: { id, tool, args: {} } }),
+            );
+          yield* use({ send, answers, ran, store, tick, channel });
+          yield* channel.stop();
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  test.each([[true], ["yes"], [null]])(
+    "with a stored pause of %j, page actions are refused and never start",
+    async (agentsPaused) => {
+      await runJobs({ agentsPaused }, ({ send, answers, ran, tick }) =>
+        Effect.gen(function* () {
+          send("click", "click");
+          send("prefixed", "browser_evaluate");
+          send("status", "session.status");
+          yield* tick;
+          for (const id of ["click", "prefixed"]) {
+            expect(answers.get(id)).toMatchObject({ ok: false, code: "USER_PAUSED" });
+          }
+          expect(answers.get("status")).toMatchObject({ ok: true });
+          expect(ran).toEqual(["session.status"]);
+        }),
+      );
+    },
+  );
+
+  test("take over answers the running call at once, and the next one waits for the user", async () => {
+    await runJobs({}, ({ send, answers, ran, store, tick, channel }) =>
+      Effect.gen(function* () {
+        send("long", "wait");
+        yield* tick;
+        expect((yield* channel.getStatus()).activeUse?.tool).toBe("wait");
+        const settings = store.settings as Record<string, unknown>;
+        store.settings = { ...settings, agentsPaused: true };
+        yield* channel.holdAgents(true);
+        send("next", "click");
+        yield* tick;
+        expect(answers.get("long")).toMatchObject({ ok: false, code: "USER_PAUSED" });
+        expect(String(answers.get("long")?.error)).toContain("stopped while it ran");
+        expect(answers.get("next")).toMatchObject({ code: "USER_PAUSED" });
+        expect((yield* channel.getStatus()).activeUse).toBeNull();
+        expect(ran).toEqual(["wait"]);
+
+        store.settings = settings;
+        send("early", "click");
+        yield* tick;
+        expect(answers.get("early")).toMatchObject({ code: "USER_PAUSED" });
+        yield* channel.holdAgents(false);
+        send("again", "click");
+        yield* tick;
+        expect(answers.get("again")).toMatchObject({ ok: true });
+      }),
+    );
+  });
+
+  test("a pause that Chrome could not store holds all the same, and the agent can see it", async () => {
+    await runJobs({}, ({ send, answers, ran, tick, channel }) =>
+      Effect.gen(function* () {
+        yield* channel.holdAgents(true);
+        send("click", "click");
+        send("status", "session.status");
+        yield* tick;
+        expect(answers.get("click")).toMatchObject({ code: "USER_PAUSED" });
+        expect(answers.get("status")).toMatchObject({ ok: true, paused: true });
+        expect(ran).toEqual(["session.status"]);
+      }),
+    );
   });
 });

@@ -9,12 +9,18 @@ Moves signed-in browser sessions between Chrome and Tank as `SessionBundle v1`, 
 | Setting                        | Default                                                                                          |
 | ------------------------------ | ------------------------------------------------------------------------------------------------ |
 | Session sync                   | On once paired. Nothing is selected or sent until you do it.                                     |
-| What                           | Cookies & sign-ins, open tabs, site storage. Database names are off.                             |
+| What                           | Sign-in sessions & cookies, open tabs, site storage. Database names are off.                     |
 | Only sync to verified hardware | Off. While it is on, nothing is sent unless Tank says it runs on verified confidential hardware. |
-| Workspace                      | `default`, `personal` or `work`, each with an optional list of allowed sites.                    |
+| Workspace                      | `default`, `personal`, `work`, or any other by its Tank id, each with an optional list of sites. |
 | Excluded sites                 | Banks, crypto, password managers, health and tax. Editable. Covers subdomains.                   |
 
-**Cookie permission.** `cookies` is an optional Chrome permission. Chrome asks for it when you press **Pull sessions into Tank**, **Sync** or **Bring updates back** while **Cookies & sign-ins** is on. Without it those buttons say what is missing, and tabs and site storage can still be synced with **Cookies & sign-ins** off.
+**Cookie permission.** `cookies` is an optional Chrome permission. Chrome asks for it when you press **Choose sites to sync**, **Sync now** or **Bring updates back** while **Sign-in sessions & cookies** is on. Without it those buttons say what is missing, and tabs and site storage can still be synced with **Sign-in sessions & cookies** off.
+
+**Sync now.** The first time you choose the sites. Afterwards **Sync now** sends the same ones again, and **Change sites** opens the list with them selected. Nothing is sent by itself in the background. The choice is kept per workspace in `chrome.storage.local` as site addresses only, counts for one server and one sign-in, and leaves out what you have excluded since.
+
+**Pause one site.** The card names the site in front, with **Exclude** or **Allow** beside it. When a parent domain is excluded, as `chase.com` is for `login.chase.com`, it says so and offers no **Allow**, because that would open the other sites of that domain too.
+
+**Synced sessions** lists what Tank has in this workspace: site, time, sending browser, and whether it was sealed with another key. **Remove** takes one site out, and **Clear synced sessions** all of this workspace, after a question. Both touch Tank only: browsers stay signed in. They also work while sync is paused, and never delete from another workspace. The list asks Tank for all workspaces, to say how many sessions the others have; it shows no site of theirs. What is taken away is first forgotten as a choice, so **Sync now** does not bring it back.
 
 **Local browsers.** Desktop, Chrome and the in-tab browser count as much as a Browser-TEE. Nothing asks for verified hardware unless the user turns that on. A choice that was already saved stays as it is.
 
@@ -41,7 +47,7 @@ The extension makes a random 256-bit sync key. The user copies it to Tank once (
 
 Binary fields are base64url without padding. `bundleVersion` is an integer that must grow with every new state of an origin. The extension refuses a bundle that is not newer than what it last sent or applied in full. A bundle is applied in full only when every kind of data that is switched on and present in it was put back. Chrome can't take back open tabs or database names, so a bundle with those counts as restored in part while **Open tabs** or **Database names** is on. One that was restored only in part, that waits for an open tab, or that holds nothing Chrome can take back is not used up and can be tried again; a retry sets its cookies again.
 
-- `keyFingerprint`: the hex SHA-256 of the 32 bytes of the sync key. A browser with another key sees that before it fetches a bundle.
+- `keyFingerprint`: the hex SHA-256 of the sync key as text (`tank-sync-1.…`), which is what Desk sends and compares. A browser with another key sees that before it fetches a bundle. Up to 0.1.1 the extension hashed the 32 bytes instead, as Tank's simulator tests still do. Both forms count as the same key when a bundle is read; only the text form is sent.
 
 **Public suffixes.** A cookie for a whole public suffix (`com`, `co.uk`, `github.io`, `pages.dev`) is left out when a site is read, and a bundle that holds one is neither sealed nor opened. The list is the Public Suffix List with its private part, from `tldts`. A cookie only for the host itself is no such cookie. The vault of Desk v2 refuses single labels such as `com`, but on 2026-12-25 it did not know longer suffixes.
 
@@ -61,7 +67,7 @@ Tank's `/v1/computer/browser-sessions`, with the bearer credential of the paired
 | `remove(id)`                                                                            | `DELETE /:id`                              |
 | `clear({ workspaceId })`, `clear({ all: true })`                                        | `DELETE ?workspaceId=`, `DELETE ?all=true` |
 
-The panel uses `list`, `get` and `put`. Nothing in it calls `remove` or `clear` yet.
+The panel uses all of them except `clear({ all: true })`. Before `remove(id)` it checks that the record is in the workspace on screen.
 
 **Sending** lists the workspace first, and then puts one site at a time with the `version` it saw as `expectedVersion` (`0` for a new site). On `409 browser_sessions.version_conflict` another browser was faster: its bundle stays, the site is counted, and the other sites go on. Pressing **Sync** again replaces it. This does not cover a bundle that was deleted and stored again; see **Deleted and stored again** below.
 
@@ -73,7 +79,7 @@ Before it replaces a bundle it fetches and opens it, and seals the new one with 
 2. Browser B deletes it and stores a new one for that site, which is version 1 again.
 3. Browser A sends its own with `expectedVersion: 1`. Tank takes it, and B's new bundle is lost.
 
-A gets no conflict, and its receipt counts the site as sent. B's bundle is lost also when it was sealed with another sync key, because A looked at the old one. The same can happen at a higher version, once the new record has reached the one that A saw. The gap is between A's `GET` of the bundle and its `PUT`: a deletion between the list and that `GET` is noticed, because the old `id` is gone. The extension itself never deletes a bundle, but another client of Tank can. Only Tank can close the gap, with a condition on `id` and version together or with a version that goes on growing after a deletion. A test in `test/session-sync.test.ts` holds this behaviour.
+A gets no conflict, and its receipt counts the site as sent. B's bundle is lost also when it was sealed with another sync key, because A looked at the old one. The same can happen at a higher version, once the new record has reached the one that A saw. The gap is between A's `GET` of the bundle and its `PUT`: a deletion between the list and that `GET` is noticed, because the old `id` is gone. The extension deletes a bundle only when you press **Remove** or **Clear**, but another client of Tank can too. Only Tank can close the gap, with a condition on `id` and version together or with a version that goes on growing after a deletion. A test in `test/session-sync.test.ts` holds this behaviour.
 
 **Bringing back** lists the workspace and fetches one bundle at a time. Excluded sites and bundles of another key are not fetched.
 

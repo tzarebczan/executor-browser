@@ -29,7 +29,7 @@ export function SegmentedControl<T extends string>({
       role="radiogroup"
       aria-label={ariaLabel}
       className={cn(
-        "flex w-full rounded-lg border border-border bg-muted p-0.5 focus-within:ring-2 focus-within:ring-ring/40",
+        "flex w-full rounded-lg border border-border bg-muted p-0.5 has-focus-visible:ring-2 has-focus-visible:ring-ring",
         disabled && "opacity-60",
         className,
       )}
@@ -43,7 +43,7 @@ export function SegmentedControl<T extends string>({
               "relative flex flex-1 cursor-pointer items-center justify-center rounded-[6px] text-center select-none",
               compact ? "px-1.5 py-1.5 text-[11px]" : "px-2 py-2 text-xs",
               checked
-                ? "bg-primary font-medium text-primary-foreground shadow-xs"
+                ? "bg-card font-medium text-foreground shadow-sm ring-1 ring-input"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >

@@ -12,7 +12,7 @@ const hosted = "https://executor.example:8445";
 describe("key-help", () => {
   test("a hosted Executor links to its tokens page", () => {
     expect(tokensUrl(hosted)).toBe(`${hosted}/account/tokens`);
-    expect(keyHelpLine(hosted)).toMatch(/Pin it to this organization/);
+    expect(keyHelpLine(hosted)).toMatch(/Create a key for your organization/);
     const handoff = keyHandoff(hosted);
     expect(handoff).toContain(hosted);
     expect(handoff).toMatch(/\/account\/tokens/);
@@ -30,7 +30,7 @@ describe("key-help", () => {
     expect(tokensUrl("http://[::1]:4312")).toBeNull();
     expect(shortHost("http://127.0.0.1:4312")).toBe("127.0.0.1:4312");
     expect(shortHost("http://[::1]:4312")).toBe("[::1]:4312");
-    expect(keyHelpLine("http://127.0.0.1:4312")).toMatch(/server API key/);
+    expect(keyHelpLine("http://127.0.0.1:4312")).toMatch(/own API key/);
     const handoff = keyHandoff("http://127.0.0.1:4312");
     expect(handoff).toContain("127.0.0.1:4312");
     expect(handoff).not.toMatch(/account\/tokens/);

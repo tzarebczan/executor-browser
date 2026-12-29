@@ -27,7 +27,7 @@ No local Node companion and no `chrome.runtime.connectNative` host. The panel do
 
 ## Controllable tabs
 
-By default, automation stays in the **tab group created and owned by the extension** (default title "Executor"). Agents can open tabs directly into the group, or users can add/remove the current tab from the side panel. Tabs set to "For a while" or "Always" can reach every non-restricted tab while that choice is in effect. Developer tools follow the same Off / For a while / Always choice, separately.
+By default, automation stays in the **tab group created and owned by the extension** (default title "Tank"; one named "Executor" by an earlier version keeps its name). Agents can open tabs directly into the group, or users can add/remove the current tab from the side panel. Tabs set to "For a while" or "Always" can reach every non-restricted tab while that choice is in effect. Developer tools follow the same Off / For a while / Always choice, separately.
 
 ## Screenshot
 
@@ -46,3 +46,9 @@ Every screenshot first asks each frame for its origin, whether a password field 
 - `protectedOrigins` (collected from `/.well-known/executor`, OAuth discovery, and session open) block access, scripting, CDP attachment, and post-redirect `navigate` / `tabs.open` landings on any Executor server or AuthKit origin.
 - `navigate` / `tabs.open` only allow `http:` and `https:` URLs.
 - Dashboard disconnects (`4100` / `410`) persist across service worker restarts until explicit manual reconnect.
+
+## Pause and take over
+
+`agentsPaused` is part of the settings, so it survives a restart of the service worker and of Chrome. `executeAndPostResult` in `channel.ts` registers each job, then reads the setting, then starts the tool. Taking over first sets a flag in memory and ends every registered job, and then stores the setting. So it works at once, a job either sees the pause or is ended by it, and it also holds when Chrome can't store it. A setting that can't be read, or holds anything but `false`, counts as paused. Only `ping`, `session.status`, `session.stop` and `session.sync.status` are answered meanwhile; the rest gets `code: "USER_PAUSED"`. A Chrome call that had already been made can't be undone, and the answer of an ended action says so.
+
+What the agent does now is kept in `chrome.storage.session` for the panel, and never has page text, typed text or addresses in it. `chrome.storage.local` and `session` are open to the extension's own pages only, not to scripts in web pages.

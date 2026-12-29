@@ -28,6 +28,8 @@ import {
   createSyncKey,
   openSessionBundle,
   sealSessionBundle,
+  syncKeyFingerprint,
+  syncKeyFingerprints,
   syncKeyId,
 } from "../src/implementation/session-seal.ts";
 import { receiptOf } from "../src/implementation/session-sync-receipt.ts";
@@ -170,6 +172,8 @@ function run<A>(
         start: () => Effect.die("unused"),
         stop: () => Effect.void,
         refreshAdvertisedAccess: () => Effect.succeed(true),
+        holdAgents: () => Effect.void,
+        agentsHeld: () => false,
         ensureFreshSettings: () =>
           store.getSettings().pipe(
             Effect.map((value) => ({ ok: true as const, settings: value })),
@@ -204,14 +208,15 @@ function run<A>(
 }
 
 /** The policy as it is stored now, which is what an up-to-date panel would show. */
-const binding = () => {
+const storedSettings = (): ExtensionSettings => {
   const stored = world.store.settings as Partial<ExtensionSettings>;
-  return syncBinding({
+  return {
     ...SETTINGS_DEFAULTS,
     ...stored,
     sessionSync: normalizeSessionSyncPolicy(stored.sessionSync),
-  });
+  };
 };
+const binding = () => syncBinding(storedSettings());
 const discover = (sync: SessionSync["Service"]) => sync.discoverSites(binding());
 const push = (sync: SessionSync["Service"], origins: readonly string[]) =>
   sync.pushSessions(binding(), origins);
@@ -540,7 +545,7 @@ describe("pull into Tank", () => {
     // It names the workspace that has it, and no browser that would have got it.
     expect(receipt).not.toHaveProperty("targets");
     expect(syncStatusLine(SESSION_SYNC_DEFAULTS, { default: receipt })).toBe(
-      "Synced · 1 site to the Tank workspace · End-to-end encrypted",
+      "Synced · 1 site · End-to-end encrypted",
     );
     expect(receipt.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
 
@@ -856,7 +861,7 @@ describe("pull into Tank", () => {
       "1 site not confirmed: the sync stopped early. Sync again to send the rest.",
     );
     expect(syncStatusLine(SESSION_SYNC_DEFAULTS, { default: receipt })).toBe(
-      "Synced · 1 site to the Tank workspace · Stopped early, 1 site not confirmed · End-to-end encrypted",
+      "Synced · 1 site · Stopped early, 1 site not confirmed · End-to-end encrypted",
     );
   });
 
@@ -1644,5 +1649,169 @@ describe("apply from Tank", () => {
     const error = await failure(run((sync) => sync.setSyncKey("hunter2")));
     expect(error.code).toBe("invalid");
     expect(JSON.stringify(error)).not.toContain("hunter2");
+  });
+});
+
+describe("what Tank has", () => {
+  const SITES = ["https://github.com", "https://news.example"];
+  const list = (sync: SessionSync["Service"]) => sync.listSynced(binding());
+  const clear = (sync: SessionSync["Service"]) => sync.clearSynced(binding());
+  const chosen = () => run((sync) => sync.chosenSites(storedSettings()));
+  const written = () => world.requests.filter(({ method }) => method !== "GET");
+
+  beforeEach(() => {
+    world.pages.set("https://news.example", {
+      local: new Map([["theme", "dark"]]),
+      session: new Map(),
+    });
+  });
+
+  test("the fingerprint is Desk's, and the older one still counts as the same key", async () => {
+    const syncKey = createSyncKey();
+    expect(await syncKeyFingerprint(syncKey)).toBe(fingerprintOf(syncKey));
+    const bytes = Buffer.from(syncKey.slice("tank-sync-1.".length), "base64url");
+    const older = Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+    const own = await syncKeyFingerprints(syncKey);
+    expect(own).toEqual(new Set([fingerprintOf(syncKey), older]));
+    expect(own.has(fingerprintOf(createSyncKey()))).toBe(false);
+  });
+
+  test("lists the sites of this workspace without fetching or opening one", async () => {
+    await run((sync) => push(sync, SITES));
+    setPolicy({ workspaceId: "work" });
+    await run((sync) => push(sync, ["https://github.com"]));
+    setPolicy({ workspaceId: "default" });
+    world.requests = [];
+    const found = await run(list);
+    expect(found.sites.map(({ host, ownKey }) => [host, ownKey]).sort()).toEqual([
+      ["github.com", true],
+      ["news.example", true],
+    ]);
+    expect(found.otherWorkspaces).toEqual([{ id: "work", count: 1 }]);
+    expect(world.requests.map(({ method }) => method)).toEqual(["GET"]);
+
+    world.store.sessionSyncKey = createSyncKey();
+    expect((await run(list)).sites.map(({ ownKey }) => ownKey)).toEqual([false, false]);
+  });
+
+  test("clearing also works while paused, touches one workspace, and forgets the choice", async () => {
+    await run((sync) => push(sync, SITES));
+    setPolicy({ workspaceId: "work" });
+    await run((sync) => push(sync, ["https://github.com"]));
+    setPolicy({ workspaceId: "default", enabled: false });
+    expect(await chosen()).toEqual(SITES);
+    world.requests = [];
+    expect(await run(clear)).toBe(2);
+    expect(written().map(({ method }) => method)).toEqual(["DELETE"]);
+    expect(world.tank.records().map(({ workspaceId }) => workspaceId)).toEqual(["work"]);
+    expect(await chosen()).toEqual([]);
+    setPolicy({ workspaceId: "work" });
+    expect(await chosen()).toEqual(["https://github.com"]);
+    expect(world.cookiesSet).toEqual([]);
+  });
+
+  test("removes one site, and never one of another workspace", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    const github = sites.find(({ host }) => host === "github.com")!;
+    setPolicy({ workspaceId: "work" });
+    await run((sync) => sync.removeSynced(binding(), github));
+    expect(world.tank.records()).toHaveLength(2);
+    setPolicy({ workspaceId: "default" });
+    await run((sync) => sync.removeSynced(binding(), github));
+    expect(world.tank.records().map(({ origin }) => origin)).toEqual(["https://news.example"]);
+    expect(await chosen()).toEqual(["https://news.example"]);
+  });
+
+  test("a button pressed for an earlier workspace or server takes nothing away", async () => {
+    await run((sync) => push(sync, SITES));
+    const earlier = binding();
+    setPolicy({ workspaceId: "work" });
+    world.requests = [];
+    expect((await failure(run((sync) => sync.clearSynced(earlier)))).code).toBe("changed");
+    expect(written()).toEqual([]);
+    expect(world.tank.records()).toHaveLength(2);
+  });
+
+  test("the choice is site names only, and counts for one server and sign-in", async () => {
+    await run((sync) => push(sync, SITES));
+    const kept = JSON.stringify(world.store.sessionSyncChoices);
+    for (const secret of SECRETS) expect(kept).not.toContain(secret);
+    setPolicy({ excludedDomains: ["news.example"] });
+    expect(await chosen()).toEqual(["https://github.com"]);
+    const settings = world.store.settings as Record<string, unknown>;
+    world.store.settings = { ...settings, credentialGeneration: 9 };
+    expect(await chosen()).toEqual([]);
+    world.store.settings = settings;
+    world.store.sessionSyncChoices = { origins: 7 };
+    expect(await chosen()).toEqual([]);
+  });
+
+  test("a workspace can be added by its Tank id and forgotten, and a bad id changes nothing", () => {
+    const before = normalizeSessionSyncPolicy(undefined);
+    const id = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
+    const added = applySessionSyncPatch(before, { addWorkspace: id, workspaceId: id });
+    expect(added).toMatchObject({ workspaceId: id, enabled: true });
+    expect(normalizeSessionSyncPolicy(added)).toEqual(added);
+    const gone = applySessionSyncPatch(added, { removeWorkspace: id });
+    expect(gone.workspaces.some((workspace) => workspace.id === id)).toBe(false);
+    for (const bad of ["", "a b", "x".repeat(65), "../default"]) {
+      expect(applySessionSyncPatch(before, { addWorkspace: bad, workspaceId: bad })).toEqual(
+        before,
+      );
+    }
+  });
+
+  test("a switch of workspace while the list is read stops a removal", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    world.onRequest = () => setPolicy({ workspaceId: "work" });
+    const error = await failure(run((sync) => sync.removeSynced(binding(), sites[0]!)));
+    expect(error.code).toBe("changed");
+    expect(world.tank.records()).toHaveLength(2);
+  });
+
+  test("a choice that can't be forgotten keeps the sessions, and says so", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    world.unreadable.add("sessionSyncChoices");
+    world.requests = [];
+    expect((await failure(run(clear))).code).toBe("failed");
+    expect((await failure(run((sync) => sync.removeSynced(binding(), sites[0]!)))).code).toBe(
+      "failed",
+    );
+    expect(written()).toEqual([]);
+    expect(world.tank.records()).toHaveLength(2);
+  });
+
+  test("a site that is gone from Tank already is forgotten here as well", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    world.tank = new FakeTank({ token: "key" });
+    const github = sites.find(({ host }) => host === "github.com")!;
+    await run((sync) => sync.removeSynced(binding(), github));
+    expect(await chosen()).toEqual(["https://news.example"]);
+  });
+
+  test("a forgotten workspace comes back without its choice and receipt", async () => {
+    await run((sync) => push(sync, SITES));
+    world.unreadable.add("sessionSyncChoices");
+    expect((await failure(run((sync) => sync.forgetWorkspace("default")))).code).toBe("failed");
+    world.unreadable.clear();
+    await run((sync) => sync.forgetWorkspace("default"));
+    expect(await chosen()).toEqual([]);
+    expect(receiptOf(await run((sync) => sync.receipts()), "default")).toBeNull();
+    expect(world.tank.records()).toHaveLength(2);
+  });
+
+  test("another spelling of the same key is refused, because its fingerprint would differ", async () => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const syncKey = createSyncKey();
+    const twin = syncKey.slice(0, -1) + alphabet[alphabet.indexOf(syncKey.at(-1)!) + 1];
+    await run((sync) => sync.setSyncKey(` ${syncKey}\n`));
+    expect((await failure(run((sync) => sync.setSyncKey(twin)))).code).toBe("invalid");
+    // One that an earlier version took is kept, not replaced by a new key.
+    world.store.sessionSyncKey = twin;
+    expect(await run((sync) => sync.getSyncKey())).toBe(syncKey);
   });
 });

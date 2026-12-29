@@ -5,6 +5,8 @@ export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
 export const SYNC_LEDGER_KEY = "sessionSyncLedger";
 /** One receipt per workspace. */
 export const SYNC_RECEIPTS_KEY = "sessionSyncReceipts";
+/** The sites that "Sync now" sends again, for each workspace. */
+export const SYNC_CHOICES_KEY = "sessionSyncChoices";
 
 export const SyncWhat = Schema.Struct({
   cookiesAndAuth: Schema.Boolean,
@@ -69,6 +71,10 @@ export const SessionSyncPatch = Schema.Struct({
     Schema.Struct({ workspaceId: Schema.String, ...DomainChange.fields }),
   ),
   excludedDomains: Schema.optionalKey(DomainChange),
+  /** An id that Tank or Desk uses. One that Tank would refuse changes nothing. */
+  addWorkspace: Schema.optionalKey(Schema.String),
+  /** Forgets the workspace here. What Tank has for it stays there. */
+  removeWorkspace: Schema.optionalKey(Schema.String),
 });
 export type SessionSyncPatch = typeof SessionSyncPatch.Type;
 
@@ -230,6 +236,26 @@ export type SyncSite = typeof SyncSite.Type;
 /** The sites found, and the policy they were found under. */
 export interface SyncDiscovery extends SyncBinding {
   readonly sites: readonly SyncSite[];
+}
+
+/** One site as Tank has it, without what was sealed. */
+export const SyncedSite = Schema.Struct({
+  id: Schema.String,
+  origin: Schema.String,
+  host: Schema.String,
+  updatedAt: Schema.Number,
+  bytes: Schema.Number,
+  /** The browser that sent it, in its own words. */
+  from: Schema.NullOr(Schema.String),
+  /** False: it was sealed with another sync key, so it does not open here. */
+  ownKey: Schema.Boolean,
+});
+export type SyncedSite = typeof SyncedSite.Type;
+
+export interface SyncedSites extends SyncBinding {
+  readonly sites: readonly SyncedSite[];
+  /** Other workspaces that Tank has sessions of, such as those of Desk. */
+  readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 
 export const SyncErrorCode = Schema.Literals([

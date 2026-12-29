@@ -7,6 +7,7 @@ import type { DevPreset } from "./dev-preview.ts";
 const PRESETS: ReadonlyArray<{ readonly id: DevPreset; readonly label: string }> = [
   { id: "connected", label: "Connected" },
   { id: "active-call", label: "Active call" },
+  { id: "paused", label: "Paused" },
   { id: "needs-key-hosted", label: "Setup (hosted)" },
   { id: "signing-in", label: "Signing in" },
   { id: "needs-key-local", label: "Setup (local)" },
