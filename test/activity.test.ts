@@ -187,23 +187,27 @@ describe("activity", () => {
   });
 
   test.each([
-    ['input[value="493817"]', "input[value]"],
-    ["input[value=493817] > b", "input[value] > b"],
-    ["text=493817", "text=…"],
-    ['a:has-text("493817")', "a:has-text(…)"],
-    ["a:has-text(493817)", "a:has-text(…)"],
-    ['input[value="4938', "input[value]"],
-    ["#pay .total > button:nth-child(2)", "#pay .total > button:nth-child(2)"],
-    ["[data-x=a\\]493817]", "[data-x]"],
-    ['[data-x="a]493817"] > b', "[data-x] > b"],
-    ["a:has-text(Pay (now) 493817)", "a:has-text(…)"],
-    ["a:has-text(Pay \\) 493817) > b", "a:has-text(…) > b"],
-    ["a:has-text(Pay (now 493817) b", "a:has-text(…)"],
-    ["a:text-is(493817)", "a:text-is(…)"],
-    ["li:not([data-x=a\\]493817]):has(> a:text(493817)) b", "li:not([data-x]):has(> a:text(…)) b"],
-    ["a] 493817", "a"],
-    ["//li[contains(text(),'493817')]/a", "//li[contains]/a"],
-    ["a /* 493817 */", "a …"],
+    ["#pay .total > button", "#pay .total > button"],
+    ["INPUT.wide, * + a", "INPUT.wide, * + a"],
+    ["#pay .total > button:nth-child(2)", "#pay .total > button…"],
+    ['input[value="493817"]', "input…"],
+    ["input[value=493817] > b", "input…"],
+    ['input[value="4938', "input…"],
+    ["[data-x=a\\]493817]", "Element"],
+    ["[data-x=/*]*/a493817]", "Element"],
+    ["a[data-x=/* /* ]*/ */493817] b", "a…"],
+    ["a /* ] 493817 */ > b", "a…"],
+    ["a/* 493817", "a…"],
+    [":is(input[value=493817", "Element"],
+    ["li:is(input[value=493817", "li…"],
+    ["li:not(:has(> a:text(/*)*/493817))) b", "li…"],
+    ["a:has-text(Pay (now) 493817)", "a…"],
+    ["#a\\:493817", "#a…"],
+    ["a] 493817", "a…"],
+    ["a 493817", "a…"],
+    ["text=493817", "Element"],
+    ["secret-code-493817", "Element"],
+    ["//li[contains(text(),'493817')]/a", "Element"],
   ])("the selector %j is kept as %j", (selector, kept) => {
     expect(entryOf("click", { selector }).detail).toBe(`Selector ${kept}`);
     expect(entryOf("hover", { selector }).detail).toBe(`Selector ${kept}`);
@@ -254,8 +258,8 @@ describe("activity", () => {
       ["Key not retained", ""],
       ["Text not retained", ""],
       ["Text not retained", ""],
-      ["Selector input[value]", ""],
-      ["Selector a[href]", ""],
+      ["Selector input…", ""],
+      ["Selector a…", ""],
       ["", "The action failed."],
       ["", "The action failed."],
     ]);
@@ -281,6 +285,48 @@ describe("activity", () => {
     expect(entries.map(({ detail }) => detail)).toEqual(Array(4).fill("Text not retained"));
     expect(JSON.stringify(entries)).not.toContain("482913");
     expect(modernizeActivity(entries)).toEqual({ entries, changed: false });
+  });
+
+  test("no value survives in a selector, however it is written", () => {
+    const code = "493817";
+    const opens = [
+      "[",
+      "(",
+      ":is(",
+      ":not(",
+      "[x=",
+      "[x='",
+      '[x="',
+      ":has-text(",
+      "/*",
+      "\\",
+      "=",
+      "'",
+    ];
+    const closes = ["", "]", ")", "'", '"', "*/", "\\]", "\\)", "]*/", ")*/", "']", ") b"];
+    for (const first of opens) {
+      for (const second of ["", ...opens]) {
+        for (const close of closes) {
+          for (const last of closes) {
+            const selector = `a${first}${second}${close}${code}${last}`;
+            const { detail } = entryOf("click", { selector });
+            expect(detail, selector).toBe("Selector a…");
+          }
+        }
+      }
+    }
+  });
+
+  test("a selector that an earlier build cleaned badly is cleaned when it is read", () => {
+    const entry = {
+      ...entryOf("click", { selector: "a" }),
+      detail: "Selector [data-x]*/a493817]",
+      scrubbed: true,
+    };
+    const { entries, changed } = modernizeActivity([entry]);
+    expect(changed).toBe(true);
+    expect(entries[0]?.detail).toBe("Selector Element");
+    expect(modernizeActivity(entries).changed).toBe(false);
   });
 
   test("what is written now is not changed when it is read again", () => {

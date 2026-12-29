@@ -117,61 +117,46 @@ function keyDetail(keys: readonly unknown[]): string {
   return typesText ? KEY_NOT_KEPT : clean([...modifiers, key].join("+"));
 }
 
-const CLOSER: Readonly<Record<string, string>> = { "(": ")", "[": "]", '"': '"', "'": "'" };
-/** What these hold is a selector again. Any other parentheses may hold text of the page. */
-const HOLDS_SELECTOR = /(?<!\\):(?:not|is|where|has|host|host-context|slotted|nth-[\w-]+)$/i;
-/** Far more than is shown. The rest is dropped like any other unfinished end. */
-const MAX_SELECTOR = 500;
-
-/** Where the quote, bracket or parenthesis at `open` ends. Null: it never does, or not in order. */
-function closerOf(text: string, open: number): number | null {
-  const wanted = [CLOSER[text[open]!]!];
-  for (let at = open + 1; at < text.length; at++) {
-    const char = text[at]!;
-    const next = wanted.at(-1)!;
-    if (char === "\\") at++;
-    else if (char === next) {
-      wanted.pop();
-      if (wanted.length === 0) return at;
-    } else if (next === '"' || next === "'") continue;
-    else if (Object.hasOwn(CLOSER, char)) wanted.push(CLOSER[char]!);
-    else if (char === ")" || char === "]") return null;
-  }
-  return null;
-}
+const TAGS = new Set(
+  (
+    "a abbr article aside audio b body button canvas caption code dd details dialog div dl dt em " +
+    "fieldset figure footer form h1 h2 h3 h4 h5 h6 header hr html i iframe img input label legend " +
+    "li link main menu meter nav object ol optgroup option output p path picture pre progress s " +
+    "section select small source span strong sub summary sup svg table tbody td textarea tfoot th " +
+    "thead time tr u ul video"
+  ).split(" "),
+);
+/** `tag#id.class`, each of them optional. */
+const PLAIN_PART = /([a-z][\w-]*|\*)?(?:[#.][\p{L}_-][\p{L}\p{N}_-]*)*/iuy;
+const COMBINATOR = /\s*[>+~,]\s*|\s+/y;
 
 /**
- * Without the values that a selector compares with: they are text of the page, such as a code.
- * Whatever comes after something that is not closed is dropped too.
+ * The plain start of a selector: known tags, ids and classes. It ends at the first character that
+ * is anything else, and nothing after that is even looked at. A value that a selector compares
+ * with is text of the page, such as a code, and it always comes after one of `[ ( : = " ' \ /`. So
+ * none is ever kept, and no CSS has to be understood for that.
  */
 function selectorShape(selector: string): string {
   let shape = "";
-  for (let at = 0; at < selector.length; at++) {
-    const char = selector[at]!;
-    if (char === "\\") {
-      shape += selector.slice(at, at + 2);
-      at++;
-    } else if (char === "=") return `${shape}=…`;
-    else if (char === "/" && selector[at + 1] === "*") return `${shape}…`;
-    else if (char === ")" || char === "]") return shape;
-    else if (!Object.hasOwn(CLOSER, char)) shape += char;
-    else {
-      const end = closerOf(selector, at);
-      const inside = selector.slice(at + 1, end ?? selector.length);
-      if (char === "[") {
-        shape += `[${/^\s*([\p{L}_-][\p{L}\p{N}_-]*)/u.exec(inside)?.[1] ?? "…"}]`;
-      } else if (char === "(") {
-        shape += HOLDS_SELECTOR.test(shape) ? `(${selectorShape(inside)})` : "(…)";
-      } else shape += "…";
-      if (end === null) return shape;
-      at = end;
-    }
+  let gap = "";
+  let at = 0;
+  while (true) {
+    PLAIN_PART.lastIndex = at;
+    const [part = "", tag] = PLAIN_PART.exec(selector) ?? [];
+    if (!part || (tag && tag !== "*" && !TAGS.has(tag.toLowerCase()))) break;
+    shape += gap + part;
+    at += part.length;
+    if (at === selector.length) return shape;
+    COMBINATOR.lastIndex = at;
+    gap = COMBINATOR.exec(selector)?.[0] ?? "";
+    if (!gap) break;
+    at += gap.length;
   }
-  return shape;
+  return shape ? `${shape}…` : "Element";
 }
 
 const selectorDetail = (selector: unknown, label = "Selector"): string =>
-  clean(`${label} ${selectorShape(String(selector).slice(0, MAX_SELECTOR))}`, 90);
+  clean(`${label} ${selectorShape(String(selector).trim())}`, 90);
 
 const FAILED = "The action failed.";
 /** What an error says itself may quote the page, a typed key or an address, so it is not kept. */
@@ -390,18 +375,19 @@ const splitKeys = (text: string): readonly string[] => {
 };
 
 /**
- * For an entry of an earlier version, which kept typed keys, searched text and whole selectors.
- * Null: this kind of entry never had any.
+ * Earlier versions kept typed keys, searched text and whole selectors. What is clean stays as it
+ * is, so this runs over every entry. Null: this kind of entry never had any.
  */
-function withoutPageText(summary: unknown, detail: string): string | null {
+function withoutPageText(summary: unknown, detail: string, scrubbed: boolean): string | null {
   switch (summary) {
     case "Used press on a page":
     case "Pressed a key combination":
       return keyDetail(splitKeys(detail));
     case "Found page elements":
     case "Waited for page state":
-      // It may be the searched text itself, whatever it looks like.
-      return TEXT_NOT_KEPT;
+      // Without the mark it may be the searched text itself, whatever it looks like.
+      if (!scrubbed) return TEXT_NOT_KEPT;
+      return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
     case "Clicked a page element":
       return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
     case "Typed into a page":
@@ -423,10 +409,10 @@ export function modernizeActivityEntry<T extends Record<string, unknown>>(entry:
   let changed = false;
   const next: Record<string, unknown> = { ...entry };
   const detail =
-    entry.scrubbed !== true && typeof entry.detail === "string" && entry.detail
-      ? withoutPageText(entry.summary, entry.detail)
+    typeof entry.detail === "string" && entry.detail
+      ? withoutPageText(entry.summary, entry.detail, entry.scrubbed === true)
       : null;
-  if (detail !== null) {
+  if (detail !== null && (detail !== entry.detail || entry.scrubbed !== true)) {
     next.detail = detail;
     next.scrubbed = true;
     changed = true;

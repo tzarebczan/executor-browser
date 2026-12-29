@@ -28,6 +28,8 @@ const world = {
   title: "",
   announced: [] as unknown[],
   saveFails: false,
+  /** One key that Chrome does not store. */
+  failingKey: "",
   saveGate: null as Promise<void> | null,
   letSave: () => {},
   jobs: [] as Array<Record<string, unknown>>,
@@ -56,7 +58,7 @@ function installChrome() {
         set: async (items: Record<string, unknown>) => {
           if ("settings" in items) world.log.push("save");
           await world.saveGate;
-          if (world.saveFails) throw new Error("QUOTA_BYTES");
+          if (world.saveFails || world.failingKey in items) throw new Error("QUOTA_BYTES");
           Object.assign(world.store, items);
         },
         remove: async () => {},
@@ -165,6 +167,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   world.saveFails = false;
+  world.failingKey = "";
   world.letSave();
   await pause(false);
   world.icons = [];
@@ -184,6 +187,45 @@ describe("changes from two windows at once", () => {
     const { sessionSync } = (await status()).settings;
     expect(sessionSync.workspaces).toHaveLength(32);
     expect(sessionSync.workspaceId).toBe("one");
+  });
+});
+
+describe("forgetting a workspace", () => {
+  const SITES = ["https://github.com"];
+  const choices = () =>
+    (world.store.sessionSyncChoices as { origins: Record<string, unknown> }).origins;
+  const patch = (change: object) =>
+    ask<{ ok: boolean; error?: string }>({ _tag: "PatchSessionSync", patch: change });
+  const has = async (id: string) =>
+    (await status()).settings.sessionSync.workspaces.some((workspace) => workspace.id === id);
+
+  test("takes its chosen sites along only once the change is saved", async () => {
+    world.store.sessionSyncChoices = {
+      executorUrl: TANK,
+      credentialGeneration: 0,
+      origins: { work: SITES, personal: SITES },
+    };
+    const refused = await patch({ removeWorkspace: "work", addWorkspace: "not an id" });
+    expect(refused).toEqual({ ok: false, error: "That is not a workspace ID." });
+    expect(await has("work")).toBe(true);
+    expect(choices()).toEqual({ work: SITES, personal: SITES });
+
+    world.failingKey = "settings";
+    expect((await patch({ removeWorkspace: "work" })).ok).toBe(false);
+    expect(await has("work")).toBe(true);
+    expect(choices()).toEqual({ work: SITES, personal: SITES });
+
+    world.failingKey = "";
+    expect(await patch({ removeWorkspace: "work" })).toEqual({ ok: true });
+    expect(await has("work")).toBe(false);
+    expect(choices()).toEqual({ personal: SITES });
+
+    // The workspace is gone, so the answer must not claim that nothing happened.
+    world.failingKey = "sessionSyncChoices";
+    const half = await patch({ removeWorkspace: "personal" });
+    expect(half.ok).toBe(false);
+    expect(half.error).toMatch(/workspace is forgotten, but/);
+    expect(await has("personal")).toBe(false);
   });
 });
 

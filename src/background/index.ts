@@ -1386,12 +1386,19 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const store = yield* SettingsStore;
           const { removeWorkspace } = patch;
-          // First, so that a workspace never goes while what was chosen in it stays behind.
-          if (removeWorkspace !== undefined) {
-            yield* (yield* SessionSync).forgetWorkspace(removeWorkspace);
-          }
           yield* store.patchSessionSync(patch);
-          return { ok: true as const };
+          if (removeWorkspace === undefined) return { ok: true as const };
+          // Only now: a change that was refused or not saved must take nothing away.
+          return yield* (yield* SessionSync).forgetWorkspace(removeWorkspace).pipe(
+            Effect.as({ ok: true as const }),
+            Effect.catch(() =>
+              Effect.succeed({
+                ok: false as const,
+                error:
+                  "The workspace is forgotten, but the sites chosen in it are still stored. Add it and forget it again.",
+              }),
+            ),
+          );
         }).pipe(
           Effect.catch((error) =>
             Effect.succeed({
