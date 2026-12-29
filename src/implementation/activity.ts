@@ -108,14 +108,18 @@ export function buildActiveUse(
 const KEY_NOT_KEPT = "Key not retained";
 const TEXT_NOT_KEPT = "Text not retained";
 
+const WHITE_SPACE: Readonly<Record<string, string>> = { "\t": "Tab", "\n": "Enter", "\r": "Enter" };
+
 /** A lone character may be part of a password, so only combinations and named keys are kept. */
 function keyDetail(keys: readonly unknown[]): string {
   const parsed = parseHotkey(keys.map(String));
   if (!parsed.ok) return KEY_NOT_KEPT;
   const { key, modifiers } = parsed.value;
-  const typesText = key.length < 3 && !modifiers.some((name) => name !== "Shift");
-  // By its name, because a space at the end would be trimmed away.
-  return typesText ? KEY_NOT_KEPT : clean([...modifiers, key === " " ? "Space" : key].join("+"));
+  // By its name, because white space at the end would be trimmed away.
+  const name = /^\s$/.test(key) ? (WHITE_SPACE[key] ?? "Space") : key;
+  const typesText =
+    (key.length < 3 || name === "Space") && !modifiers.some((modifier) => modifier !== "Shift");
+  return typesText ? KEY_NOT_KEPT : clean([...modifiers, name].join("+"));
 }
 
 const TAGS = new Set(

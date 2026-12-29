@@ -177,6 +177,38 @@ describe("activity", () => {
     expect(entryOf("press", args).detail).toBe(detail);
   });
 
+  test.each([
+    [["Space"], "Key not retained"],
+    [[" "], "Key not retained"],
+    [["\u00a0"], "Key not retained"],
+    [["\t"], "Key not retained"],
+    [["Shift", "Space"], "Key not retained"],
+    [["Shift", " "], "Key not retained"],
+    [["Control", "Space"], "Control+Space"],
+    [["Control", " "], "Control+Space"],
+    [["Alt", " "], "Alt+Space"],
+    [["Meta", "Space"], "Meta+Space"],
+    [["Control", "Shift", " "], "Control+Shift+Space"],
+    [["Control", "\u00a0"], "Control+Space"],
+    [["Control", "\t"], "Control+Tab"],
+    [["Control", "\n"], "Control+Enter"],
+  ])("the keys %j are kept as %j, however they were pressed and read again", (keys, detail) => {
+    const pressed = entryOf("press", { key: keys.at(-1), modifiers: keys.slice(0, -1) });
+    const combined = entryOf("hotkey", { keys });
+    for (const entry of [pressed, combined]) {
+      expect(entry.detail).toBe(detail);
+      expect(modernizeActivity([entry]).changed).toBe(false);
+      // As earlier builds stored it, with their mark and without.
+      for (const scrubbed of [{}, { scrubbed: true }]) {
+        const { scrubbed: _mark, ...rest } = entry;
+        const old = { ...rest, detail: keys.join("+"), ...scrubbed };
+        const { entries } = modernizeActivity([old]);
+        expect(entries[0]?.detail).toBe(detail);
+        expect(modernizeActivity(entries).changed).toBe(false);
+      }
+    }
+  });
+
   test("keeps no text that an agent looked or waited for", () => {
     for (const tool of ["find", "wait"]) {
       const entry = entryOf(tool, { text: "Your code is 493817" });
