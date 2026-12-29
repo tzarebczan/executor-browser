@@ -11,6 +11,7 @@ import {
   type SessionBundle,
   type SyncBinding,
   type SyncDiscovery,
+  type RemovalOutcome,
   type SyncErrorCode,
   type SyncReceipt,
   type SyncReceipts,
@@ -282,7 +283,7 @@ export class SessionSync extends Context.Service<
     readonly removeSynced: (
       binding: SyncBinding,
       site: Pick<SyncedSite, "id" | "origin">,
-    ) => Effect.Effect<void, SessionSyncError>;
+    ) => Effect.Effect<RemovalOutcome, SessionSyncError>;
     /** Takes every site of this one workspace out of Tank, and says how many there were. */
     readonly clearSynced: (binding: SyncBinding) => Effect.Effect<number, SessionSyncError>;
     /** The sites last sent in the workspace in use, as far as they may still be synced. */
@@ -1055,9 +1056,18 @@ export const SessionSyncLive = Layer.effect(
         const { workspaceId } = settings.sessionSync;
         const tank = yield* tankOf(settings);
         // An id says nothing about its workspace, and only this one may be touched.
-        const { bundles } = yield* tank.list({ workspaceId });
+        const look = tank.list({ workspaceId }).pipe(
+          Effect.map(({ bundles }): RemovalOutcome | "here" => {
+            const same = bundles.filter((bundle) => bundle.origin === origin);
+            if (same.length === 0) return "absent";
+            return same.some((bundle) => bundle.id === id) ? "here" : "replaced";
+          }),
+        );
+        const found = yield* look;
         // The list took a while, and the user may have switched meanwhile.
         yield* manageableFor(binding);
+        // The user has not seen that one, so it stays, and so does the choice of the site.
+        if (found === "replaced") return found;
         yield* stored(
           choiceIn(settings).pipe(
             Effect.flatMap((origins) =>
@@ -1068,17 +1078,18 @@ export const SessionSyncLive = Layer.effect(
             ),
           ),
         );
-        if (!bundles.some((bundle) => bundle.id === id && bundle.origin === origin)) return;
-        yield* tank
-          .remove(id)
-          .pipe(
-            Effect.catch((error) =>
-              error.code === "not_found" ? Effect.void : Effect.fail(error),
-            ),
-          );
+        if (found === "absent") return found;
+        const removed = yield* tank.remove(id).pipe(
+          Effect.as(true),
+          Effect.catch((error) =>
+            error.code === "not_found" ? Effect.succeed(false) : Effect.fail(error),
+          ),
+        );
+        if (!removed) return (yield* look) === "absent" ? "absent" : "replaced";
         yield* settingsStore
           .pushActivity({ kind: "sync", message: "Removed 1 synced site from Tank" })
           .pipe(Effect.ignore);
+        return "removed";
       });
 
     const clearSynced = (binding: SyncBinding) =>

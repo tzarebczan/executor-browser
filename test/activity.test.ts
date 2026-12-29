@@ -156,4 +156,119 @@ describe("activity", () => {
     expect(entry.actor).toBe("Grok");
     expect(JSON.stringify(entry)).not.toContain("private-image");
   });
+
+  const entryOf = (
+    tool: string,
+    args: Record<string, unknown>,
+    result: Record<string, unknown> = { ok: true },
+  ) => browserActivityEntry({ id: "job", tool, args }, result, 1, 2);
+
+  test.each([
+    [{ key: "Enter" }, "Enter"],
+    [{ key: "k", modifiers: ["Control"] }, "Control+k"],
+    [{ key: "h" }, "Key not retained"],
+    [{ key: "H", modifiers: ["Shift"] }, "Key not retained"],
+    [{ key: "hunter2" }, "Key not retained"],
+    [{ key: "7", selector: "#pin" }, "Key not retained"],
+  ])("press %j is kept as %j", (args, detail) => {
+    expect(entryOf("press", args).detail).toBe(detail);
+  });
+
+  test("keeps no text that an agent looked or waited for", () => {
+    for (const tool of ["find", "wait"]) {
+      const entry = entryOf(tool, { text: "Your code is 493817" });
+      expect(entry.detail).toBe("Text not retained");
+      expect(JSON.stringify(entry)).not.toContain("493817");
+    }
+    const act = entryOf("act", { action: { kind: "waitFor", text: "code 493817" } });
+    expect(JSON.stringify(act)).not.toContain("493817");
+    expect(entryOf("find", { selector: "#code" }).detail).toBe("Selector #code");
+    expect(entryOf("wait", { url: "https://a.test/reset/tok_1" }).detail).toBe("Site a.test");
+  });
+
+  test.each([
+    ['input[value="493817"]', "input[value]"],
+    ["input[value=493817] > b", "input[value] > b"],
+    ["text=493817", "text=…"],
+    ['a:has-text("493817")', "a:has-text(…)"],
+    ["a:has-text(493817)", "a:has-text(…)"],
+    ['input[value="4938', "input[value]"],
+    ["#pay .total > button:nth-child(2)", "#pay .total > button:nth-child(2)"],
+  ])("the selector %j is kept as %j", (selector, kept) => {
+    expect(entryOf("click", { selector }).detail).toBe(`Selector ${kept}`);
+    expect(entryOf("hover", { selector }).detail).toBe(`Selector ${kept}`);
+    expect(entryOf("type", { selector, text: "x" }).detail).toBe(`Field ${kept}`);
+  });
+
+  test("an error is kept as a fixed sentence, never in the words of a page", () => {
+    const thrown = "Error: token tok_1 at https://a.test/reset/tok_2";
+    for (const [result, kept] of [
+      [{ ok: false, error: thrown }, "The action failed."],
+      [{ ok: false, error: thrown, code: "tok_3" }, "The action failed."],
+      [{ ok: false, error: thrown, code: "toString" }, "The action failed."],
+      [{ ok: false, error: thrown, code: "TIMEOUT" }, "It took too long."],
+      [{ ok: false, error: thrown, code: "USER_PAUSED" }, "You took over."],
+    ] as const) {
+      const entry = entryOf("evaluate", { expression: "f()" }, result);
+      expect(entry.error).toBe(kept);
+      expect(JSON.stringify(entry)).not.toContain("tok_");
+    }
+    expect(entryOf("click", {}).error).toBe("");
+  });
+
+  test("cleans what earlier versions kept, once", () => {
+    const old = (summary: string, detail: string, error = "") => ({
+      id: "old",
+      t: 1,
+      kind: "browser-use",
+      message: `Claude: ${summary}`,
+      summary,
+      detail,
+      error,
+    });
+    const { entries, changed } = modernizeActivity([
+      old("Used press on a page", "h"),
+      old("Used press on a page", "Enter"),
+      old("Used press on a page", "#pin-4938"),
+      old("Found page elements", "Your code is 493817"),
+      old("Waited for page state", "https://a.test/reset/tok_1"),
+      old("Clicked a page element", 'Selector input[value="493817"]'),
+      old("Used hover on a page", 'a[href="/reset/tok_1"]'),
+      old("Evaluated page JavaScript", "", "Uncaught Error: token tok_1"),
+      old("Evaluated page JavaScript", "", 'Unknown key "hunter2"'),
+    ]);
+    expect(changed).toBe(true);
+    expect(entries.map(({ detail, error }) => [detail, error])).toEqual([
+      ["Key not retained", ""],
+      ["Enter", ""],
+      ["Key not retained", ""],
+      ["Text not retained", ""],
+      ["Text not retained", ""],
+      ["Selector input[value]", ""],
+      ["Selector a[href]", ""],
+      ["", "The action failed."],
+      ["", "The action failed."],
+    ]);
+    expect(modernizeActivity(entries)).toEqual({ entries, changed: false });
+  });
+
+  test("what is written now is not changed when it is read again", () => {
+    const failed = { ok: false, code: "TIMEOUT", error: "x" };
+    const entries = [
+      entryOf("press", { key: "+", modifiers: ["Control"] }),
+      entryOf("press", { key: "a" }),
+      entryOf("hotkey", { keys: ["Control", "Shift", "k"] }),
+      entryOf("find", { selector: "#a > b" }),
+      entryOf("find", { text: "x" }),
+      entryOf("wait", { url: "https://a.test/x" }, failed),
+      entryOf("wait", {}),
+      entryOf("scroll", { deltaY: 3 }),
+      entryOf("dblclick", { selector: "[data-id='3']" }),
+      entryOf("click", { selector: "text=1" }),
+      entryOf("type", { selector: "#q", text: "x" }),
+      entryOf("type", { text: "x" }),
+    ];
+    expect(entries[0]?.detail).toBe("Control++");
+    expect(modernizeActivity(entries).entries).toBe(entries);
+  });
 });

@@ -258,6 +258,9 @@ export interface SyncedSites extends SyncBinding {
   readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 
+/** "replaced": the site was synced again meanwhile, under a new id, and is still in Tank. */
+export type RemovalOutcome = "removed" | "absent" | "replaced";
+
 export const SyncErrorCode = Schema.Literals([
   "paused",
   "excluded",

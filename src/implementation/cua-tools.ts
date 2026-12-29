@@ -358,29 +358,35 @@ export function coversEveryFrame<T extends FrameReport>(
 }
 
 export function screenshotRefusal(input: {
+  /** A PDF shows the same page. */
+  readonly as?: "screenshot" | "pdf";
   readonly frames: readonly (FrameFacts | null)[] | null;
   readonly excluded: boolean;
   /** The user's own setting. It covers neither a protected server nor a frame nobody could check. */
   readonly allowSensitive: boolean;
 }): string | null {
   const { frames, excluded, allowSensitive } = input;
+  const [off, none] =
+    input.as === "pdf"
+      ? ["PDFs are off", "no PDF was made"]
+      : ["Screenshots are off", "no screenshot was taken"];
   // A frame that did not answer might be a protected server, so this comes before the setting.
   if (!coversEveryFrame(frames)) {
-    return "Could not check every part of this page, so no screenshot was taken.";
+    return `Could not check every part of this page, so ${none}.`;
   }
   if (frames.some((frame) => frame.blocked)) {
-    return "Screenshots are off: this page shows a protected Tank page.";
+    return `${off}: this page shows a protected Tank page.`;
   }
   if (allowSensitive) return null;
   const allow = "The user can allow this in the side panel.";
   if (excluded) {
-    return `Screenshots are off for this site: it is on the excluded list. ${allow}`;
+    return `${off} for this site: it is on the excluded list. ${allow}`;
   }
   if (frames.some((frame) => frame.excluded)) {
-    return `Screenshots are off: this page shows a site on the excluded list. ${allow}`;
+    return `${off}: this page shows a site on the excluded list. ${allow}`;
   }
   if (frames.some((frame) => frame.password)) {
-    return `Screenshots are off while a password field is in use. ${allow}`;
+    return `${off} while a password field is in use. ${allow}`;
   }
   return null;
 }

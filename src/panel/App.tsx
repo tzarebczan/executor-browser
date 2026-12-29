@@ -97,15 +97,17 @@ function tabsDescription(reach: TabReach, groupedCount: number): string {
     : "Agents can only use the tabs in their group.";
 }
 
-function BreakableUrl({ url }: { readonly url: string }) {
-  const parts = url.split("/");
+/** A long address that may wrap, but only after a separator, never inside a word. */
+function Breakable({ text, after }: { readonly text: string; readonly after: "/" | "." }) {
+  const parts = text.split(after);
   return (
     <>
       {parts.map((part, index) => (
         <Fragment key={`${index}-${part}`}>
           {index > 0 && (
             <>
-              /<wbr />
+              {after}
+              <wbr />
             </>
           )}
           {part}
@@ -361,7 +363,12 @@ export function PanelApp({
       {showSettings && <BrowserSettingsForm atoms={atoms} settings={settings} />}
 
       {live && channel && settings && (
-        <AgentControl atoms={atoms} channel={channel} paused={settings.agentsPaused} />
+        <AgentControl
+          atoms={atoms}
+          channel={channel}
+          paused={settings.agentsPaused}
+          problem={status?.pauseProblem}
+        />
       )}
 
       <section aria-label="Connection status" className="flex flex-col gap-2">
@@ -758,7 +765,7 @@ export function PanelApp({
                     <dt className="text-[11px] text-muted-foreground">Endpoint</dt>
                     <dd className="font-mono text-[11px] leading-relaxed text-foreground">
                       <code>
-                        <BreakableUrl url={mcpEndpoint || BRIDGE_MCP_PATH} />
+                        <Breakable text={mcpEndpoint || BRIDGE_MCP_PATH} after="/" />
                       </code>
                     </dd>
                   </div>
@@ -768,10 +775,12 @@ export function PanelApp({
                       <code>{connection}</code>
                     </dd>
                   </div>
-                  <div className="flex items-baseline justify-between gap-3">
-                    <dt className="shrink-0 text-[11px] text-muted-foreground">Shown as</dt>
-                    <dd className="text-right font-mono text-[11px] break-all text-foreground">
-                      <code>{displayAddress}</code>
+                  <div className="flex flex-col gap-0.5">
+                    <dt className="text-[11px] text-muted-foreground">Shown as</dt>
+                    <dd className="font-mono text-[11px] leading-relaxed text-foreground">
+                      <code>
+                        <Breakable text={displayAddress} after="." />
+                      </code>
                     </dd>
                   </div>
                 </dl>

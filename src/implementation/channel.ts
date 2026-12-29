@@ -1134,7 +1134,11 @@ export const BrowserChannelLive = Layer.effect(
         if (held && "paused" in result) result = { ...result, paused: true };
         const delivery = yield* postResult(boundOrigin, boundCredentialGen, sessionId, id, result);
         if (!delivery.ok) {
-          result = { ok: false, error: `Could not return result: ${delivery.error}` };
+          result = {
+            ok: false,
+            code: "RESULT_NOT_RETURNED",
+            error: `Could not return result: ${delivery.error}`,
+          };
         }
 
         if (normalizeToolName(tool) === "session.stop" && result.ok === true) {

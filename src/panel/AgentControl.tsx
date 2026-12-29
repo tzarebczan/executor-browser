@@ -1,8 +1,8 @@
-import { useAtom } from "@effect/atom-react";
+import { useAtom, useAtomValue } from "@effect/atom-react";
 import { PauseIcon, PlayIcon, TouchInteraction01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { Exit } from "effect";
-import { AsyncResult } from "effect/reactivity";
+import { Exit, Option } from "effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect, useState } from "react";
 import type { ChannelStatus } from "../contracts/protocol.ts";
 import { Button } from "../ui/components/button.tsx";
@@ -33,12 +33,18 @@ export function AgentControl({
   atoms,
   channel,
   paused,
+  problem,
 }: {
   readonly atoms: ExtensionAtoms;
   readonly channel: Pick<ChannelStatus, "activeUse" | "lastUse">;
   readonly paused: boolean;
+  /** Why the last change does not hold as it should, wherever it was made. */
+  readonly problem?: string | undefined;
 }) {
   const [result, setPaused] = useAtom(atoms.setAgentsPausedAtom);
+  const shortcut = Option.getOrNull(AsyncResult.value(useAtomValue(atoms.shortcutAtom)));
+  // The answer to a press here is old once things changed. From then on `problem` tells.
+  useEffect(() => setPaused(Atom.Reset), [paused, setPaused]);
   const work = useAgentWork(channel);
   const waiting = AsyncResult.isWaiting(result);
   const state = paused ? "paused" : work ? "active" : "idle";
@@ -85,7 +91,7 @@ export function AgentControl({
           size="sm"
           variant={state === "idle" ? "outline" : "default"}
           loading={waiting}
-          title="Alt+Shift+P"
+          title={shortcut || undefined}
           onClick={() => setPaused(paused ? { paused: false } : { paused: true, showTab: !!work })}
         >
           <HugeiconsIcon
@@ -97,9 +103,9 @@ export function AgentControl({
           {paused ? "Let agents continue" : work ? "Take over" : "Pause"}
         </Button>
       </div>
-      {AsyncResult.isFailure(result) && (
+      {(AsyncResult.isFailure(result) || problem) && (
         <p role="alert" className="text-xs text-destructive">
-          {failureText(Exit.failCause(result.cause))}
+          {AsyncResult.isFailure(result) ? failureText(Exit.failCause(result.cause)) : problem}
         </p>
       )}
     </section>

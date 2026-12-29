@@ -6,6 +6,9 @@ import { redactText, redactUrl } from "./redact.ts";
 const MAX_EVENTS = 500;
 const DRAG_STEPS = 12;
 const RELEASE_TIMEOUT_MS = 250;
+const TERMINATE_TIMEOUT_MS = 250;
+/** How long a script may keep the page busy without a pause. It outlives a take over, see `letGo`. */
+const EVALUATE_LIMIT_MS = 40_000;
 const BUTTON_BITS = { left: 1, right: 2, middle: 4 } as const;
 const MAX_EVAL_STRING_CHARS = 512_000;
 const VALID_CONSOLE_LEVELS = new Set([
@@ -200,13 +203,37 @@ export const CdpToolsLive = Layer.effect(
       dialogByTab.delete(tabId);
     };
 
+    /** Tabs that are being let go of. A new hold on one has to wait for that. */
+    const lettingGo = new Map<number, Promise<void>>();
+
+    /**
+     * Asks Chrome to end what the page runs right now, then detaches either way. Chrome may refuse:
+     * current versions allow it to DevTools only, not to extensions. Then a script that never
+     * pauses goes on until the time limit of its `Runtime.evaluate`, which holds after the detach
+     * too. Timers and promises it left behind end only with a reload of the tab.
+     */
+    const letGo = (tabId: number): Promise<void> => {
+      if (typeof chrome === "undefined" || !chrome.debugger?.detach) return Promise.resolve();
+      const done = (async () => {
+        await settleWithin(
+          (async () => sendCdp(tabId, "Runtime.terminateExecution"))(),
+          TERMINATE_TIMEOUT_MS,
+        );
+        await chrome.debugger.detach({ tabId });
+      })()
+        .catch(noop)
+        .finally(() => {
+          if (lettingGo.get(tabId) === done) lettingGo.delete(tabId);
+        });
+      lettingGo.set(tabId, done);
+      return done;
+    };
+
     const detachNow = (tabId: number): void => {
       const wasAttached = attachedTabs.delete(tabId);
       dialogWaiters.delete(tabId);
       clearBuffers(tabId);
-      if (wasAttached && typeof chrome !== "undefined" && chrome.debugger?.detach) {
-        chrome.debugger.detach({ tabId }).catch(() => {});
-      }
+      if (wasAttached) void letGo(tabId);
     };
 
     if (typeof chrome !== "undefined" && chrome.debugger) {
@@ -397,6 +424,7 @@ export const CdpToolsLive = Layer.effect(
       const globalBefore = globalDetachEpoch;
       const tabBefore = tabDetachEpoch.get(tabId) ?? 0;
       clearBuffers(tabId);
+      await lettingGo.get(tabId);
       await chrome.debugger.attach({ tabId }, "1.3");
       if (globalDetachEpoch !== globalBefore || (tabDetachEpoch.get(tabId) ?? 0) !== tabBefore) {
         await chrome.debugger.detach({ tabId }).catch(() => {});
@@ -557,7 +585,7 @@ export const CdpToolsLive = Layer.effect(
             returnByValue: true,
             userGesture: true,
             replMode,
-            timeout: 40_000,
+            timeout: EVALUATE_LIMIT_MS,
           }).then(
             (raw) => ({ kind: "result" as const, payload: raw as EvalPayload }),
             (err) => ({
@@ -801,11 +829,7 @@ export const CdpToolsLive = Layer.effect(
         const wasAttached = attachedTabs.delete(tabId);
         dialogWaiters.delete(tabId);
         clearBuffers(tabId);
-        if (!wasAttached || typeof chrome === "undefined" || !chrome.debugger?.detach) return;
-        yield* Effect.tryPromise({
-          try: () => chrome.debugger.detach({ tabId }),
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
+        if (wasAttached) yield* Effect.promise(() => letGo(tabId));
       });
 
     const detachAll = Effect.gen(function* () {
@@ -816,13 +840,7 @@ export const CdpToolsLive = Layer.effect(
       consoleByTab.clear();
       networkByTab.clear();
       dialogByTab.clear();
-      if (typeof chrome === "undefined" || !chrome.debugger?.detach) return;
-      for (const tabId of tabIds) {
-        yield* Effect.tryPromise({
-          try: () => chrome.debugger.detach({ tabId }),
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
-      }
+      yield* Effect.promise(() => Promise.all(tabIds.map(letGo)));
     });
 
     const raceDialogPromise = async <T>(

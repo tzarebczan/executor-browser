@@ -22,6 +22,7 @@ import {
   applySessionSyncPatch,
   meetsHardwarePolicy,
   normalizeSessionSyncPolicy,
+  patchProblem,
   syncBinding,
 } from "../src/implementation/session-policy.ts";
 import {
@@ -1721,6 +1722,71 @@ describe("what Tank has", () => {
     await run((sync) => sync.removeSynced(binding(), github));
     expect(world.tank.records().map(({ origin }) => origin)).toEqual(["https://news.example"]);
     expect(await chosen()).toEqual(["https://news.example"]);
+  });
+
+  test("says whether a site was removed, was gone already, or was synced anew meanwhile", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    const github = sites.find(({ host }) => host === "github.com")!;
+    const news = sites.find(({ host }) => host === "news.example")!;
+    const remove = (site: typeof github) => run((sync) => sync.removeSynced(binding(), site));
+
+    // Another browser removed the site and synced it again: same site, another id.
+    world.tank.drop(github.id);
+    await run((sync) => push(sync, ["https://github.com"]));
+    world.requests = [];
+    expect(await remove(github)).toBe("replaced");
+    expect(written()).toEqual([]);
+    expect(world.tank.records()).toHaveLength(2);
+    expect(await chosen()).toContain("https://github.com");
+
+    world.tank.drop(news.id);
+    expect(await remove(news)).toBe("absent");
+    expect(await chosen()).not.toContain("https://news.example");
+
+    const fresh = (await run(list)).sites.find(({ host }) => host === "github.com")!;
+    expect(fresh.id).not.toBe(github.id);
+    expect(await remove(fresh)).toBe("removed");
+    expect(world.tank.records()).toEqual([]);
+  });
+
+  test("a site that is replaced between the look and the removal is not called removed", async () => {
+    for (const anew of [true, false]) {
+      await run((sync) => push(sync, ["https://github.com"]));
+      const [kept] = world.tank.sealed();
+      const github = (await run(list)).sites[0]!;
+      const { handle } = world.tank;
+      let once = true;
+      world.tank.handle = (request) => {
+        if (request.method === "DELETE" && once) {
+          once = false;
+          if (anew) world.tank.keep([kept!]);
+          else world.tank.drop(github.id);
+        }
+        return handle.call(world.tank, request);
+      };
+      expect(await run((sync) => sync.removeSynced(binding(), github))).toBe(
+        anew ? "replaced" : "absent",
+      );
+      world.tank.handle = handle;
+      expect(world.tank.records()).toHaveLength(anew ? 1 : 0);
+      world.tank.keep([]);
+    }
+  });
+
+  test("a workspace beyond the limit is refused in words, and one that is known is not", () => {
+    const names = Array.from({ length: 31 }, (_, index) => `w${index}`);
+    const full = names.reduce(
+      (policy, id) => applySessionSyncPatch(policy, { addWorkspace: id }),
+      normalizeSessionSyncPolicy(undefined),
+    );
+    expect(full.workspaces).toHaveLength(32);
+    expect(patchProblem(full, { addWorkspace: "one-more", workspaceId: "one-more" })).toMatch(
+      /32 workspaces/,
+    );
+    expect(patchProblem(full, { addWorkspace: "w3", workspaceId: "w3" })).toBeNull();
+    expect(patchProblem(full, { addWorkspace: "new", removeWorkspace: "w3" })).toBeNull();
+    expect(patchProblem(full, { enabled: false })).toBeNull();
   });
 
   test("a button pressed for an earlier workspace or server takes nothing away", async () => {

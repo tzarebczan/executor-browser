@@ -20,6 +20,7 @@ import {
   SessionSyncPatch,
   SyncBinding,
   SyncReceipts,
+  type RemovalOutcome,
   type SyncDiscovery,
   type SyncErrorCode,
   type SyncReceipt,
@@ -53,6 +54,8 @@ export const ExtensionStatus = Schema.Struct({
   /** What "Sync now" would send again in the workspace in use. */
   chosenSites: Schema.optionalKey(Schema.Array(Schema.String)),
   manifestVersion: Schema.String,
+  /** Why the last change of the pause does not hold as it should. */
+  pauseProblem: Schema.optionalKey(Schema.String),
 });
 export type ExtensionStatus = typeof ExtensionStatus.Type;
 
@@ -176,7 +179,7 @@ export interface RuntimeResponses {
   readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ListSynced: OrRefused<SyncedSites>;
-  readonly RemoveSynced: OrRefused<unknown>;
+  readonly RemoveSynced: OrRefused<{ readonly outcome: RemovalOutcome }>;
   readonly ClearSynced: OrRefused<{ readonly count: number }>;
   readonly SetAgentsPaused: OrRefused<unknown>;
   readonly GetSyncKey: OrRefused<{ readonly syncKey: string }>;

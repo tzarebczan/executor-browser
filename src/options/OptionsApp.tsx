@@ -9,6 +9,8 @@ import { Button } from "../ui/components/button.tsx";
 export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
   useAtomMount(atoms.subscribeStorageAtom);
   const status = Option.getOrUndefined(AsyncResult.value(useAtomValue(atoms.statusAtom)));
+  // Undefined until Chrome has answered.
+  const shortcut = Option.getOrUndefined(AsyncResult.value(useAtomValue(atoms.shortcutAtom)));
   const openSidePanel = useAtomSet(atoms.openSidePanelAtom);
 
   return (
@@ -26,13 +28,19 @@ export function OptionsApp({ atoms }: { readonly atoms: ExtensionAtoms }) {
       >
         <h2 className="flex items-center justify-between gap-2 font-medium">
           Pause agents from any tab
-          <kbd className="rounded-sm border border-input bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-            Alt+Shift+P
-          </kbd>
+          {shortcut && (
+            <kbd className="rounded-sm border border-input bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+              {shortcut}
+            </kbd>
+          )}
         </h2>
         <p className="text-muted-foreground">
-          Press it again to let them continue. You can change it at{" "}
-          <span className="font-mono text-[11px]  whitespace-nowrap">
+          {shortcut
+            ? "Press it again to let them continue. You can change it at"
+            : shortcut === ""
+              ? "No shortcut is set. Set one at"
+              : "You can set the shortcut at"}{" "}
+          <span className="font-mono text-[11px] whitespace-nowrap">
             chrome://extensions/shortcuts
           </span>
           .

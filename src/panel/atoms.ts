@@ -224,8 +224,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     (input: SyncBinding & { readonly id: string; readonly origin: string }, get) =>
       Effect.gen(function* () {
         const client = yield* ExtensionClient;
-        yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
+        const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
         get.refresh(statusAtom);
+        return outcome;
       }),
   );
 
@@ -243,8 +244,8 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
       Effect.gen(function* () {
         const client = yield* ExtensionClient;
         yield* accepted(yield* client.call({ _tag: "SetAgentsPaused", ...input }));
-        get.refresh(statusAtom);
-      }),
+        // Also after a failure: a pause that could not be saved holds all the same.
+      }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const getSyncKeyAtom = runtime.fn(() =>
@@ -269,11 +270,20 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
+  const shortcutAtom = runtime.atom(
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      return yield* client.readShortcut();
+    }),
+  );
+
   const subscribeStorageAtom = runtime.atom((get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
       const unsubscribe = client.onStorageChange(() => {
         get.refresh(statusAtom);
+        // Also runs when the user comes back, such as from Chrome's page for shortcuts.
+        get.refresh(shortcutAtom);
       });
       get.addFinalizer(unsubscribe);
       return true;
@@ -308,6 +318,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     getSyncKeyAtom,
     setSyncKeyAtom,
     openSidePanelAtom,
+    shortcutAtom,
     subscribeStorageAtom,
   };
 }

@@ -43,7 +43,6 @@ import { isExcludedUrl } from "./session-policy.ts";
 import { readSyncReceipts, receiptOf } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
 
-/** What earlier versions called the group. */
 const SNAPSHOT_HANDLE_MAX = 24;
 const NAV_COMMIT_MS = 400;
 const NAV_SETTLE_MS = 15_000;
@@ -1546,10 +1545,11 @@ export const BrowserToolsLive = Layer.effect(
       });
 
     /** Why a picture of this tab must not be given to an agent. Null: it may. */
-    const screenshotBlock = (tab: chrome.tabs.Tab) =>
+    const screenshotBlock = (tab: chrome.tabs.Tab, as: "screenshot" | "pdf" = "screenshot") =>
       Effect.gen(function* () {
         const settings = yield* settingsStore.getSettings();
         const error = screenshotRefusal({
+          as,
           excluded: [tab.url, tab.pendingUrl].some((url) =>
             isExcludedUrl(url, settings.sessionSync.excludedDomains),
           ),
@@ -2888,8 +2888,8 @@ export const BrowserToolsLive = Layer.effect(
               ? (access.session?.expiresAt ?? null)
               : null,
         };
-        if (tool === "screenshot") {
-          const privacyBlock = yield* screenshotBlock(tab);
+        if (tool === "screenshot" || tool === "pdf") {
+          const privacyBlock = yield* screenshotBlock(tab, tool);
           if (privacyBlock) return privacyBlock;
         }
         const result = yield* cdpTools.runCdpTool(tool, tab.id, args, scope);

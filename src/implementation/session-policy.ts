@@ -127,22 +127,29 @@ const changeDomains = (domains: readonly string[], change: DomainChange): readon
   );
 };
 
+/** Why a change would not be made, in words for the user. */
+export function patchProblem(policy: SessionSyncPolicy, patch: SessionSyncPatch): string | null {
+  const { addWorkspace, removeWorkspace } = patch;
+  if (addWorkspace === undefined) return null;
+  if (!isWorkspaceId(addWorkspace)) return "That is not a workspace ID.";
+  const kept = policy.workspaces.filter(({ id }) => id !== removeWorkspace);
+  return kept.length < MAX_WORKSPACES || kept.some(({ id }) => id === addWorkspace)
+    ? null
+    : `This browser can keep ${MAX_WORKSPACES} workspaces. Forget one of them first.`;
+}
+
 export function applySessionSyncPatch(
   policy: SessionSyncPolicy,
   patch: SessionSyncPatch,
 ): SessionSyncPolicy {
   const { what, allowedDomains, excludedDomains, addWorkspace, removeWorkspace, ...plain } = patch;
+  // One that can't be added must not be picked either, because that would switch sync off.
+  if (patchProblem(policy, patch) !== null) return policy;
   const kept = policy.workspaces.filter(({ id }) => id !== removeWorkspace);
-  const adds =
-    addWorkspace !== undefined &&
-    isWorkspaceId(addWorkspace) &&
-    kept.length < MAX_WORKSPACES &&
-    !kept.some(({ id }) => id === addWorkspace);
-  const workspaces = adds ? [...kept, { id: addWorkspace, allowedDomains: [] }] : kept;
-  // One that could not be added must not be picked either, because that would switch sync off.
-  if (addWorkspace !== undefined && !workspaces.some(({ id }) => id === addWorkspace)) {
-    return policy;
-  }
+  const workspaces =
+    addWorkspace !== undefined && !kept.some(({ id }) => id === addWorkspace)
+      ? [...kept, { id: addWorkspace, allowedDomains: [] }]
+      : kept;
   return normalizeSessionSyncPolicy({
     ...policy,
     ...plain,

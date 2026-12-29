@@ -15,6 +15,7 @@ import {
   meetsHardwarePolicy,
   policyAllows,
   normalizeSessionSyncPolicy,
+  patchProblem,
   sameBinding,
   syncBinding,
 } from "../implementation/session-policy.ts";
@@ -524,6 +525,8 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               return { ok: true as const };
             },
             PatchSessionSync: ({ patch }) => {
+              const problem = patchProblem(state.settings.sessionSync, patch);
+              if (problem) return refuse(problem);
               const sessionSync = applySessionSyncPatch(state.settings.sessionSync, patch);
               state = {
                 ...state,
@@ -629,7 +632,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
             RemoveSynced: ({ id, workspaceId }) => {
               const left = (onTank.get(workspaceId) ?? []).filter((item) => item.id !== id);
               setOnTank(workspaceId, left);
-              return { ok: true as const };
+              return { ok: true as const, outcome: "removed" as const };
             },
             ClearSynced: ({ workspaceId }) => {
               const count = onTank.get(workspaceId)?.length ?? 0;
@@ -661,6 +664,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
     requestCookieAccess: () => Effect.sync(() => preset !== "sync-no-cookies"),
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
+    readShortcut: () => Effect.succeed("Alt+Shift+P"),
     onStorageChange: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);

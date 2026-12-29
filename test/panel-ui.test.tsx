@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { RegistryProvider } from "@effect/atom-react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Effect, Layer, Match } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
@@ -16,6 +16,7 @@ import {
 import {
   applySessionSyncPatch,
   normalizeSessionSyncPolicy,
+  patchProblem,
   syncBinding,
 } from "../src/implementation/session-policy.ts";
 import { createSyncKey } from "../src/implementation/session-seal.ts";
@@ -162,6 +163,20 @@ function makeTestHarness(initial: ExtensionStatus) {
     synced: [] as SyncedSite[],
     otherWorkspaces: [] as Array<{ id: string; count: number }>,
     pauseFails: false,
+    /** What a removal finds in Tank. */
+    removal: "removed" as "removed" | "absent" | "replaced",
+    /** What the browser says about the shortcut: "" for none, null when it can't tell. */
+    shortcut: "Alt+Shift+P" as string | null,
+    /** Another press of the shortcut, or of the button in a second window. */
+    pauseElsewhere: (agentsPaused: boolean, pauseProblem?: string) => {
+      const { pauseProblem: _before, ...rest } = current;
+      current = {
+        ...rest,
+        settings: { ...current.settings, agentsPaused },
+        ...(pauseProblem ? { pauseProblem } : {}),
+      };
+      changed();
+    },
     found: "",
     pushError: "",
     cookieAccess: true,
@@ -293,6 +308,8 @@ function makeTestHarness(initial: ExtensionStatus) {
             },
             PatchSessionSync: ({ patch }) => {
               if (control.saveError) return { ok: false as const, error: control.saveError };
+              const problem = patchProblem(current.settings.sessionSync, patch);
+              if (problem) return { ok: false as const, error: problem };
               const sessionSync = applySessionSyncPatch(current.settings.sessionSync, patch);
               current = { ...current, settings: { ...current.settings, sessionSync } };
               return { ok: true as const };
@@ -346,8 +363,12 @@ function makeTestHarness(initial: ExtensionStatus) {
               otherWorkspaces: control.otherWorkspaces,
             }),
             RemoveSynced: ({ id }) => {
-              control.synced = control.synced.filter((site) => site.id !== id);
-              return { ok: true as const };
+              const { removal } = control;
+              control.synced =
+                removal === "replaced"
+                  ? control.synced.map((site) => (site.id === id ? { ...site, id: "new" } : site))
+                  : control.synced.filter((site) => site.id !== id);
+              return { ok: true as const, outcome: removal };
             },
             ClearSynced: () => {
               const count = control.synced.length;
@@ -355,7 +376,15 @@ function makeTestHarness(initial: ExtensionStatus) {
               return { ok: true as const, count };
             },
             SetAgentsPaused: ({ paused }) => {
-              if (control.pauseFails) return { ok: false as const, error: "Not saved." };
+              if (control.pauseFails) {
+                // As in the background: agents are out all the same, until its worker ends.
+                current = {
+                  ...current,
+                  settings: { ...current.settings, agentsPaused: true },
+                  pauseProblem: "Not saved.",
+                };
+                return { ok: false as const, error: "Not saved." };
+              }
               current = {
                 ...current,
                 settings: { ...current.settings, agentsPaused: paused },
@@ -364,7 +393,10 @@ function makeTestHarness(initial: ExtensionStatus) {
               return { ok: true as const };
             },
             GetSyncKey: () => ({ ok: true as const, syncKey: "tank-sync-1.preview" }),
-            SetSyncKey: () => ({ ok: true as const }),
+            SetSyncKey: () => {
+              control.synced = control.synced.map((site) => ({ ...site, ownKey: !site.ownKey }));
+              return { ok: true as const };
+            },
           }),
         );
         return result as RuntimeResponses[K];
@@ -376,6 +408,7 @@ function makeTestHarness(initial: ExtensionStatus) {
       }),
     openOptionsPage: () => Effect.void,
     openSidePanel: () => Effect.void,
+    readShortcut: () => Effect.sync(() => control.shortcut),
     onStorageChange: (listener) => {
       changed = listener;
       return () => undefined;
@@ -419,7 +452,9 @@ describe("panel UI", () => {
     expect(screen.getByRole("radiogroup", { name: "Developer tools" })).toBeTruthy();
     expect(screen.getByRole("radiogroup", { name: "Tabs" })).toBeTruthy();
     expect(screen.getByText("Connection details")).toBeTruthy();
-    expect(screen.getByText("tools.browser.user.desktop")).toBeTruthy();
+    expect(container.querySelector("#addressRow")?.textContent).toContain(
+      "tools.browser.user.desktop",
+    );
     expect(container.querySelector("#addressRow")?.textContent).toContain(
       "https://executor.example:8445/api/browser-bridge/mcp",
     );
@@ -732,7 +767,7 @@ describe("panel UI", () => {
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
               ListSynced: () => ({ ok: false as const, error: "unused" }),
-              RemoveSynced: () => ({ ok: true as const }),
+              RemoveSynced: () => ({ ok: true as const, outcome: "removed" as const }),
               ClearSynced: () => ({ ok: true as const, count: 0 }),
               SetAgentsPaused: () => ({ ok: true as const }),
               GetSyncKey: () => ({ ok: false as const, error: "unused" }),
@@ -744,6 +779,7 @@ describe("panel UI", () => {
       requestCookieAccess: () => Effect.succeed(true),
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
+      readShortcut: () => Effect.succeed(null),
       onStorageChange: (listener) => {
         listenerBox.current = listener;
         return () => {
@@ -865,7 +901,7 @@ describe("panel UI", () => {
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
               ListSynced: () => ({ ok: false as const, error: "unused" }),
-              RemoveSynced: () => ({ ok: true as const }),
+              RemoveSynced: () => ({ ok: true as const, outcome: "removed" as const }),
               ClearSynced: () => ({ ok: true as const, count: 0 }),
               SetAgentsPaused: () => ({ ok: true as const }),
               GetSyncKey: () => ({ ok: false as const, error: "unused" }),
@@ -877,6 +913,7 @@ describe("panel UI", () => {
       requestCookieAccess: () => Effect.succeed(true),
       openOptionsPage: () => Effect.void,
       openSidePanel: () => Effect.void,
+      readShortcut: () => Effect.succeed(null),
       onStorageChange: (listener) => {
         listenerBox.current = listener;
         return () => {
@@ -1644,13 +1681,185 @@ describe("panel UI", () => {
     expect(asked.map((call) => call.paused)).toEqual([true, false]);
   });
 
-  test("a pause that could not be saved is not shown as one", async () => {
+  test("a pause that could not be saved is shown as one, beside the reason", async () => {
     const { control } = renderPanel(makeStatus());
     control.pauseFails = true;
     await press("Pause");
-    expect((await screen.findByRole("alert")).textContent).toContain("Not saved.");
-    expect(screen.queryByText("You're in control")).toBeNull();
-    expect(isDisabled("Pause")).toBe(false);
+    await screen.findByText("You're in control");
+    expect(screen.queryByText("Agents ready")).toBeNull();
+    const alerts = () => screen.queryAllByRole("alert").map((item) => item.textContent);
+    expect(alerts()).toEqual(["Not saved."]);
+    expect(isDisabled("Let agents continue")).toBe(false);
+
+    // Settled with the shortcut, so the reason is gone too.
+    act(() => control.pauseElsewhere(false));
+    await screen.findByText("Agents ready");
+    await waitFor(() => expect(alerts()).toEqual([]));
+  });
+
+  test("a pause by the shortcut that could not be saved says so in the panel", async () => {
+    const { control } = renderPanel(makeStatus());
+    await screen.findByText("Agents ready");
+    act(() => control.pauseElsewhere(true, "Chrome could not save it."));
+    expect((await screen.findByRole("alert")).textContent).toBe("Chrome could not save it.");
+    expect(screen.getByText("You're in control")).toBeTruthy();
+  });
+
+  test("the shortcut that is shown is the one the browser has", async () => {
+    const first = renderPanel(makeStatus());
+    const pause = () => screen.findByRole("button", { name: "Pause" });
+    await waitFor(async () => expect((await pause()).title).toBe("Alt+Shift+P"));
+    // Changed on Chrome's own page, and the user comes back.
+    first.control.shortcut = "Ctrl+Shift+1";
+    act(() => first.control.pauseElsewhere(false));
+    await waitFor(async () => expect((await pause()).title).toBe("Ctrl+Shift+1"));
+    cleanup();
+
+    for (const [shortcut, shown, text] of [
+      ["Ctrl+Shift+1", ["Ctrl+Shift+1"], /You can change it at/],
+      ["", [], /No shortcut is set\. Set one at/],
+      [null, [], /You can set the shortcut at/],
+    ] as const) {
+      const harness = makeTestHarness(makeStatus());
+      harness.control.shortcut = shortcut;
+      render(
+        <RegistryProvider>
+          <OptionsApp atoms={harness.atoms} />
+        </RegistryProvider>,
+      );
+      const section = await screen.findByRole("region", { name: "Keyboard shortcut" });
+      await waitFor(() => expect(section.textContent).toMatch(text));
+      expect([...section.querySelectorAll("kbd")].map((key) => key.textContent)).toEqual(shown);
+      expect(section.textContent).not.toContain("Alt+Shift+P");
+      cleanup();
+      const other = renderPanel(makeStatus());
+      other.control.shortcut = shortcut;
+      act(() => other.control.pauseElsewhere(false));
+      await waitFor(async () => expect((await pause()).title).toBe(shortcut ?? ""));
+      cleanup();
+    }
+  });
+
+  const onTank = (patch: Partial<SyncedSite> = {}): SyncedSite => ({
+    id: "bsess_1",
+    origin: "https://github.com",
+    host: "github.com",
+    updatedAt: Date.now(),
+    bytes: 10,
+    from: "Desk",
+    ownKey: true,
+    ...patch,
+  });
+
+  test("clearing names the workspace by its exact id", async () => {
+    const desk = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
+    for (const id of ["work", "Work", desk]) {
+      const base = makeStatus();
+      const sessionSync = applySessionSyncPatch(SESSION_SYNC_DEFAULTS, {
+        addWorkspace: id,
+        workspaceId: id,
+      });
+      const { control } = renderPanel(makeStatus({ settings: { ...base.settings, sessionSync } }));
+      control.synced = [onTank()];
+      await press("Clear synced sessions");
+      const question = await screen.findByRole("group", { name: "Confirm clearing" });
+      expect(question.querySelector("code")?.textContent).toBe(id);
+      cleanup();
+    }
+  });
+
+  test.each([
+    ["absent", "github.com was already gone from Tank.", "status", []],
+    [
+      "replaced",
+      "github.com was synced again meanwhile, so it is still in Tank.",
+      "alert",
+      ["new"],
+    ],
+  ] as const)("a removal that finds the site %s says so", async (removal, text, role, left) => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+    control.synced = [onTank()];
+    control.removal = removal;
+    await press("Refresh");
+    await press("Remove github.com from Tank");
+    const said = await screen.findByText((content) => content.startsWith(text));
+    expect(said.getAttribute("role")).toBe(role);
+    expect(screen.queryByText("Removed github.com from Tank.")).toBeNull();
+    expect(control.synced.map(({ id }) => id)).toEqual(left);
+    // The new list is on screen: the next press is about what is there now.
+    if (removal === "replaced") {
+      control.removal = "removed";
+      expect(screen.queryByRole("button", { name: "Sync now" })).toBeTruthy();
+      await press("Remove github.com from Tank");
+      await screen.findByText("Removed github.com from Tank.");
+      const asked = calls.filter((call) => call._tag === "RemoveSynced");
+      expect(asked.map((call) => call.id)).toEqual(["bsess_1", "new"]);
+    }
+  });
+
+  test("another sync key marks the listed sessions anew, without a refresh", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    const listed = () => calls.filter((call) => call._tag === "ListSynced").length;
+    const useKey = async () => {
+      fireEvent.change(await screen.findByLabelText("Sync key from another browser"), {
+        target: { value: createSyncKey() },
+      });
+      fireEvent.submit(screen.getByLabelText("Sync key from another browser").closest("form")!);
+      await screen.findByText(/This browser now uses that sync key\./);
+    };
+    await useKey();
+    // Nothing was listed yet, so there is nothing to ask Tank for.
+    expect(listed()).toBe(0);
+    control.synced = [onTank()];
+    await press("Refresh");
+    await screen.findByText("github.com");
+    expect(screen.queryByText(/Another sync key/)).toBeNull();
+    await useKey();
+    await screen.findByText(/Another sync key/);
+    expect(listed()).toBe(2);
+  });
+
+  test("a 33rd workspace is refused where it was typed, and by the switch to one", async () => {
+    const base = makeStatus();
+    const sessionSync = Array.from({ length: 31 }, (_, index) => `w${index}`).reduce(
+      (policy, id) => applySessionSyncPatch(policy, { addWorkspace: id }),
+      SESSION_SYNC_DEFAULTS,
+    );
+    const { calls, control, policy } = renderPanel(
+      makeStatus({ settings: { ...base.settings, sessionSync } }),
+    );
+    await screen.findByRole("switch", { name: "Session sync" });
+    fireEvent.change(workspacePicker(), { target: { value: "+" } });
+    const field = screen.getByLabelText("Workspace ID") as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "one-more" } });
+    fireEvent.submit(field.closest("form")!);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/32 workspaces/);
+    expect(field.value).toBe("one-more");
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(calls.some((call) => call._tag === "PatchSessionSync")).toBe(false);
+    fireEvent.change(field, { target: { value: "w3" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.submit(field.closest("form")!);
+    await waitFor(() => expect(policy().workspaceId).toBe("w3"));
+
+    control.otherWorkspaces = [{ id: "elsewhere", count: 2 }];
+    await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+    await press("Refresh");
+    await press("Switch to workspace Elsewhere");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/32 workspaces/);
+    expect(policy().workspaceId).toBe("w3");
+  });
+
+  test("the display address has a line of its own, and breaks only between its parts", async () => {
+    renderPanel(makeStatus());
+    const address = await screen.findByText(
+      (_, element) =>
+        element?.tagName === "CODE" && element.textContent === "tools.browser.user.desktop",
+    );
+    expect(address.querySelectorAll("wbr")).toHaveLength(3);
+    const row = address.closest("div")!;
+    expect(row.className).toContain("flex-col");
+    expect(address.closest("dd")!.className).not.toContain("break-all");
   });
 
   test("Sync now sends the sites of the last time, without another review", async () => {

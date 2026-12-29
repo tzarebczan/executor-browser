@@ -21,6 +21,7 @@ import { normalizeHosts } from "../implementation/access-policy.ts";
 import {
   exclusionsOf,
   isWorkspaceId,
+  patchProblem,
   policyAllows,
   sameBinding,
   syncBinding,
@@ -211,7 +212,9 @@ function DomainList({
         }}
       />
       {domains.length > 0 && (
-        <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+        // A row at the edge fades out, which says that there is more. The space below the last one
+        // keeps it clear of that.
+        <div className="-mb-2 flex max-h-28 scroll-pb-4 flex-wrap gap-1.5 overflow-y-auto mask-[linear-gradient(to_bottom,black_calc(100%-1.25rem),transparent)] pb-4">
           {domains.map((domain) => (
             <span
               key={domain}
@@ -247,7 +250,13 @@ function WorkspacePicker({
   readonly onChange: (patch: SessionSyncPatch) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const problemId = useId();
   const id = draft?.trim() ?? "";
+  const edit = (text: string | null) => {
+    setDraft(text);
+    setProblem(null);
+  };
   const own = SESSION_SYNC_DEFAULTS.workspaces.some((item) => item.id === policy.workspaceId);
   return (
     <div className="flex flex-col gap-2">
@@ -261,7 +270,7 @@ function WorkspacePicker({
           disabled={disabled}
           onChange={(event) =>
             event.target.value === ADD_WORKSPACE
-              ? setDraft("")
+              ? edit("")
               : onChange({ workspaceId: event.target.value })
           }
           className="h-8 max-w-[60%] min-w-0 rounded-md border border-input bg-card px-2 text-xs text-foreground"
@@ -286,7 +295,11 @@ function WorkspacePicker({
           onSubmit={(event) => {
             event.preventDefault();
             if (!isWorkspaceId(id)) return;
-            onChange({ addWorkspace: id, workspaceId: id });
+            const patch = { addWorkspace: id, workspaceId: id };
+            const refusal = patchProblem(policy, patch);
+            setProblem(refusal);
+            if (refusal !== null) return;
+            onChange(patch);
             setDraft(null);
           }}
         >
@@ -297,8 +310,10 @@ function WorkspacePicker({
             autoFocus
             spellCheck={false}
             className="h-8 text-xs"
+            aria-invalid={problem !== null}
+            aria-describedby={problem !== null ? problemId : undefined}
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => edit(event.target.value)}
           />
           <Button
             type="submit"
@@ -308,10 +323,15 @@ function WorkspacePicker({
           >
             Add
           </Button>
-          <Button type="button" variant="ghost" size="sm" onClick={() => setDraft(null)}>
+          <Button type="button" variant="ghost" size="sm" onClick={() => edit(null)}>
             Cancel
           </Button>
         </form>
+      )}
+      {problem !== null && (
+        <p id={problemId} role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
       )}
       {!own && !policy.problem && (
         <button
@@ -588,10 +608,19 @@ export function SessionSyncCard({
     run("remove", async () => {
       const exit = await removeSynced({ ...binding, id: site.id, origin: site.origin });
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
-      setSelected((current) => new Set([...current].filter((origin) => origin !== site.origin)));
-      setTakenAway((gone) => new Set([...gone, site.origin]));
+      const replaced = exit.value === "replaced";
+      if (!replaced) {
+        setSelected((current) => new Set([...current].filter((origin) => origin !== site.origin)));
+        setTakenAway((gone) => new Set([...gone, site.origin]));
+      }
       const answer = await readSynced();
-      return "text" in answer ? answer : { text: `Removed ${site.host} from Tank.`, bad: false };
+      if ("text" in answer) return answer;
+      const text = replaced
+        ? `${site.host} was synced again meanwhile, so it is still in Tank. Press Remove again to take it out.`
+        : exit.value === "absent"
+          ? `${site.host} was already gone from Tank.`
+          : `Removed ${site.host} from Tank.`;
+      return { text, bad: replaced };
     });
 
   const handlePush = (origins: readonly string[]) =>
@@ -634,9 +663,16 @@ export function SessionSyncCard({
     run("key", async () => {
       const exit = await setSyncKey(keyDraft);
       setKeyDraft("");
-      return Exit.isFailure(exit)
-        ? { text: failureText(exit), bad: true }
-        : { text: "This browser now uses that sync key.", bad: false };
+      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      const done = "This browser now uses that sync key.";
+      if (!synced) return { text: done, bad: false };
+      // Which sessions have another key was worked out with the old one.
+      setSynced(null);
+      setConfirmClear(false);
+      const answer = await readSynced();
+      return "text" in answer
+        ? { text: `${done} The synced sessions could not be read again: ${answer.text}`, bad: true }
+        : { text: done, bad: false };
     });
 
   const activeHost = hostOfUrl(activeUrl);
@@ -971,8 +1007,11 @@ export function SessionSyncCard({
           <p className="text-xs">
             Remove{" "}
             {synced.sites.length === 1 ? "the session" : `all ${synced.sites.length} sessions`} from
-            Tank? Only the workspace {workspaceName(policy.workspaceId)} is affected. You stay
-            signed in on your browsers.
+            Tank? Only the workspace{" "}
+            <code className="font-mono text-[11px] font-medium break-all">
+              {policy.workspaceId}
+            </code>{" "}
+            is affected. You stay signed in on your browsers.
           </p>
           <div className="flex gap-2">
             <Button

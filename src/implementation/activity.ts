@@ -4,9 +4,9 @@ import type {
   ActivityTarget,
   CallerClaim,
 } from "../contracts/activity.ts";
+import { TOOL_CODES } from "../contracts/errors.ts";
 import { TOOL_PREFIX_RE, type WireJob } from "../contracts/protocol.ts";
 import { effectiveToolCall, parseHotkey } from "./cua-tools.ts";
-import { redactText } from "./redact.ts";
 
 const MAX_DETAIL_LENGTH = 160;
 
@@ -105,14 +105,49 @@ export function buildActiveUse(
   };
 }
 
+const KEY_NOT_KEPT = "Key not retained";
+const TEXT_NOT_KEPT = "Text not retained";
+
 /** A lone character may be part of a password, so only combinations and named keys are kept. */
-function hotkeyDetail(keys: unknown): string {
-  const parsed = Array.isArray(keys) ? parseHotkey(keys.map(String)) : null;
-  if (!parsed?.ok) return "";
+function keyDetail(keys: readonly unknown[]): string {
+  const parsed = parseHotkey(keys.map(String));
+  if (!parsed.ok) return KEY_NOT_KEPT;
   const { key, modifiers } = parsed.value;
   const typesText = key.length < 3 && !modifiers.some((name) => name !== "Shift");
-  return typesText ? "Key not retained" : clean([...modifiers, key].join("+"));
+  return typesText ? KEY_NOT_KEPT : clean([...modifiers, key].join("+"));
 }
+
+/** Without the values that a selector compares with: they are text of the page, such as a code. */
+const selectorShape = (selector: unknown): string =>
+  String(selector)
+    .replace(/(["'])(?:\\.|(?!\1)[^\\])*\1/gs, "…")
+    .replace(/["'].*$/s, "…")
+    .replace(/\[\s*([^\]=~|^$*\s]+)[^\]]*(?:\]|$)/g, "[$1]")
+    .replace(/(:(?:has-text|text|contains)[\w-]*)\([^)]*(?:\)|$)/gi, "$1(…)")
+    .replace(/=.*$/s, "=…");
+
+const selectorDetail = (selector: unknown, label = "Selector"): string =>
+  clean(`${label} ${selectorShape(selector)}`, 90);
+
+const FAILED = "The action failed.";
+/** What an error says itself may quote the page, a typed key or an address, so it is not kept. */
+const ERROR_TEXT: Readonly<Record<string, string>> = {
+  [TOOL_CODES.advancedDisabled]: "Developer tools are off.",
+  [TOOL_CODES.sessionRequired]: "The access window is not open.",
+  [TOOL_CODES.outsideGroup]: "That tab is not shared with agents.",
+  [TOOL_CODES.hostNotAllowed]: "That site is not allowed.",
+  [TOOL_CODES.noTab]: "There was no tab to work in.",
+  [TOOL_CODES.unsupported]: "This browser does not know that action.",
+  [TOOL_CODES.failed]: FAILED,
+  [TOOL_CODES.timeout]: "It took too long.",
+  [TOOL_CODES.screenshotBlocked]: "That page may not be pictured.",
+  [TOOL_CODES.userPaused]: "You took over.",
+  RESULT_NOT_RETURNED: "The answer did not reach the server.",
+};
+const KNOWN_ERRORS = new Set(Object.values(ERROR_TEXT));
+
+const errorText = (code: unknown): string =>
+  typeof code === "string" && Object.hasOwn(ERROR_TEXT, code) ? ERROR_TEXT[code]! : FAILED;
 
 function operationSummary(
   tool: string,
@@ -160,7 +195,7 @@ function operationSummary(
     }
     case "click": {
       const target = args.selector
-        ? `Selector ${clean(args.selector, 80)}`
+        ? selectorDetail(args.selector)
         : Number.isInteger(args.nodeIndex)
           ? `Snapshot node ${args.nodeIndex}`
           : Number.isFinite(args.x) && Number.isFinite(args.y)
@@ -173,19 +208,23 @@ function operationSummary(
       return {
         summary: args.submit ? "Typed into a page and submitted" : "Typed into a page",
         detail: args.selector
-          ? `Field ${clean(args.selector, 80)}`
+          ? selectorDetail(args.selector, "Field")
           : "Focused field (text not retained)",
       };
     case "dblclick":
     case "hover":
     case "focus":
-    case "press":
     case "select":
     case "check":
     case "scroll":
       return {
         summary: `Used ${tool} on a page`,
-        detail: clean(args.selector || args.key || ""),
+        detail: args.selector ? selectorDetail(args.selector) : "",
+      };
+    case "press":
+      return {
+        summary: "Used press on a page",
+        detail: keyDetail([...(Array.isArray(args.modifiers) ? args.modifiers : []), args.key]),
       };
     case "screenshot":
     case "capture_screenshot":
@@ -197,7 +236,11 @@ function operationSummary(
     case "wait":
       return {
         summary: tool === "find" ? "Found page elements" : "Waited for page state",
-        detail: clean(args.selector || args.text || siteOf(args.url)),
+        detail: args.selector
+          ? selectorDetail(args.selector)
+          : args.text || !siteOf(args.url)
+            ? TEXT_NOT_KEPT
+            : `Site ${siteOf(args.url)}`,
       };
     case "upload": {
       const count = Array.isArray(args.files) ? args.files.length : 0;
@@ -214,7 +257,10 @@ function operationSummary(
         detail: `${args.fromX}, ${args.fromY} to ${args.toX}, ${args.toY}`,
       };
     case "hotkey":
-      return { summary: "Pressed a key combination", detail: hotkeyDetail(args.keys) };
+      return {
+        summary: "Pressed a key combination",
+        detail: keyDetail(Array.isArray(args.keys) ? args.keys : []),
+      };
     case "session.sync.status":
       return { summary: "Checked session sync", detail: "" };
     case "downloads.list": {
@@ -293,15 +339,62 @@ function modernizeText(raw: unknown): unknown {
   return value;
 }
 
+/** "Control++" is Control and "+". */
+const splitKeys = (text: string): readonly string[] => {
+  const cut = text.length > 1 ? text.lastIndexOf("+", text.length - 2) : -1;
+  return cut < 0 ? [text] : [...text.slice(0, cut).split("+"), text.slice(cut + 1)];
+};
+
+/**
+ * Earlier versions kept typed keys, searched text and whole selectors. Null: this kind of entry
+ * never had any.
+ */
+function withoutPageText(summary: unknown, detail: string): string | null {
+  switch (summary) {
+    case "Used press on a page":
+    case "Pressed a key combination":
+      return keyDetail(splitKeys(detail));
+    case "Found page elements":
+    case "Waited for page state":
+      return detail.startsWith("Selector ")
+        ? selectorDetail(detail.slice(9))
+        : /^Site [\w.:[\]-]+$/.test(detail)
+          ? detail
+          : TEXT_NOT_KEPT;
+    case "Clicked a page element":
+      return detail.startsWith("Selector ") ? selectorDetail(detail.slice(9)) : detail;
+    case "Typed into a page":
+    case "Typed into a page and submitted":
+      return detail.startsWith("Field ") ? selectorDetail(detail.slice(6), "Field") : detail;
+    case "Used dblclick on a page":
+    case "Used hover on a page":
+    case "Used focus on a page":
+    case "Used select on a page":
+    case "Used check on a page":
+    case "Used scroll on a page":
+      return selectorDetail(detail.replace(/^Selector /, ""));
+    default:
+      return null;
+  }
+}
+
 export function modernizeActivityEntry<T extends Record<string, unknown>>(entry: T): T {
   let changed = false;
   const next: Record<string, unknown> = { ...entry };
+  const detail =
+    typeof entry.detail === "string" && entry.detail
+      ? withoutPageText(entry.summary, entry.detail)
+      : null;
   for (const field of ["message", "summary", "detail"] as const) {
-    const updated = modernizeText(entry[field]);
+    const updated = field === "detail" && detail !== null ? detail : modernizeText(entry[field]);
     if (updated !== entry[field]) {
       next[field] = updated;
       changed = true;
     }
+  }
+  if (entry.error && !KNOWN_ERRORS.has(String(entry.error))) {
+    next.error = FAILED;
+    changed = true;
   }
   const target = entry.target as Partial<ActivityTarget> | null | undefined;
   if (target && (target.title || /[/]/.test(String(target.url ?? "")))) {
@@ -360,7 +453,7 @@ export function browserActivityEntry(
     detail: operation.detail,
     target: targetFrom(effective.args, result),
     outcome: ok ? "ok" : "error",
-    error: ok ? "" : clean(redactText(result?.error || "Browser tool failed")),
+    error: ok ? "" : errorText(result?.code),
     message: `${actor}: ${operation.summary}`,
   };
 }

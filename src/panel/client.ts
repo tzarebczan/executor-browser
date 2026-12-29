@@ -13,6 +13,8 @@ export class ExtensionClient extends Context.Service<
     readonly requestCookieAccess: () => Effect.Effect<boolean>;
     readonly openOptionsPage: () => Effect.Effect<void>;
     readonly openSidePanel: () => Effect.Effect<void>;
+    /** What the user set, or Chrome gave: "" for none, null when Chrome can't tell. */
+    readonly readShortcut: () => Effect.Effect<string | null>;
     readonly onStorageChange: (listener: () => void) => () => void;
   }
 >()("executor-browser/ExtensionClient") {}
@@ -75,6 +77,14 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
       },
       catch: () => undefined,
     }).pipe(Effect.ignore),
+  readShortcut: () =>
+    Effect.tryPromise({
+      try: async () => {
+        const commands = await chrome.commands.getAll();
+        return commands.find(({ name }) => name === "toggle-agents")?.shortcut ?? null;
+      },
+      catch: () => null,
+    }).pipe(Effect.catch(() => Effect.succeed(null))),
   onStorageChange: (listener) => {
     const cleanups: Array<() => void> = [];
     let tabTimer: ReturnType<typeof setTimeout> | undefined;

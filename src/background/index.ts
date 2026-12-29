@@ -69,6 +69,7 @@ import {
   startDeviceAuthorization,
   type StartedDeviceAuthorization,
 } from "../implementation/oauth.ts";
+import { patchProblem } from "../implementation/session-policy.ts";
 import { SessionSync, SessionSyncLive } from "../implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../implementation/settings-store.ts";
 
@@ -219,6 +220,24 @@ const announceUse = (activeUse: ActiveUse | null) =>
     catch: () => undefined,
   }).pipe(Effect.ignore);
 
+/** For a change that is not in the settings. */
+const announceChange = Effect.tryPromise({
+  try: async () => {
+    await chrome.storage?.session?.set({ [AGENT_USE_KEY]: -Date.now() });
+  },
+  catch: () => undefined,
+}).pipe(Effect.ignore);
+
+/** A setting that can't be read counts as a pause, as it does for the calls themselves. */
+const areAgentsPaused = Effect.gen(function* () {
+  const channel = yield* BrowserChannel;
+  const settingsStore = yield* SettingsStore;
+  return yield* settingsStore.getSettings().pipe(
+    Effect.map((settings) => settings.agentsPaused || channel.agentsHeld()),
+    Effect.catch(() => Effect.succeed(true)),
+  );
+});
+
 const updateOwnedGroup = (active: boolean) =>
   Effect.gen(function* () {
     const settingsStore = yield* SettingsStore;
@@ -251,10 +270,7 @@ const setReadyIndicators = Effect.gen(function* () {
   const settingsStore = yield* SettingsStore;
   const action = yield* ChromeAction;
   const status = yield* channel.getStatus();
-  const agentsPaused = yield* settingsStore.getSettings().pipe(
-    Effect.map((settings) => settings.agentsPaused || channel.agentsHeld()),
-    Effect.catch(() => Effect.succeed(true)),
-  );
+  const agentsPaused = yield* areAgentsPaused;
   const state: Exclude<IconState, "active"> =
     status.mode === "reverse"
       ? agentsPaused
@@ -269,8 +285,9 @@ const setReadyIndicators = Effect.gen(function* () {
           Effect.catch(() => Effect.succeed("off" as const)),
         );
   yield* action.clearBadge();
-  yield* action.paintIcon(state);
-  yield* action.setTitle(RESTING_TITLES[state]);
+  const problem = state === "paused" ? pauseProblem : null;
+  yield* action.paintIcon(problem === null ? state : "error");
+  yield* action.setTitle(problem === null ? RESTING_TITLES[state] : `Tank Browser: ${problem}`);
   yield* updateOwnedGroup(false);
 });
 
@@ -286,6 +303,8 @@ const onUseState = (event: UseStateEvent) =>
     const action = yield* ChromeAction;
     yield* announceUse(event.activeUse ?? null);
     if (event.active) {
+      // Only a question about the status is answered now, and the user is in control.
+      if (yield* areAgentsPaused) return;
       yield* cancelPendingIndicatorReset;
       yield* action.clearBadge();
       yield* action.paintIcon("active");
@@ -857,12 +876,15 @@ const showAgentTab = (activeUse: ActiveUse | null) =>
     }).pipe(Effect.ignore);
   });
 
-/** Stored first, so that a call that arrives meanwhile is refused; then the running one ends. */
+/** So that a slow change can tell whether the user has pressed again meanwhile. */
 let pauseChanges = 0;
+/** Why the last change of the pause does not hold as it should. The toolbar and the panel show it. */
+let pauseProblem: string | null = null;
 
 /**
- * Taking over works at once and also when Chrome can't store it. Letting agents continue does not:
- * then they stay out.
+ * Taking over works at once and also when Chrome can't store it: the running call ends, Tank lets go
+ * of the tabs, and only then does the answer wait for the storage. Letting agents continue does not
+ * work without the storage: then they stay out.
  */
 const setAgentsPaused = (paused: boolean, showTab: boolean) =>
   Effect.gen(function* () {
@@ -874,16 +896,29 @@ const setAgentsPaused = (paused: boolean, showTab: boolean) =>
     if (paused) {
       yield* channel.holdAgents(true);
     }
-    // Before the slow part, so that the settings are written in the order of the presses.
-    const saved = yield* settingsStore.setSettings({ agentsPaused: paused }).pipe(
-      Effect.as(true),
-      Effect.catch(() => Effect.succeed(false)),
+    // Side by side: the debugger goes at once, and the settings are still written in the order of
+    // the presses.
+    const [, saved] = yield* Effect.all(
+      [
+        paused ? tools.detachAll() : Effect.void,
+        settingsStore.setSettings({ agentsPaused: paused }).pipe(
+          Effect.as(true),
+          Effect.catch(() => Effect.succeed(false)),
+        ),
+      ],
+      { concurrency: "unbounded" },
     );
     if (paused) {
-      yield* tools.detachAll();
       yield* tools.clearSnapshots();
       if (showTab) yield* showAgentTab(activeUse);
     }
+    const problem = saved
+      ? null
+      : paused
+        ? "Agents are paused, but Chrome could not save it. The pause lasts only while the extension stays awake. Let agents continue and pause again to save it."
+        : "Chrome could not save that, so agents are still paused. Try again.";
+    // An earlier press that took longer says nothing about how things are now.
+    if (change === pauseChanges) pauseProblem = problem;
     if (saved) {
       // Somebody may have taken over again while this was stored.
       if (!paused && change === pauseChanges) yield* channel.holdAgents(false);
@@ -896,13 +931,9 @@ const setAgentsPaused = (paused: boolean, showTab: boolean) =>
     }
     yield* cancelPendingIndicatorReset;
     yield* setReadyIndicators;
-    if (saved) return { ok: true as const };
-    return {
-      ok: false as const,
-      error: paused
-        ? "Agents are paused, but Chrome could not save it. They may continue once Chrome restarts."
-        : "Chrome could not save that, so agents are still paused. Try again.",
-    };
+    // Nothing in the settings changed, so an open panel would not hear of it.
+    if (problem !== null) yield* announceChange;
+    return problem === null ? { ok: true as const } : { ok: false as const, error: problem };
   });
 
 /** For the activity list. An address or a title can hold a secret; the name of the site can't. */
@@ -974,6 +1005,7 @@ const handleRequest = (request: RuntimeRequest) =>
             receiptsByWorkspace,
             chosenSites,
             manifestVersion: runtime.manifestVersion(),
+            ...(pauseProblem !== null ? { pauseProblem } : {}),
           } satisfies ExtensionStatus;
         }),
       SaveSettings: ({ settings: patch }) =>
@@ -1355,13 +1387,15 @@ const handleRequest = (request: RuntimeRequest) =>
         Effect.gen(function* () {
           const store = yield* SettingsStore;
           const { removeWorkspace } = patch;
+          const problem = patchProblem((yield* store.getSettings()).sessionSync, patch);
+          if (problem !== null) return { ok: false as const, error: problem };
           // First, so that a workspace never goes while what was chosen in it stays behind.
           if (removeWorkspace !== undefined) {
             yield* (yield* SessionSync).forgetWorkspace(removeWorkspace);
           }
           yield* store.patchSessionSync(patch);
+          return { ok: true as const };
         }).pipe(
-          Effect.as({ ok: true as const }),
           Effect.catch(() =>
             Effect.succeed({ ok: false as const, error: "Chrome could not save that setting." }),
           ),
@@ -1376,7 +1410,9 @@ const handleRequest = (request: RuntimeRequest) =>
         ),
       ListSynced: ({ _tag, ...binding }) => answerSync((sync) => sync.listSynced(binding)),
       RemoveSynced: ({ _tag, id, origin, ...binding }) =>
-        answerSync((sync) => sync.removeSynced(binding, { id, origin }).pipe(Effect.as({}))),
+        answerSync((sync) =>
+          sync.removeSynced(binding, { id, origin }).pipe(Effect.map((outcome) => ({ outcome }))),
+        ),
       ClearSynced: ({ _tag, ...binding }) =>
         answerSync((sync) => sync.clearSynced(binding).pipe(Effect.map((count) => ({ count })))),
       SetAgentsPaused: ({ paused, showTab }) => setAgentsPaused(paused, showTab === true),
@@ -1390,7 +1426,10 @@ const handleRequest = (request: RuntimeRequest) =>
 // Sign-ins and the sync key are kept there, and what runs in a page must never read them.
 chrome.storage?.local?.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
 
-/** The same as the button in the panel, for when the panel is closed. */
+/**
+ * The same as the button in the panel, for when the panel is closed. Nobody waits for the answer
+ * here: `setAgentsPaused` puts what went wrong on the toolbar icon, and the panel shows it too.
+ */
 chrome.commands?.onCommand?.addListener((command) => {
   if (command !== "toggle-agents") return;
   appRuntime
