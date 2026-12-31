@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { createHash, createPublicKey } from "node:crypto";
 import { access, readdir, readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,6 +43,60 @@ describe("security and shipped-asset invariants", () => {
     expect(manifest.externally_connectable).toBeUndefined();
     expect(background).not.toMatch(/onMessageExternal/);
     expect(background).not.toMatch(/pairFromWeb/);
+  });
+
+  test("asks for exactly these permissions", async () => {
+    const manifest = JSON.parse(await readFile(join(ROOT, "public/manifest.json"), "utf8")) as {
+      permissions: string[];
+      host_permissions: string[];
+      optional_host_permissions?: string[];
+    };
+    expect(manifest.permissions.toSorted()).toEqual([
+      "alarms",
+      "debugger",
+      "scripting",
+      "sidePanel",
+      "storage",
+      "tabGroups",
+      "tabs",
+    ]);
+    expect(manifest.host_permissions).toEqual(["<all_urls>"]);
+    expect(manifest.optional_host_permissions ?? []).toEqual([]);
+    const readme = await readFile(join(ROOT, "README.md"), "utf8");
+    for (const permission of [...manifest.permissions, "cookies"]) {
+      expect(readme, permission).toContain(`\`${permission}\``);
+    }
+  });
+
+  test("has the same id in every folder", async () => {
+    const { key } = JSON.parse(await readFile(join(ROOT, "public/manifest.json"), "utf8")) as {
+      key: string;
+    };
+    const der = Buffer.from(key, "base64");
+    const format = { type: "spki", format: "der" } as const;
+    expect(
+      createPublicKey({ key: der, ...format })
+        .export(format)
+        .toString("base64"),
+    ).toBe(key);
+    // Chrome takes 16 bytes of the public key's SHA-256 and maps each half byte to a through p.
+    const hash = createHash("sha256").update(der).digest("hex");
+    const id = hash
+      .slice(0, 32)
+      .replace(/./g, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+    expect(id).toBe("mkdddjbiklcnaofhgcbkgeojlgmcigib");
+    expect(await readFile(join(ROOT, "README.md"), "utf8")).toContain(id);
+  });
+
+  test("no tracked text file contains a private key marker", () => {
+    // Ask Git to skip binary files and print only paths, never matched lines.
+    const marker = ["PRIVATE", "KEY"].join(" ");
+    const scan = spawnSync("git", ["grep", "-I", "-l", "-z", "-F", "-e", marker, "--", "."], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
+    expect(scan.error).toBeUndefined();
+    expect(scan.status, scan.stderr || scan.stdout.split("\0").join("\n")).toBe(1);
   });
 
   test("asks for cookies only when the user wants them synced", async () => {
@@ -133,7 +189,7 @@ describe("security and shipped-asset invariants", () => {
   });
 
   test("the mark is the product's, not a look-alike", async () => {
-    // Desk's own icon is kept next to the generator, and the panel draws the same shapes.
+    // The icon source is kept next to the generator, and the panel draws the same shapes.
     const mark = await readFile(join(ROOT, "design/source/tank-mark.svg"), "utf8");
     const brand = await readFile(join(ROOT, "src/ui/components/brand.tsx"), "utf8");
     const generator = await readFile(join(ROOT, "design/make-icons.py"), "utf8");

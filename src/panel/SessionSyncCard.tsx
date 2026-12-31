@@ -45,10 +45,10 @@ const SHARED_ACCESS =
 
 const plural = (count: number) => `${count} site${count === 1 ? "" : "s"}`;
 
-/** Desk gives its workspaces UUIDs, of which the start is enough to tell them apart. */
+/** Show the start of long workspace IDs in the compact label. */
 export const workspaceName = (id: string): string =>
   /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(id)
-    ? `Desk ${id.slice(0, 8)}`
+    ? `Workspace ${id.slice(0, 8)}`
     : /^[a-z]+$/.test(id)
       ? id.charAt(0).toUpperCase() + id.slice(1)
       : id;
@@ -657,7 +657,7 @@ export function SessionSyncCard({
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       try {
         await navigator.clipboard.writeText(exit.value);
-        return { text: "Sync key copied. Paste it in Desk, and nowhere else.", bad: false };
+        return { text: "Sync key copied. Paste it only in a browser you trust.", bad: false };
       } catch {
         return { text: "Could not copy the sync key.", bad: true };
       }
@@ -1147,7 +1147,7 @@ export function SessionSyncCard({
 
           <div className="flex flex-col gap-2 border-t border-border pt-3">
             <p className="text-xs text-muted-foreground">
-              Desk needs your sync key once to open these sessions. Tank never gets it.
+              Only share this key with a browser you trust. It can open your saved sign-ins.
             </p>
             <div className="flex flex-wrap gap-2">
               <Button
@@ -1170,7 +1170,7 @@ export function SessionSyncCard({
               <Input
                 type="password"
                 aria-label="Sync key from another browser"
-                placeholder="Paste a key from Desk"
+                placeholder="Paste a sync key"
                 autoComplete="off"
                 className="h-7 text-xs"
                 disabled={busy}

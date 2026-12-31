@@ -1,31 +1,16 @@
-# Browser drive mode
+# How the browser connects
 
-Executor Browser supports **one** drive architecture: a reverse bridge initiated outbound by the extension to Executor, with zero local companion processes or native messaging hosts.
+The extension initiates one outbound connection. It needs no desktop helper, native messaging host or open port. An agent requests an action through the paired server. The extension checks access, runs the tool and returns its result.
 
-## Reverse bridge
+| Server                    | Connect with                                              | Delivery                                                |
+| ------------------------- | --------------------------------------------------------- | ------------------------------------------------------- |
+| Home with browser pairing | The Home address and the key issued for this extension ID | Long polling                                            |
+| Local Executor            | A local key or sign-in if offered                         | Long polling                                            |
+| Self-hosted Executor      | A key or sign-in if offered                               | Long polling                                            |
+| Executor Cloud            | A key or sign-in                                          | WebSocket when offered, with long polling as a fallback |
 
-|                   |                                                                                                                                                                               |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Client**        | This extension (Chrome MV3 service worker + side panel)                                                                                                                       |
-| **Transport**     | Hibernatable WebSocket push on Executor Cloud (automatic fallback to authenticated HTTPS long-poll on Local, Self-Host, or networks that block WebSockets)                    |
-| **Tools**         | Short names on `POST /api/browser-bridge/mcp`, with optional bare `connection`. The display name is `tools.browser.user.<connection>`. One connection per extension instance. |
-| **Local process** | None                                                                                                                                                                          |
+Use HTTPS except for a local loopback address. The browser opens a session at `POST /api/browser-bridge/session`. With long polling it asks for work at `GET /api/browser-bridge/session/:id/jobs` and posts each answer to `/api/browser-bridge/session/:id/result`. Keep the pairing key out of addresses, screenshots and logs.
 
-```text
-Agent -> Executor browser channel -> pending job
-Extension <- WebSocket push (Cloud) or GET /jobs <-
-Extension -> runBrowserTool -> WS result or POST /result
-```
+Home limits actions according to the permissions the owner chose for the pairing. For example, a pairing can allow reading a tab without allowing a click. Chrome's tab group, site and Developer tools settings can limit access further. Session sync is optional and needs [separate server support](SESSION-SYNC.md).
 
-### Requirements
-
-- Executor v2 on this machine (`http://127.0.0.1:4312`), a self-hosted Executor instance, or Executor Cloud (`https://app.executor.sh`)
-- **Sign in with Executor** (OAuth Device Flow on Cloud/self-host) or an Executor API key
-- No pre-existing tab required: on first connect the extension creates the **Executor** tab group, and agents can open tabs directly with `tabs.open` / `navigate` (or you can add any existing tab from the side panel)
-
-### Not in scope (removed)
-
-- **Native messaging host** (former path C / external binary)
-- **Lab companion** on `:9230` (former Node CDP MCP process)
-
-Those paths required separate local daemons, expanded the local attack surface, and split "connected" from "drive ready." Built-in scoped Developer tools (CDP) inside the extension replaces them cleanly with explicit `Off` / `For a while` / `Always` controls.
+A browser can connect with no shared tabs. Agents with control can open a new tab in the extension's group. The user can add or remove a tab from the side panel.

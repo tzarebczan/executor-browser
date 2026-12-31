@@ -63,7 +63,7 @@ export function regularSyncKey(syncKey: string): string | null {
   }
 }
 
-/** For a key that is entered: another spelling has another fingerprint in Desk, so it is a typo. */
+/** Accept only the canonical spelling of a pasted key. */
 export const isSyncKey = (syncKey: string): boolean => regularSyncKey(syncKey) === syncKey.trim();
 
 const importRoot = (syncKey: string) =>
@@ -73,8 +73,7 @@ const sha256Hex = async (bytes: Bytes) =>
   toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 
 /**
- * SHA-256 of the key's text, as Tank's `keyFingerprint` and exactly as Desk makes it. It can't be
- * turned back. It is made from the bytes, so a pasted space does not change it.
+ * Hash the canonical text for `keyFingerprint`, ignoring whitespace around a pasted key.
  */
 export const syncKeyFingerprint = async (syncKey: string): Promise<string> =>
   sha256Hex(utf8(SYNC_KEY_PREFIX + toBase64Url(rootBytes(syncKey))));

@@ -104,6 +104,7 @@ const input = async (
   more: Partial<TankSessionPut> = {},
 ): Promise<TankSessionPut> => ({
   envelope: envelopeOfSealed(await sealSessionBundle(key, bundleOf(origin, workspaceId), 41)),
+  expectedVersion: 0,
   ...more,
 });
 
@@ -147,8 +148,13 @@ describe("Tank's browser sessions over HTTP", () => {
       id: first.bundle.id,
       version: 2,
     });
-    // Without it the last writer wins.
-    expect((await put({})).bundle.version).toBe(3);
+    // Stored again after a delete, it starts above what was deleted.
+    await call((sessions) => sessions.remove(first.bundle.id));
+    expect(await failure(put({ expectedVersion: 2 }))).toMatchObject({ code: "conflict" });
+    const again = await put({ expectedVersion: 0 });
+    expect(again.bundle.version).toBe(3);
+    expect(again.bundle.id).not.toBe(first.bundle.id);
+    expect((await put({ expectedVersion: 3 })).bundle.version).toBe(4);
     // A 409 of something else is no version conflict.
     reply = { status: 409, body: "{}" };
     expect((await failure(put({}))).code).toBe("failed");
@@ -255,9 +261,13 @@ describe("Tank's browser sessions over HTTP", () => {
   test("an input that is not exact is never sent", async () => {
     const good = await input();
     const { digest: _digest, ...noDigest } = good.envelope;
-    const envelope = (patch: object) => ({ envelope: { ...good.envelope, ...patch } });
+    const envelope = (patch: object) => ({
+      envelope: { ...good.envelope, ...patch },
+      expectedVersion: 0,
+    });
     const puts: unknown[] = [
-      { envelope: noDigest },
+      { envelope: noDigest, expectedVersion: 0 },
+      { envelope: good.envelope },
       { ...good, syncKey: key },
       envelope({ cookies: [] }),
       envelope({ origin: "https://github.com/" }),
@@ -434,6 +444,23 @@ describe("Tank's browser sessions over HTTP", () => {
     }
   });
 
+  test("a create may start above one, but a replacement must advance exactly once", async () => {
+    const sent = await input();
+    const { bundle, ...posture } = await call((sessions) => sessions.put(sent));
+    const put = (expectedVersion: number, version: number) => {
+      reply = { status: 200, body: JSON.stringify({ ...posture, bundle: { ...bundle, version } }) };
+      return call((sessions) => sessions.put({ ...sent, expectedVersion }));
+    };
+    expect((await put(0, 7)).bundle.version).toBe(7);
+    expect((await put(7, 8)).bundle.version).toBe(8);
+    for (const version of [6, 7, 9]) {
+      expect((await failure(put(7, version))).code).toBe("invalid_response");
+    }
+    for (const version of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await failure(put(0, version))).code).toBe("invalid_response");
+    }
+  });
+
   test("an answer that is not exactly right is refused", async () => {
     const sent = await input(undefined, undefined, { expectedVersion: 0 });
     const { bundle, ...posture } = await call((sessions) => sessions.put(sent));
@@ -466,7 +493,7 @@ describe("Tank's browser sessions over HTTP", () => {
       answerWith({ ...posture, bundle: { ...good.bundle, ...patch } });
       expect((await failure(get())).code, JSON.stringify(patch)).toBe("invalid_response");
     }
-    for (const patch of [{ version: 2 }, { sourceDevice: "Other" }, { byteLength: 17 }]) {
+    for (const patch of [{ sourceDevice: "Other" }, { byteLength: 17 }]) {
       answerWith({ ...posture, bundle: { ...bundle, ...patch } });
       const error = await failure(call((sessions) => sessions.put(sent)));
       expect(error.code, JSON.stringify(patch)).toBe("invalid_response");

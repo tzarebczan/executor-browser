@@ -714,8 +714,8 @@ export const SessionSyncLive = Layer.effect(
                 keyFingerprint,
                 sourceDevice: device,
                 hardwarePosture: "local",
-                // Keeps what another browser stored since the list was read, unless it deleted the
-                // record and stored it anew: that one has version 1 again, and X69 can't tell.
+                // A newer write conflicts. After a delete this also requires a server
+                // that does not reuse versions for the same site.
                 expectedVersion: old?.version ?? 0,
               })
               .pipe(

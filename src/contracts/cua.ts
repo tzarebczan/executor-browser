@@ -1,10 +1,6 @@
 import { Schema } from "effect";
 
-/**
- * One vocabulary for acting on a page. Kinds, field names and `ref` are those of Desk v2's
- * `BrowserControl` (`BrowserAction`, `SnapshotNode`), so Desk, Tank and a browser-tee can send the
- * same action to any browser. The coordinate kinds are for agents that work from a screenshot.
- */
+/** Page actions can target an element reference or coordinates in a screenshot. */
 
 const Ref = Schema.String;
 const optional = Schema.optionalKey;

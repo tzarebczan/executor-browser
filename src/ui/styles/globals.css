@@ -3,7 +3,7 @@
 @source "../../panel";
 @source "../../options";
 
-/* The colours of Desk's Instrument theme, and vendored Geist faces (zero network fetches). */
+/* Panel colours and bundled Geist fonts. */
 @font-face {
   font-family: "Geist";
   src: url("/fonts/geist-sans.woff2") format("woff2");

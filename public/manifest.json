@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tank Browser",
-  "version": "0.2.0",
+  "version": "0.3.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArnj/DyLTbv9r4Hvtc3Vdnt4wYaxohblLPWg6Mu7lyiQItBWyUqpotK1ZD8ITht7UQkcljiglMDSd7DWR5AwmI95HCVqA2HOCHyDBS4pnfl3dZTftqxMpjbeesYGQq5lhJB89o7xSkjmwrF3KN0IXQ1L/BO8EvaWGdApOPk5fBwAQR8XrEvAcgFh8l7YiSBURZWZh1c63mz0cZDiBUM9Hx/WdhyGt7Aio3dKj5dP79QX+l/wKROC0hRdR62AEN8DVfRLxzvoluOAHrikKQflvL60zZCoYQTRthYVkVSCmUQ4npTAU1iUBQxZPNcjc/DttPUzwr8iLLYKJBHJVjseMWQIDAQAB",
   "description": "Let your Tank agents use this browser, take over at any time, and sync your sessions end-to-end encrypted.",
   "minimum_chrome_version": "116",
   "icons": {
@@ -33,16 +34,7 @@
     "page": "options.html",
     "open_in_tab": false
   },
-  "permissions": [
-    "storage",
-    "sidePanel",
-    "tabGroups",
-    "tabs",
-    "scripting",
-    "alarms",
-    "debugger",
-    "downloads"
-  ],
+  "permissions": ["storage", "sidePanel", "tabGroups", "tabs", "scripting", "alarms", "debugger"],
   "optional_permissions": ["cookies"],
   "host_permissions": ["<all_urls>"]
 }

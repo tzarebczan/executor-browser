@@ -69,7 +69,6 @@ const DOING: Readonly<Record<string, string>> = {
   screenshot: "taking a screenshot",
   capture_screenshot: "taking a screenshot",
   capture: "taking a screenshot",
-  "downloads.list": "looking at downloads",
   "dialog.handle": "answering a dialog",
   "console.list": "reading the console",
   "network.list": "reading network activity",
@@ -297,10 +296,6 @@ function operationSummary(
       };
     case "session.sync.status":
       return { summary: "Checked session sync", detail: "" };
-    case "downloads.list": {
-      const count = Array.isArray(result?.downloads) ? result.downloads.length : 0;
-      return { summary: "Listed browser downloads", detail: `${count} item(s)` };
-    }
     case "console.list":
     case "network.list":
       return {

@@ -14,10 +14,10 @@ import {
   makeTankSessionTransport,
   type TankSessionTransport,
 } from "../src/implementation/tank-session-transport.ts";
-import fixtures from "./fixtures/x69-browser-sessions.json" with { type: "json" };
+import fixtures from "./fixtures/browser-sessions.json" with { type: "json" };
 import { FakeTank } from "./tank-fake.ts";
 
-/** What Tank's own simulator answered at the pinned commit. See scripts/export-x69-fixtures.mjs. */
+/** Sample exchanges for the public browser sessions API. */
 const { success, errors, limits } = fixtures;
 const HOST = "https://tank.example";
 const TOKEN = "token";
@@ -48,7 +48,7 @@ const uses: Record<keyof typeof success, Use<unknown>> = {
   clear: (sessions) => sessions.clear({ workspaceId: "work" }),
 };
 
-describe(`Tank's X69 contract at ${fixtures.source.commit.slice(0, 8)}`, () => {
+describe("Browser sessions API", () => {
   test.each(Object.keys(uses) as Array<keyof typeof success>)(
     "%s asks what Tank took, and takes what Tank answered",
     async (name) => {

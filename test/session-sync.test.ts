@@ -744,7 +744,7 @@ describe("pull into Tank", () => {
     expect(world.tank.sealed()).toHaveLength(1);
   });
 
-  test("puts one envelope for each site, exactly as Tank's X69 has it", async () => {
+  test("sends one versioned envelope for each site", async () => {
     await run((sync) => push(sync, ["https://github.com", "https://news.example"]));
     const [list, ...puts] = world.requests;
     expect(list).toMatchObject({
@@ -806,40 +806,45 @@ describe("pull into Tank", () => {
     expect(world.tank.sealed()[0]).not.toEqual(theirs);
   });
 
-  test("known gap of X69: a session deleted and stored anew at the same version is written over", async () => {
-    const origin = "https://github.com";
+  const origin = "https://github.com";
+  /** Browser A has read version 1 and is about to send. Browser B, with another key, deletes it and stores its own. */
+  async function storedAnewMeanwhile() {
     const send = () => run((sync) => push(sync, [origin]));
     await send();
     const old = world.tank.records()[0]!;
     const other = createSyncKey();
     const theirs = await sealSessionBundle(other, bundleFor(origin), 7);
-    let recreated: (typeof old)[] = [];
     world.requests = [];
-    // Browser A has read version 1 and is about to send. Browser B, with another key, is faster.
     world.onRequest = () => {
       if (world.requests.at(-1)?.method !== "PUT") return;
+      world.onRequest = null;
       world.tank.drop(old.id);
       world.tank.fingerprint = fingerprintOf(other);
       world.tank.keep([theirs]);
-      recreated = [...world.tank.records()];
     };
-    const receipt = await send();
+    const answer = send();
+    return { old, other, theirs, answer };
+  }
 
-    expect(world.requests.map(({ method }) => method)).toEqual(["GET", "GET", "PUT"]);
+  test("a session deleted and stored anew meanwhile stays, and the site counts as a conflict", async () => {
+    const { old, other, theirs, answer } = await storedAnewMeanwhile();
+    expect((await failure(answer)).code).toBe("conflict");
     expect(JSON.parse(world.requests[2]!.body)).toMatchObject({ expectedVersion: 1 });
-    expect(recreated).toMatchObject([{ version: 1, keyFingerprint: fingerprintOf(other) }]);
-    expect(recreated[0]!.id).not.toBe(old.id);
-    // Not what one would want: B's session is gone, and A hears of no conflict. X69 has no condition
-    // that tells the two records apart. Once it has one, this has to become a conflict.
-    expect(receipt).toMatchObject({ origins: 1, failed: 0 });
-    expect(receipt).not.toHaveProperty("conflicts");
-    expect(receipt).not.toHaveProperty("unopened");
+    expect(world.tank.records()).toMatchObject([
+      { version: 2, keyFingerprint: fingerprintOf(other) },
+    ]);
+    expect(world.tank.records()[0]!.id).not.toBe(old.id);
+    expect(world.tank.sealed()).toEqual([theirs]);
+  });
+
+  test("known gap: a Tank from before that rule starts at version 1 again, and it is written over", async () => {
+    world.tank.countsOn = false;
+    const { answer } = await storedAnewMeanwhile();
+    expect(await answer).toMatchObject({ origins: 1, failed: 0 });
     const key = world.store.sessionSyncKey as string;
     expect(world.tank.records()).toMatchObject([
-      { id: recreated[0]!.id, version: 2, keyFingerprint: fingerprintOf(key) },
+      { version: 2, keyFingerprint: fingerprintOf(key) },
     ]);
-    const [stored] = world.tank.sealed();
-    expect((await openSessionBundle(key, stored!, "default")).origin).toBe(origin);
   });
 
   test("a full Tank and a failure halfway leave a receipt of what was sent", async () => {
@@ -1667,7 +1672,7 @@ describe("what Tank has", () => {
     });
   });
 
-  test("the fingerprint is Desk's, and the older one still counts as the same key", async () => {
+  test("the fingerprint uses the key text and still accepts the older form", async () => {
     const syncKey = createSyncKey();
     expect(await syncKeyFingerprint(syncKey)).toBe(fingerprintOf(syncKey));
     const bytes = Buffer.from(syncKey.slice("tank-sync-1.".length), "base64url");

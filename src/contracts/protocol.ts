@@ -33,7 +33,6 @@ export const BROWSER_TOOL_NAMES = Object.freeze([
   "scroll",
   "screenshot",
   "upload",
-  "downloads.list",
   "dialog.handle",
   "console.list",
   "network.list",

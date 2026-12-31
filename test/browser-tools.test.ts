@@ -16,19 +16,6 @@ interface FakeTab {
   status?: string;
 }
 
-interface FakeDownloadItem {
-  id: number;
-  url: string;
-  finalUrl?: string;
-  filename: string;
-  state: string;
-  danger: string;
-  startTime: string;
-  endTime?: string;
-  bytesReceived: number;
-  totalBytes: number;
-}
-
 const state: {
   groupId: number | null;
   store: Record<string, unknown>;
@@ -43,7 +30,6 @@ const state: {
   keyCalls: string[];
   captureDataUrl: string;
   onCapture: (() => void) | null;
-  downloads: FakeDownloadItem[];
   topFrame: Record<string, unknown>;
 } = {
   groupId: 11,
@@ -58,7 +44,6 @@ const state: {
   keyCalls: [],
   captureDataUrl: "data:image/jpeg;base64,full-image-data",
   onCapture: null,
-  downloads: [],
   topFrame: {},
 };
 
@@ -141,11 +126,6 @@ function installFakeChrome() {
         removeListener(fn: (id: number, info: { status?: string; url?: string }) => void) {
           state.tabListeners.delete(fn);
         },
-      },
-    },
-    downloads: {
-      async search() {
-        return state.downloads;
       },
     },
     scripting: {
@@ -268,7 +248,6 @@ beforeEach(() => {
   state.mouseCalls = [];
   state.keyCalls = [];
   state.onCapture = null;
-  state.downloads = [];
   state.topFrame = {};
   state.executeScript = () => {
     throw new Error("unexpected script execution");
@@ -593,56 +572,29 @@ describe("browser-tools", () => {
     expect(result.code).toBe("TAB_OUTSIDE_EXECUTOR_GROUP");
   });
 
-  test("downloads.list refuses profile-wide history in Limited mode without an allowlist and filters when allowlisted", async () => {
-    state.downloads = [
-      {
-        id: 1,
-        url: "https://allowed.example/report.pdf?token=secret",
-        finalUrl: "https://allowed.example/report.pdf",
-        filename: "/tmp/report.pdf",
-        state: "complete",
-        danger: "safe",
-        startTime: "2026-01-01T00:00:00Z",
-        bytesReceived: 100,
-        totalBytes: 100,
-      },
-      {
-        id: 2,
-        url: "https://bank.example/statement.pdf",
-        finalUrl: "https://bank.example/statement.pdf",
-        filename: "/tmp/statement.pdf",
-        state: "complete",
-        danger: "safe",
-        startTime: "2026-01-01T00:00:00Z",
-        bytesReceived: 200,
-        totalBytes: 200,
-      },
-    ];
+  test("downloads.list is gone: the answer names what there is", async () => {
+    const answer = await runTool("downloads.list", {});
+    expect(answer).toMatchObject({ ok: false, error: "Unknown tool: downloads.list" });
+    expect(answer.supported).not.toContain("downloads.list");
+  });
 
-    const blocked = await runTool("downloads.list", {});
-    expect(blocked.ok).toBe(false);
-    expect(blocked.code).toBe("TAB_OUTSIDE_EXECUTOR_GROUP");
-
-    state.store.settings = {
-      groupTitle: "Executor",
-      accessMode: "limited",
-      allowedHosts: ["allowed.example"],
+  test("an unknown tool never asks to renew expired full access", async () => {
+    state.store.settings = { accessMode: "full", fullAccess: "session" };
+    state.store.browserControlSession = {
+      id: "expired",
+      mode: "full",
+      actor: "test",
+      startedAt: 1,
+      expiresAt: 2,
     };
-    const scoped = await runTool("downloads.list", {});
-    expect(scoped.ok).toBe(true);
-    const downloads = scoped.downloads as Array<{ id: string; url: string }>;
-    expect(downloads).toHaveLength(1);
-    expect(downloads[0]?.id).toBe("1");
-    expect(downloads[0]?.url).not.toContain("secret");
-
-    state.store.settings = {
-      groupTitle: "Executor",
-      accessMode: "full",
-      fullAccess: "always",
-    };
-    const full = await runTool("downloads.list", {});
-    expect(full.ok).toBe(true);
-    expect((full.downloads as unknown[]).length).toBe(2);
+    for (const name of ["downloads.list", "tools.browser.user.local.unknown", "constructor"]) {
+      expect(await runTool(name, {})).toMatchObject({
+        ok: false,
+        code: "TOOL_NOT_SUPPORTED",
+        supported: BROWSER_TOOL_NAMES,
+      });
+    }
+    expect(await runTool("listTabs", {})).toMatchObject({ code: "CONTROL_SESSION_REQUIRED" });
   });
 
   test("type rejects restricted chrome URLs", async () => {
@@ -671,31 +623,6 @@ describe("browser-tools", () => {
     });
     expect(result.ok).toBe(false);
     expect(result.code).toBe("HOST_NOT_IN_ALLOWLIST");
-  });
-
-  test("downloads.list strips directory path and returns basename only", async () => {
-    state.store.settings = {
-      groupTitle: "Executor",
-      accessMode: "full",
-      fullAccess: "always",
-    };
-    state.downloads = [
-      {
-        id: 10,
-        url: "https://allowed.example/invoice.pdf",
-        finalUrl: "https://allowed.example/invoice.pdf",
-        filename: "/Users/alice/Downloads/invoice.pdf",
-        state: "complete",
-        danger: "safe",
-        startTime: "2026-01-01T00:00:00Z",
-        bytesReceived: 100,
-        totalBytes: 100,
-      },
-    ];
-    const result = await runTool("downloads.list", {});
-    expect(result.ok).toBe(true);
-    const downloads = result.downloads as Array<{ filename: string }>;
-    expect(downloads[0]?.filename).toBe("invoice.pdf");
   });
 
   test("click redacts out-of-scope redirect URL instead of leaking path and query", async () => {

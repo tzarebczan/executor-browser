@@ -36,8 +36,8 @@ export interface TankSessionTransport {
   readonly list: (filter?: TankSessionListFilter) => Answer<TankSessionListAnswer>;
   readonly get: (id: string) => Answer<TankSessionGetAnswer>;
   /**
-   * Fails with `conflict` when `expectedVersion` is not the stored one. Nothing is changed then. A record
-   * that was deleted and stored anew counts from 1 again, so its version can match by chance.
+   * Use 0 to create a record and its current version to replace it. A mismatch means `conflict`.
+   * Older servers can reuse a version after deleting a record.
    */
   readonly put: (input: TankSessionPut) => Answer<TankSessionPutAnswer>;
   readonly remove: (id: string) => Answer<TankSessionRemoveAnswer>;
@@ -281,7 +281,7 @@ export function makeTankSessionTransport(
           bundle.keyFingerprint === input.keyFingerprint &&
           bundle.sourceDevice === input.sourceDevice &&
           bundle.hardwarePosture === input.hardwarePosture &&
-          (expectedVersion === undefined || bundle.version === expectedVersion + 1),
+          (expectedVersion === 0 || bundle.version === expectedVersion + 1),
       );
     },
     remove: (id) =>

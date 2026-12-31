@@ -1763,14 +1763,14 @@ describe("panel UI", () => {
     host: "github.com",
     updatedAt: Date.now(),
     bytes: 10,
-    from: "Desk",
+    from: "Laptop",
     ownKey: true,
     ...patch,
   });
 
   test("clearing names the workspace by its exact id", async () => {
-    const desk = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
-    for (const id of ["work", "Work", desk]) {
+    const workspaceId = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
+    for (const id of ["work", "Work", workspaceId]) {
       const base = makeStatus();
       const sessionSync = applySessionSyncPatch(SESSION_SYNC_DEFAULTS, {
         addWorkspace: id,
@@ -2002,7 +2002,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];
@@ -2074,7 +2074,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];
@@ -2108,7 +2108,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];

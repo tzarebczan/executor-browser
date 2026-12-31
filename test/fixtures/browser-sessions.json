@@ -1,10 +1,5 @@
 {
-  "about": "Made by scripts/export-x69-fixtures.mjs from Tank's simulator. Do not edit by hand.",
-  "source": {
-    "commit": "ccefccf77b8b5d02b7381f38cd8315398290d94b",
-    "contract": "client/contract/src/browser-sessions.ts",
-    "contractSha256": "89d99a5c5c269f35a0e18f419f60600e2016844fbfb2f03d40342a95dd66caed"
-  },
+  "about": "Synthetic browser session requests and responses.",
   "limits": {
     "ciphertextBytes": 524288,
     "total": 200,

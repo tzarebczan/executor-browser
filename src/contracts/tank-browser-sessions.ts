@@ -1,7 +1,4 @@
-/**
- * The wire of Tank's `/v1/computer/browser-sessions` (X69), after `client/contract/src/browser-sessions.ts`
- * of Tank. Every shape is closed: a field that is not named here makes an answer invalid.
- */
+/** The browser sessions API rejects fields outside these request and response shapes. */
 import { Schema } from "effect";
 import { SESSION_BUNDLE_SCHEMA, type SealedSessionBundle } from "./session-sync.ts";
 
@@ -57,7 +54,7 @@ const UNPRINTABLE =
 const Uint = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
 const Version = Uint.check(Schema.isGreaterThanOrEqualTo(1));
 const Id = Schema.String.check(Schema.isPattern(BROWSER_SESSION_ID));
-/** Desk names its workspaces with UUIDs. */
+/** Workspace IDs can be UUIDs. */
 export const TANK_WORKSPACE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const WorkspaceId = Schema.String.check(Schema.isPattern(TANK_WORKSPACE_ID));
 const Origin = Schema.String.check(
@@ -140,8 +137,8 @@ const SENDER_FIELDS = {
 export const TankSessionPut = Schema.Struct({
   envelope: TankSessionEnvelope,
   ...SENDER_FIELDS,
-  /** The version that this one replaces. 0: there must be none yet. Omitted: the last writer wins. */
-  expectedVersion: Schema.optionalKey(Uint),
+  /** The version that this one replaces. 0: there must be none now. */
+  expectedVersion: Uint,
 });
 export type TankSessionPut = typeof TankSessionPut.Type;
 
