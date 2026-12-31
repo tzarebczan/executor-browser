@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """
-Draw the extension's icons: Desk's own mark, with the state as a dot.
+Draw the extension icons with a dot for status.
 
-The shapes and colours are those of `apps/web/public/icon.svg` in Desk, so that the toolbar, the
-panel and Desk show one product. At 16 px the strokes are thicker than in the SVG, because thin ones
-turn into a smudge there.
+Use the panel mark with thicker strokes at 16 px to keep the lines visible.
 
 The state is a dot in the lower right corner and never a text badge: Chrome paints a badge across
 most of a 16 px icon and hides the mark just when there is something to say.

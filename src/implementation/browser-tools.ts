@@ -1,6 +1,11 @@
 import { Clock, Context, Duration, Effect, Layer } from "effect";
 import { ACCESS_CODES, BrowserAccessError, TOOL_CODES } from "../contracts/errors.ts";
-import { BROWSER_TOOL_NAMES, TOOL_PREFIX_RE, type ControlledTab } from "../contracts/protocol.ts";
+import {
+  BROWSER_TOOL_NAMES,
+  TOOL_PREFIX_RE,
+  type BrowserToolName,
+  type ControlledTab,
+} from "../contracts/protocol.ts";
 import type { ElementBox } from "../contracts/cua.ts";
 import { ChromeStorage } from "../contracts/services.ts";
 import {
@@ -38,10 +43,24 @@ import {
   type PointerGesture,
   type VisualTool,
 } from "./cua-tools.ts";
-import { redactUrl } from "./redact.ts";
 import { isExcludedUrl } from "./session-policy.ts";
 import { readSyncReceipts, receiptOf } from "./session-sync-receipt.ts";
 import { SettingsStore } from "./settings-store.ts";
+
+// Older clients use these spellings. Resolve them before checking access.
+const TOOL_ALIASES = new Map<string, BrowserToolName>([
+  ["session_status", "session.status"],
+  ["session_stop", "session.stop"],
+  ["list_tabs", "tabs.list"],
+  ["listTabs", "tabs.list"],
+  ["open_tab", "tabs.open"],
+  ["openTab", "tabs.open"],
+  ["open", "navigate"],
+  ["take_snapshot", "snapshot"],
+  ["takeSnapshot", "snapshot"],
+  ["fill", "type"],
+  ["capture", "screenshot"],
+]);
 
 const SNAPSHOT_HANDLE_MAX = 24;
 const NAV_COMMIT_MS = 400;
@@ -2975,18 +2994,28 @@ export const BrowserToolsLive = Layer.effect(
             ? actionToolCall(requestedArgs)
             : { ok: true as const, value: { tool: requested, args: requestedArgs } };
         if (!call.ok) return call;
-        const name = call.value.tool;
+        const { tool } = call.value;
+        const name = TOOL_ALIASES.get(tool) ?? BROWSER_TOOL_NAMES.find((one) => one === tool);
+        // A valid act has already been unpacked above.
+        if (!name || name === "act") {
+          return {
+            ok: false,
+            error: `Unknown tool: ${tool}`,
+            code: TOOL_CODES.unsupported,
+            supported: BROWSER_TOOL_NAMES,
+          };
+        }
         const target = withResolvedRef(call.value.args);
         if (!target.ok) return target;
         const args = target.value;
         const rawTabId = args.tabId ?? args.tab_id ?? null;
         const tabId = rawTabId != null ? Number(rawTabId) : null;
 
-        if (name === "session.status" || name === "session_status") {
+        if (name === "session.status") {
           const { agentsPaused } = yield* settingsStore.getSettings();
           return { ok: true, ...(yield* accessAdvertisement), paused: agentsPaused };
         }
-        if (name === "session.stop" || name === "session_stop") {
+        if (name === "session.stop") {
           yield* endControlSession;
           yield* cdpTools.detachAll();
           return { ok: true, stopped: true };
@@ -3014,13 +3043,9 @@ export const BrowserToolsLive = Layer.effect(
 
         switch (name) {
           case "tabs.list":
-          case "list_tabs":
-          case "listTabs":
             return { ok: true, tabs: yield* listControllableTabs };
 
           case "tabs.open":
-          case "open_tab":
-          case "openTab":
             return yield* navigate(null, {
               url: args.url,
               newTab: true,
@@ -3028,7 +3053,6 @@ export const BrowserToolsLive = Layer.effect(
             });
 
           case "navigate":
-          case "open":
             return yield* navigate(tabId, args);
 
           case "tabs.activate": {
@@ -3072,8 +3096,6 @@ export const BrowserToolsLive = Layer.effect(
             return yield* historyAction(tabId, name, args);
 
           case "snapshot":
-          case "take_snapshot":
-          case "takeSnapshot":
             return yield* snapshotWithScreenshot(tabId, args);
 
           case "find":
@@ -3101,63 +3123,12 @@ export const BrowserToolsLive = Layer.effect(
             return yield* visualAction(tabId, name, args);
 
           case "type":
-          case "fill":
             return yield* typeText(tabId, args);
 
           case "screenshot":
-          case "capture":
             return args.fullPage
               ? yield* runAdvanced("screenshot", tabId, args)
               : yield* screenshot(tabId, args);
-
-          case "downloads.list": {
-            const fullAccess = reachesAllTabs(access);
-            const hasHostFilter =
-              access.settings.accessMode === "limited" && access.settings.allowedHosts.length > 0;
-            if (!fullAccess && !hasHostFilter) {
-              return {
-                ok: false,
-                error:
-                  "Download history spans the whole browser profile. Open All tabs access or set an allowed-sites scope first.",
-                code: ACCESS_CODES.outsideGroup,
-              };
-            }
-            const requestedLimit = Math.min(100, Math.max(1, Number(args.limit) || 20));
-            const items = yield* Effect.tryPromise({
-              try: () =>
-                chrome.downloads.search({
-                  limit: fullAccess ? requestedLimit : 100,
-                  ...(typeof args.state === "string" && args.state
-                    ? { state: args.state as chrome.downloads.State }
-                    : {}),
-                  orderBy: ["-startTime"],
-                }),
-              catch: (error) => (error instanceof Error ? error : new Error(String(error))),
-            });
-            const filtered = fullAccess
-              ? items
-              : items
-                  .filter(
-                    (item) =>
-                      hostAllowed(item.url, access.settings.allowedHosts) &&
-                      (!item.finalUrl || hostAllowed(item.finalUrl, access.settings.allowedHosts)),
-                  )
-                  .slice(0, requestedLimit);
-            return {
-              ok: true,
-              downloads: filtered.map((item) => ({
-                id: String(item.id),
-                url: redactUrl(item.url || ""),
-                filename: (item.filename || "").split(/[\\/]/).pop() || "",
-                state: item.state,
-                danger: item.danger,
-                startedAt: Date.parse(item.startTime) || 0,
-                ...(item.endTime ? { completedAt: Date.parse(item.endTime) || 0 } : {}),
-                bytes: item.bytesReceived,
-                totalBytes: item.totalBytes,
-              })),
-            };
-          }
 
           case "dialog.handle":
           case "console.list":
@@ -3173,14 +3144,6 @@ export const BrowserToolsLive = Layer.effect(
               mode: "extension-reverse",
               ts: yield* Clock.currentTimeMillis,
               protocolVersion: 2,
-            };
-
-          default:
-            return {
-              ok: false,
-              error: `Unknown tool: ${name}`,
-              code: TOOL_CODES.unsupported,
-              supported: BROWSER_TOOL_NAMES,
             };
         }
       });

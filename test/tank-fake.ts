@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { SealedSessionBundle } from "../src/contracts/session-sync.ts";
 
 /**
- * Tank's `/v1/computer/browser-sessions`, written by hand after its contract (X69) and its simulator.
+ * Local test double for `/v1/computer/browser-sessions`.
  * It imports none of the extension's own schemas, so that a mistake in them is seen.
  */
 export const TANK_PATH = "/v1/computer/browser-sessions";
@@ -75,16 +75,16 @@ function validEnvelope(value: unknown): value is Record<string, unknown> {
 
 function validPut(value: unknown): value is Record<string, unknown> {
   if (!isObject(value)) return false;
-  const optional = ["keyFingerprint", "sourceDevice", "hardwarePosture", "expectedVersion"];
+  const optional = ["keyFingerprint", "sourceDevice", "hardwarePosture"];
   return (
-    onlyKeys(value, ["envelope"], optional) &&
+    onlyKeys(value, ["envelope", "expectedVersion"], optional) &&
     validEnvelope(value.envelope) &&
     (!("keyFingerprint" in value) || matches(value.keyFingerprint, /^[a-f0-9]{64}$/)) &&
     (!("sourceDevice" in value) || matches(value.sourceDevice, /^[^\p{Cc}]{1,64}$/u)) &&
     (!("hardwarePosture" in value) ||
       matches(value.hardwarePosture, /^(?:verified|simulated|local)$/)) &&
-    (!("expectedVersion" in value) ||
-      (Number.isSafeInteger(value.expectedVersion) && (value.expectedVersion as number) >= 0))
+    Number.isSafeInteger(value.expectedVersion) &&
+    (value.expectedVersion as number) >= 0
   );
 }
 
@@ -102,6 +102,9 @@ export class FakeTank {
   readonly token: string;
   #records: TankRecord[] = [];
   #clock: number;
+  /** As in Tank: no version is ever used twice. False: a Tank from before that rule. */
+  countsOn = true;
+  #highestDeleted = 0;
 
   constructor(options: { readonly token?: string; readonly clock?: number } = {}) {
     this.#clock = options.clock ?? 1_000;
@@ -126,7 +129,7 @@ export class FakeTank {
 
   /** Stores these, in place of everything. */
   keep(bundles: readonly SealedSessionBundle[]): void {
-    this.#records = [];
+    this.#forget(() => true);
     for (const sealed of bundles) {
       const { schema: _schema, salt, iv, ciphertext, ...header } = sealed;
       const envelope = {
@@ -139,14 +142,25 @@ export class FakeTank {
         ciphertextB64: ciphertext,
       };
       const keyFingerprint = this.fingerprint;
-      const text = JSON.stringify({ envelope, ...(keyFingerprint ? { keyFingerprint } : {}) });
+      const text = JSON.stringify({
+        envelope,
+        expectedVersion: 0,
+        ...(keyFingerprint ? { keyFingerprint } : {}),
+      });
       const { status, body } = this.#put(text);
       if (status !== 200) throw new Error(`the fake Tank refused a bundle: ${String(body.code)}`);
     }
   }
 
   drop(id: string): void {
-    this.#records = this.#records.filter((record) => record.id !== id);
+    this.#forget((record) => record.id === id);
+  }
+
+  #forget(which: (record: TankRecord) => boolean): number {
+    const gone = this.#records.filter(which);
+    this.#records = this.#records.filter((record) => !which(record));
+    this.#highestDeleted = Math.max(this.#highestDeleted, ...gone.map(({ version }) => version));
+    return gone.length;
   }
 
   /** As if another browser had stored the same site once more. */
@@ -188,11 +202,10 @@ export class FakeTank {
       if (request.method === "DELETE") {
         const all = names.join() === "all" && given.all === "true";
         if (!all && names.join() !== "workspaceId") return invalid();
-        const before = this.#records.length;
-        this.#records = all
-          ? []
-          : this.#records.filter(({ workspaceId }) => workspaceId !== given.workspaceId);
-        return this.#answer({ deletedCount: before - this.#records.length });
+        const deletedCount = this.#forget(
+          ({ workspaceId }) => all || workspaceId === given.workspaceId,
+        );
+        return this.#answer({ deletedCount });
       }
       return this.#refuse(405, "method_not_allowed");
     }
@@ -225,14 +238,14 @@ export class FakeTank {
     if (!validPut(input)) return this.#refuse(400, "browser_sessions.invalid_request");
     const { envelope, expectedVersion, ...sender } = input as {
       envelope: Record<string, unknown>;
-      expectedVersion?: number;
+      expectedVersion: number;
     };
     const { workspaceId, origin } = envelope as { workspaceId: string; origin: string };
     const at = this.#records.findIndex(
       (record) => record.workspaceId === workspaceId && record.origin === origin,
     );
     const old = this.#records[at];
-    if (expectedVersion !== undefined && expectedVersion !== (old?.version ?? 0)) {
+    if (expectedVersion !== (old?.version ?? 0)) {
       return this.#refuse(409, "browser_sessions.version_conflict");
     }
     const mine = this.#records.filter((record) => record.workspaceId === workspaceId).length;
@@ -244,7 +257,7 @@ export class FakeTank {
       id: old?.id ?? `bsess_${randomBytes(16).toString("hex")}`,
       workspaceId,
       origin,
-      version: (old?.version ?? 0) + 1,
+      version: (old?.version ?? (this.countsOn ? this.#highestDeleted : 0)) + 1,
       createdAt: old?.createdAt ?? this.#clock,
       updatedAt: this.#clock,
       byteLength: bytesOf(envelope.ciphertextB64),

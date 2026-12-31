@@ -674,8 +674,8 @@ describe("screenshots", () => {
 });
 
 describe("actions", () => {
-  test("take Desk's BrowserControl actions as they are", () => {
-    const desk: ReadonlyArray<readonly [Result, string, Result]> = [
+  test("route each page action to the matching tool", () => {
+    const actions: ReadonlyArray<readonly [Result, string, Result]> = [
       [{ kind: "click", ref: "@e1" }, "click", { ref: "@e1" }],
       [{ kind: "dblclick", ref: "@e1" }, "dblclick", { ref: "@e1" }],
       [{ kind: "hover", ref: "@e1" }, "hover", { ref: "@e1" }],
@@ -693,7 +693,7 @@ describe("actions", () => {
       ],
       [{ kind: "navigate", url: "https://a.test" }, "navigate", { url: "https://a.test" }],
     ];
-    for (const [action, tool, args] of desk) {
+    for (const [action, tool, args] of actions) {
       const value = { tool, args: { ...args, tabId: 4 } };
       expect(actionToolCall({ tabId: 4, action })).toEqual({ ok: true, value });
       expect(actionToolCall({ tabId: 4, ...action })).toEqual({ ok: true, value });

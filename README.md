@@ -1,6 +1,6 @@
 # Tank Browser
 
-Chrome MV3 side panel that pairs your live Chrome browser with **Tank** or **Executor** (Local, Self-Host, Executor Cloud, or Home Tank) so agents can drive tabs with scoped controls and no companion process or native messaging host.
+Pair Chrome with **Tank** or **Executor**. In the side panel, choose the tabs agents can use, pause them or copy selected sign-ins to another browser. The extension connects out. It needs no companion process or native messaging host.
 
 Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-react`), React 19, Tailwind CSS v4 (vendored Geist fonts), Radix UI, Hugeicons, Vite, Vitest, `oxfmt`, and `oxlint`.
 
@@ -35,18 +35,24 @@ Built on Executor v2's stack: TypeScript, Effect v4 (`effect`, `@effect/atom-rea
 
 ## What it does
 
-- **Take over at any time.** The panel, the toolbar icon and the tab group's title show when an agent is at work. **Take over** (or a keyboard shortcut from any tab: `Alt+Shift+P` is suggested to Chrome, the options page shows the one that is really set, and you change it at `chrome://extensions/shortcuts`) stops the running action, detaches developer tools, and refuses everything after it with `USER_PAUSED` until you press **Let agents continue**. It can't undo what was already done, and it can't call back a script that already runs in the page. The extension asks Chrome to end it, but current Chrome versions refuse that to extensions, so a script that keeps the page busy may go on for up to 40 seconds, and timers or promises it had already scheduled until you reload the tab. **Reload the tab** to be rid of them. The pause survives a restart of Chrome once it is saved. If Chrome can't save it, the panel and the toolbar icon say so, and it lasts only while the extension stays awake. `session.status` still answers, with `paused: true`, so that an agent can see why.
-- **Works with Local, Self-Host, and Executor Cloud.** Discovers Executor on this machine (`http://127.0.0.1:4312`), resolves a bare tailnet hostname, or connects to Executor Cloud (`https://app.executor.sh` or `https://api.executor.sh` via `/.well-known/executor` discovery). On Cloud and self-hosted Executor, **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with automatic rotating refresh tokens (and revokes tokens on disconnect). Personal and local server **API keys** remain supported as a first-class option.
-- **Push WebSockets on Cloud, long-poll everywhere else.** Uses hibernatable WebSockets (with short-lived single-use tickets, 20s keepalive pings, and proactive drain rotation) when the host advertises WebSocket support on Executor Cloud, with automatic fallback to authenticated HTTPS long-poll on local, self-host, or restricted networks.
+- **Take over at any time.** The panel, the toolbar icon and the tab group's title show when an agent is at work. **Take over** (or a keyboard shortcut from any tab: `Alt+Shift+P` is suggested to Chrome, the options page shows the one that is really set, and you change it at `chrome://extensions/shortcuts`) stops the running action, detaches developer tools, and refuses everything after it with `USER_PAUSED` until you press **Let agents continue**. Status, ping and stop requests can still run. It can't undo what was already done, and it can't call back a script that already runs in the page. The extension asks Chrome to end it, but current Chrome versions refuse that to extensions, so a script that keeps the page busy may go on for up to 40 seconds, and timers or promises it had already scheduled until you reload the tab. **Reload the tab** to be rid of them. The pause survives a restart of Chrome once it is saved. If Chrome can't save it, the panel and the toolbar icon say so, and it lasts only while the extension stays awake. `session.status` still answers, with `paused: true`, so that an agent can see why.
+- **Works with Local, Self-Host, and Executor Cloud.** Discovers Executor on this machine (`http://127.0.0.1:4312`), resolves a bare tailnet hostname, or connects to Executor Cloud (`https://app.executor.sh` or `https://api.executor.sh` via `/.well-known/executor` discovery). On Cloud and self-hosted Executor, **Connect to Tank** starts OAuth device authorization in a browser tab with automatic rotating refresh tokens (and revokes tokens on disconnect). Personal and local server **API keys** remain supported as a first-class option.
+- **WebSockets and long polling.** Uses hibernatable WebSockets (with short-lived single-use tickets, 20s keepalive pings, and proactive drain rotation) when the host advertises WebSocket support on Executor Cloud, and falls back to long polling if the socket is unavailable. Local servers may use HTTP on loopback.
 - **One status screen, always live.** Shows the connection name, live status, active agent call, and current tab group status (**Add current tab to Tank** or **Current tab is in Tank** with one-click **Remove**, disabled on Chrome's own and the server's tabs), updating automatically on storage, tab, and focus changes.
 - **Scoped access controls.** Keep **Developer tools (CDP)** off and **Tabs** limited to the agents' tab group by default, restrict the group to specific domains, open a timed window (`15 min` / `30 min` / `1 hour` / `2 hours`) right under the setting you toggle, or leave either setting always on (with a warning if both are always on).
 - **Native CDP input and dialog handling.** When **Developer tools (CDP)** are enabled, active top-frame `click`, `dblclick`, `hover`, and `press` dispatch trusted CDP input (with line-rect hit-testing and obscured-element detection), and `evaluate`, `click`, `dblclick`, `press`, and `type({ submit: true })` report JavaScript dialogs so the agent can handle them without replaying the action.
-- **Transparent agent details and activity.** Expand **Connection details** for the endpoint, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
-- **Session sync.** Choose the sites you are signed in to and sync them with Tank, end-to-end encrypted. Then **Sync now** sends them again, **Synced sessions** shows what Tank has, and **Clear synced sessions** removes it. Controls per site and workspace. It uses Tank's `/v1/computer/browser-sessions`; which servers work today is in the status note there. See [docs/SESSION-SYNC.md](docs/SESSION-SYNC.md).
-- **One action set for elements and coordinates.** Snapshots name elements `@e1`, `@e2`, …, and `act` takes the same actions as Desk's `BrowserControl`, plus coordinate clicks, drags and hotkeys.
+- **Connection details and activity.** Expand **Connection details** for the address, bare `connection`, and display address (`tools.browser.user.<connection>`), or expand **Activity** to inspect and clear recent agent actions.
+- **Session sync.** Choose which sites to copy. By default a copy holds cookies, site storage and open tab addresses and titles. A browser that opens it can be signed in as you. The original browser stays signed in. **Clear synced sessions** removes the copies from the server. Removing a copy signs no browser out. See [Session sync](docs/SESSION-SYNC.md).
+- **Elements and coordinates.** A snapshot gives each element a reference such as `@e1`. Use it with `act`, or work with screen coordinates, drags and hotkeys.
 - **Multi-browser support.** Each browser gets a `browser-os` connection name by default (for example `chrome-linux`, `chrome-mac`, or `edge-win`). Rename it inline from the side panel or customize the **Tab group name** in Settings (reconnects live when changed).
 
-## Local vs Self-Host vs Executor Cloud
+## Home
+
+A Home is your own Tank that is always on. Use one that supports browser pairing. The owner pairs the extension ID below, chooses what agents can do (off, read or control) and gives this browser its own pairing key. Connect with the Home address and that key. A Home can support session sync even when agents are off. Removing the pairing on Home revokes the key.
+
+Home uses authenticated HTTP long polling on loopback and HTTPS remotely. The [connection guide](docs/BRIDGE-MODES.md) covers the other choices. Tested with a local test server in Chromium on Linux, not with a real Home.
+
+## Local, Self-Host and Executor Cloud
 
 Executor Browser connects to all three Executor v2 environments using the same extension and tool surface:
 
@@ -59,7 +65,7 @@ Executor Browser connects to all three Executor v2 environments using the same e
 - **Automatic app linking and scoped keys:** On Self-Host and Executor Cloud, connecting a browser automatically links the **Executor Browser** app in your organization (for owners/admins) with a dedicated browser-MCP-only API key that cannot access general API routes or other apps.
 - **Built-in `browser-control` skill.** The installed Executor Browser app supplies the agent instructions. In Executor, call `skills({ app: "executor-browser", name: "browser-control" })` using the installed app's slug. Reloading the Chrome extension updates browser behavior. The skill changes when the app source is updated.
 
-## Calling this browser from agents
+## Calling this browser from Executor
 
 Use Executor search to find the app's exact paths and linked account. In `execute`, an app call looks like `await tools["executor-browser"].session.status({ accountId, input: { connection: "chrome-linux" } })`. Check `isError` before reading `structuredContent`.
 
@@ -130,45 +136,49 @@ The browser channel in current Executor releases accepts only the tool names and
 
 ### Permissions
 
-| Permission                                 | Why                                                                            |
-| ------------------------------------------ | ------------------------------------------------------------------------------ |
-| `tabs`, `tabGroups`, `scripting`, all URLs | Agents read and act on pages in their tabs. Which tabs is checked on each call |
-| `debugger`                                 | Developer tools only, attached only while you have them on                     |
-| `storage`, `alarms`, `sidePanel`           | Settings, staying connected, the panel                                         |
-| `downloads`                                | The `downloads.list` tool: file names and state, limited to allowed sites      |
-| `cookies` (optional)                       | Session sync. Chrome asks on first use                                         |
+Version 0.3.0 drops the `downloads` permission and the `downloads.list` action. Agents cannot list your download history through this tool. A page can still start a download.
 
-## Install
+`<all_urls>` lets the extension read and change pages on every site. By default agents are limited to their own tab group. To find sites for session sync, the extension checks all open tabs, including those outside the group. If cookie sync is on and Chrome has granted access, it also checks all available cookies. It does this on this computer and sends only data for sites you choose.
 
-Requires Chrome 116+ and an Executor v2 instance (Local at `http://127.0.0.1:4312`, Self-Host, or Executor Cloud) with the browser channel enabled.
+| Permission                                     | Why                                                                       |
+| ---------------------------------------------- | ------------------------------------------------------------------------- |
+| `tabs`, `tabGroups`, `scripting`, `<all_urls>` | Read and act on allowed tabs. Find open sites and copy selected sign-ins. |
+| `debugger`                                     | Developer tools only, attached only while you have them on                |
+| `storage`, `alarms`, `sidePanel`               | Settings, staying connected, the panel                                    |
+| `cookies` (optional)                           | Cookie sync. Chrome asks on first use                                     |
 
-### Option A: Pre-built release zip
+### The id of the extension
 
-1. Download the latest `executor-browser-v*.zip` from [GitHub Releases](https://github.com/tzarebczan/executor-browser/releases/latest) and unzip it.
-2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
+`mkdddjbiklcnaofhgcbkgeojlgmcigib`
 
-### Option B: Build from source
+Chrome derives this ID from the public `key` in `public/manifest.json`. Loading the unpacked folder at another path gives the same ID. It does not copy settings or pairings between profiles.
 
-Requires [Bun](https://bun.sh):
+- An unpacked extension needs only the public key. Discard the private half without saving it. Keep private keys out of this project.
+- Anyone can copy this ID. It does not authenticate the browser. Keep the separate pairing key private.
+- **Before you rebuild or reload, copy your sync key.** In the old panel, open **Sync controls** and choose **Copy sync key**. Keep it somewhere private. Earlier unpacked builds used an ID based on their folder. If the ID changes, the new copy starts with empty settings. To keep both copies available, build in a different folder. Pair the new copy, paste the key in its sync controls and choose **Use**. Confirm it can open your sessions before you remove the old pairing and disable the old copy.
+
+## Install from source
+
+Use Chrome 116 or later, [Bun](https://bun.sh) and Node.js 24. Older release archives predate the fixed ID. Build this checkout for the version described here.
 
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run build
 ```
 
-1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `extension/`.
+Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `extension/`.
 
 ### Connect
 
-1. Click the extension icon to open the side panel.
-2. On Executor Cloud or self-hosted Executor, click **Connect to Tank** and approve **All apps** in the browser tab that opens (or expand **Use an API key instead**). On local Executor, paste the local server API key and click **Connect**.
-3. On first connect, the extension creates the **Tank** tab group automatically (an existing **Executor** group keeps its name). Agents can open new tabs in it directly, or click **Add current tab to Tank** in the side panel.
+1. Open the extension and enter the server address. For Home, use the address that issued the pairing key.
+2. Paste the key in **API key** (expand **Use an API key instead** if needed), then choose **Connect** or **Connect with key**. For a server offering sign-in, **Connect to Tank** opens an approval tab instead. Review the requested access before approving.
+3. Agents can open tabs in the extension's group. Choose **Add current tab to Tank** to share an existing tab. Leave Developer tools off unless the action needs them.
 
 ## Architecture
 
 ```text
-Agent  ->  POST /api/browser-bridge/mcp  ->  Executor browser channel
-           optional bare connection          (Local, Self-Host, or Cloud DO)
+Agent  ->  browser tools                 ->  Home or Executor
+           optional bare connection         (one active connection)
                                               |
 Extension <-- WebSocket push (Cloud) ---------+
           <-- or HTTPS long-poll / POST result

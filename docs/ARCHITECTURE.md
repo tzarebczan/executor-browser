@@ -3,16 +3,19 @@
 | Piece                        | Role                                                                                                                                                                                                              |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Extension (MV3)**          | Single-screen side panel: discovery, OAuth device flow or API key auth, scoped tab and Developer tools (CDP) controls, activity log, and inline settings                                                          |
+| **Home**                     | Browser pairing by extension ID, a per-pair key and an agent level set by the owner. Actions arrive by authenticated long polling.                                                                                |
 | **Executor browser channel** | Session, job dispatch, and result relay on Local, Self-Host, or Executor Cloud (Durable Objects). Agents call `POST /api/browser-bridge/mcp` with optional bare `connection` (`tools.browser.user.<connection>`). |
 
 ## Connect & Transport
 
+For Home, enter the address and pairing key. The extension uses the same session and polling paths as Executor. Home pairs the extension ID separately from the browser connection name. See [How the browser connects](BRIDGE-MODES.md).
+
 1. Find probes `http://127.0.0.1:4312`, expands a bare tailnet hostname, or accepts a full HTTPS URL (including `https://app.executor.sh` or `https://api.executor.sh`, resolving Cloud API origins via `/.well-known/executor`). A saved address that is only offline is left alone.
-2. **Sign in with Executor** runs RFC 8628 OAuth Device Authorization in a browser tab with rotating refresh tokens. Alternatively, API keys are checked with `GET {base}/api/browser-bridge/sessions` (Bearer), which lists sessions without opening one.
+2. When offered, **Connect to Tank** runs RFC 8628 OAuth Device Authorization in a browser tab with rotating refresh tokens. Alternatively, API keys are checked with `GET {base}/api/browser-bridge/sessions` (Bearer), which lists sessions without opening one.
 3. On connect, the extension opens `POST /api/browser-bridge/session`, which returns `sessionId`, `protectedOrigins`, and (on Executor Cloud) a short-lived single-use `wsTicket` + `wsPath` + `wsMaxAgeMs`.
 4. **Transport:**
    - **WebSocket push (Executor Cloud):** connects to `GET .../session/:id/ws` with `wsTicket`, sends lightweight 20s `"ping"` keepalives (handled at the edge without waking hibernated Durable Objects), detects silent drops after 65s, isolates terminal close codes (`4100` dashboard disconnect, `4003` credential revoked) from the job queue, and rotates sockets cleanly before `wsMaxAgeMs`.
-   - **HTTPS long-poll (Local, Self-Host, or WebSocket fallback):** long-polls `GET .../session/:id/jobs` and posts results to `POST .../session/:id/result` (with `413` oversized-result handling via `x-executor-job-id`).
+   - **Long polling** (Home, Local, Self-Host or WebSocket fallback) uses `GET .../session/:id/jobs` and posts results to `POST .../session/:id/result` (with `413` oversized-result handling via `x-executor-job-id`).
 5. By default each browser requests a `browser-os` connection name (for example `chrome-linux` or `brave-mac`, falling back to `desktop`), and users can rename it inline from the side panel. Agents pass that bare name as `connection`.
 
 No local Node companion and no `chrome.runtime.connectNative` host. The panel does not preview pages or list all tabs.
@@ -31,7 +34,7 @@ By default, automation stays in the **tab group created and owned by the extensi
 
 ## Screenshot
 
-The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to Executor as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
+The `screenshot` tool returns viewport captures (`jpeg` by default, or `png`) and full-page CDP captures (`png` by default, or `jpeg`) to the connected server as job results, restoring the previously active tab after capturing an inactive tab. There is no side-panel preview.
 
 Every screenshot and every PDF first asks each frame for its origin, whether a password field is in use, and how many frames it holds. The checks run in this order: every frame must have answered; no frame may show a protected server; then **Allow sensitive screenshots and PDFs** lifts the rest, which are the exclusion list and password fields in use. The first two hold whatever that setting says. `access-policy.ts` alone decides which servers are protected, for tools, screenshots and sync.
 

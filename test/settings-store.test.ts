@@ -288,7 +288,7 @@ describe("settings-store", () => {
         requireVerifiedHardware: "no",
         excludedDomains: "none",
         workspaces: [{ id: "../x" }],
-        targets: { homeCvm: 1 },
+        targets: { fourth: 1 },
       },
     },
   });
@@ -320,7 +320,7 @@ describe("settings-store", () => {
 
   it.effect("an earlier choice of places has to be confirmed, also after other writes", () => {
     const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
-    const targets = { browserTee: true, desktop: false, wasmBrowser: true, homeCvm: false };
+    const targets = { first: true, second: false, third: true, fourth: false };
     const store = { [SETTINGS_KEY]: { sessionSync: { ...earlier, targets } } };
     return Effect.gen(function* () {
       const svc = yield* SettingsStore;

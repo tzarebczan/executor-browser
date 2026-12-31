@@ -1,4 +1,4 @@
-/** Desk's own mark, drawn inline so that it is sharp at every size. */
+/** The extension mark, drawn inline so that it is sharp at every size. */
 export function Brand({ page }: { readonly page?: string }) {
   return (
     <div className="flex min-w-0 items-center gap-2.5">

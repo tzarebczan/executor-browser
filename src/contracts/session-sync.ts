@@ -71,7 +71,7 @@ export const SessionSyncPatch = Schema.Struct({
     Schema.Struct({ workspaceId: Schema.String, ...DomainChange.fields }),
   ),
   excludedDomains: Schema.optionalKey(DomainChange),
-  /** An id that Tank or Desk uses. One that Tank would refuse changes nothing. */
+  /** Only a valid workspace ID changes the selection. */
   addWorkspace: Schema.optionalKey(Schema.String),
   /** Forgets the workspace here. What Tank has for it stays there. */
   removeWorkspace: Schema.optionalKey(Schema.String),
@@ -128,7 +128,7 @@ export const SESSION_SYNC_DEFAULTS: SessionSyncPolicy = Object.freeze({
   what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
   // Nobody chose single places here, and the panel says who can open what before anything is sent.
   sharedAccessConfirmed: true,
-  // The user's own browsers count as much as a Browser-TEE, so nothing asks for one by default.
+  // The user can choose to require a browser on verified hardware.
   requireVerifiedHardware: false,
   workspaceId: "default",
   workspaces: [
@@ -254,7 +254,7 @@ export type SyncedSite = typeof SyncedSite.Type;
 
 export interface SyncedSites extends SyncBinding {
   readonly sites: readonly SyncedSite[];
-  /** Other workspaces that Tank has sessions of, such as those of Desk. */
+  /** Other workspaces with saved sessions. */
   readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 

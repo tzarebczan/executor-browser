@@ -63,18 +63,13 @@ function readWorkspaces(raw: unknown): {
   };
 }
 
-/** The places of an earlier version. Tank never knew of them, so they were no limit at all. */
-const EARLIER_PLACES = { browserTee: false, desktop: false, wasmBrowser: false, homeCvm: false };
-
-/**
- * Whether the user agreed that the whole workspace shares what is sent. An earlier policy that left
- * out any place did not, whoever chose that. Null: neither the answer nor the places can be read.
- */
+/** A list of destinations never gave permission to share with the whole workspace. */
 function readSharedAccess(record: Record<string, unknown>): boolean | null {
-  const { sharedAccessConfirmed: confirmed } = record;
+  const { sharedAccessConfirmed: confirmed, targets } = record;
   if (confirmed !== undefined) return typeof confirmed === "boolean" ? confirmed : null;
-  const places = readFlags(record.targets, EARLIER_PLACES);
-  return places && Object.values(places).every(Boolean);
+  return isRecord(targets) && Object.values(targets).every((value) => typeof value === "boolean")
+    ? false
+    : null;
 }
 
 /**

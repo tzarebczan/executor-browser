@@ -1027,13 +1027,13 @@ describe("panel UI", () => {
     const renameBtn = await screen.findByRole("button", { name: "Rename browser" });
     fireEvent.click(renameBtn);
     const renameInput = screen.getByLabelText("Browser name");
-    fireEvent.change(renameInput, { target: { value: "t16" } });
+    fireEvent.change(renameInput, { target: { value: "my-laptop" } });
     fireEvent.click(screen.getByRole("button", { name: "Save browser name" }));
 
     await waitFor(() => {
       expect(
         calls.some(
-          (call) => call._tag === "SaveSettings" && call.settings.connectionLabel === "t16",
+          (call) => call._tag === "SaveSettings" && call.settings.connectionLabel === "my-laptop",
         ),
       ).toBe(true);
     });
@@ -1164,6 +1164,24 @@ describe("panel UI", () => {
     );
     await screen.findByLabelText("Tank address");
     expect(screen.queryByRole("switch", { name: "Session sync" })).toBeNull();
+  });
+
+  test("names a workspace once in the summary and switch button for a long ID", async () => {
+    const base = makeStatus();
+    const id = "12345678-abcd-4321-bcde-123456789abc";
+    const sessionSync = applySessionSyncPatch(base.settings.sessionSync, {
+      addWorkspace: id,
+      workspaceId: id,
+    });
+    const { control } = renderPanel(makeStatus({ settings: { ...base.settings, sessionSync } }));
+    control.otherWorkspaces = [{ id: "87654321-abcd-4321-bcde-123456789abc", count: 1 }];
+    await press("Choose sites to sync");
+    const summary = await screen.findByLabelText("What will be sent");
+    expect(summary.textContent).toContain("ToWorkspace 12345678, shared");
+    await press("Refresh");
+    expect(
+      await screen.findByRole("button", { name: "Switch to workspace 87654321" }),
+    ).toBeTruthy();
   });
 
   test("nothing is selected until the user says so, and the last step tells what goes where", async () => {
@@ -1473,7 +1491,7 @@ describe("panel UI", () => {
     const { sharedAccessConfirmed: _new, ...earlier } = SESSION_SYNC_DEFAULTS;
     const sessionSync = normalizeSessionSyncPolicy({
       ...earlier,
-      targets: { browserTee: true, desktop: false, wasmBrowser: false, homeCvm: false },
+      targets: { first: true, second: false, third: false, fourth: false },
     });
     const { calls, policy } = renderPanel(
       makeStatus({ settings: { ...base.settings, sessionSync } }),
@@ -1493,7 +1511,7 @@ describe("panel UI", () => {
     const summary = await screen.findByLabelText("What will be sent");
     expect(summary.textContent).toContain("Workspace Default, shared");
     // Nothing offers a choice of places that Tank would not keep to.
-    for (const name of ["Browser-TEE", "Desktop", "Home"]) {
+    for (const name of ["Verified browser", "Local browser", "Remote browser"]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
   });
@@ -1763,14 +1781,14 @@ describe("panel UI", () => {
     host: "github.com",
     updatedAt: Date.now(),
     bytes: 10,
-    from: "Desk",
+    from: "Laptop",
     ownKey: true,
     ...patch,
   });
 
   test("clearing names the workspace by its exact id", async () => {
-    const desk = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
-    for (const id of ["work", "Work", desk]) {
+    const workspaceId = "3f0c1c9e-7f35-4c1e-9d0a-0d6f5b1f2a11";
+    for (const id of ["work", "Work", workspaceId]) {
       const base = makeStatus();
       const sessionSync = applySessionSyncPatch(SESSION_SYNC_DEFAULTS, {
         addWorkspace: id,
@@ -2002,7 +2020,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];
@@ -2074,7 +2092,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];
@@ -2108,7 +2126,7 @@ describe("panel UI", () => {
         host: "github.com",
         updatedAt: Date.now(),
         bytes: 10,
-        from: "Desk",
+        from: "Laptop",
         ownKey: true,
       },
     ];
