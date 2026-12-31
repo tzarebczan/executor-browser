@@ -1484,7 +1484,7 @@ describe("browser-tools", () => {
       <div><table><tbody><tr><td>
         <h1>Order</h1>
         <form>
-          <label>Customer name <input type="text" name="custname" value="Tom"></label>
+          <label>Customer name <input type="text" name="custname" value="Alex"></label>
           <label>Secret <input type="password" name="pw" value="super-secret"></label>
           <label><input type="checkbox" name="topping" value="cheese" checked> Extra Cheese</label>
           <button type="submit">Submit order</button>
@@ -1540,7 +1540,7 @@ describe("browser-tools", () => {
       const pwInput = snap.nodes[2];
       const cbInput = snap.nodes[3];
       expect(textInput?.name).toBe("Customer name");
-      expect(textInput?.value).toBe("Tom");
+      expect(textInput?.value).toBe("Alex");
       expect(pwInput?.name).toBe("Secret");
       expect(pwInput?.value).toBeUndefined();
       expect((pwInput as { hasValue?: boolean })?.hasValue).toBe(true);

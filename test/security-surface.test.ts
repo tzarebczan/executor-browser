@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
-const SELF = fileURLToPath(import.meta.url);
 const STATES = ["off", "error", "live", "active", "paused"] as const;
 
 async function* walk(
@@ -204,24 +203,28 @@ describe("security and shipped-asset invariants", () => {
     }
   });
 
-  test("ships no private hostnames or personal domains", async () => {
-    const forbidden = [
-      { pattern: /jiggytom/i, why: "personal domain" },
-      { pattern: /taile\d{6,}\.ts\.net/i, why: "private tailnet MagicDNS name" },
-      { pattern: /lab-agents/i, why: "private host name" },
-    ];
+  test("ships no private hostnames outside the public examples", async () => {
+    const examples = new Set([
+      "box.ts.net",
+      "my-box.tail0000.ts.net",
+      "printer.local",
+      "corp.internal",
+      "executor.internal",
+    ]);
+    const privateHost =
+      /\b(?:[a-z\d-]+\.)+(?:ts\.net|home\.arpa|lan|internal|local)\b(?!\.[a-z\d-])/gi;
     const offenders: string[] = [];
     for await (const file of walk(
       ROOT,
       new Set([".ts", ".tsx", ".js", ".html", ".css", ".json", ".md"]),
       new Set(["node_modules", ".git", ".claude", "extension", "dist"]),
     )) {
-      if (file === SELF) continue;
       const text = await readFile(file, "utf8");
-      for (const { pattern, why } of forbidden) {
-        if (pattern.test(text)) {
-          offenders.push(`${file.slice(ROOT.length)} contains a ${why}`);
-        }
+      for (const [match] of text.matchAll(privateHost)) {
+        const host = match.toLowerCase();
+        // Property names in code and documentation.
+        if (host === "chrome.storage.local" || host === "page.local") continue;
+        if (!examples.has(host)) offenders.push(file.slice(ROOT.length));
       }
     }
     expect(offenders).toEqual([]);

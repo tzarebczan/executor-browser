@@ -28,7 +28,7 @@ A connection for agent actions does not guarantee session sync. A server without
 
 **Shared by the workspace.** Each workspace has one set of bundles. Another compatible browser needs both access to the workspace and the sync key to open them. You cannot address a bundle to a single device. A receipt confirms storage at the server. It does not say whether another browser received the copy.
 
-Earlier versions had a **Where** list that Tank never got. If saved settings left out any place of it, nothing is sent until you press **Share with the whole workspace**. Home was off by default, so this also asks people who never changed the list.
+If your settings still have an old **Where** list, press **Share with the whole workspace** once before sending sites again. This keeps your workspaces and site choices. If you already answered the workspace question, your answer stays the same.
 
 **Damaged settings.** If the stored sync settings can't be read, or name a workspace that does not exist, sync is switched off until you pick a workspace and turn it on again. They are never replaced by the defaults.
 

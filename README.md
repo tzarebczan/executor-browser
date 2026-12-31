@@ -138,7 +138,7 @@ The browser channel in current Executor releases accepts only the tool names and
 
 Version 0.3.0 drops the `downloads` permission and the `downloads.list` action. Agents cannot list your download history through this tool. A page can still start a download.
 
-`<all_urls>` lets the extension read and change pages on every site. By default agents are limited to their own tab group. Session sync also reads open tabs for the sites you choose, even outside that group.
+`<all_urls>` lets the extension read and change pages on every site. By default agents are limited to their own tab group. To find sites for session sync, the extension checks all open tabs, including those outside the group. If cookie sync is on and Chrome has granted access, it also checks all available cookies. It does this on this computer and sends only data for sites you choose.
 
 | Permission                                     | Why                                                                       |
 | ---------------------------------------------- | ------------------------------------------------------------------------- |
@@ -155,7 +155,7 @@ Chrome derives this ID from the public `key` in `public/manifest.json`. Loading 
 
 - An unpacked extension needs only the public key. Discard the private half without saving it. Keep private keys out of this project.
 - Anyone can copy this ID. It does not authenticate the browser. Keep the separate pairing key private.
-- Earlier unpacked builds used an ID based on their folder. If the ID changes, the new copy starts with empty settings. **Copy the sync key from the old copy first.** In the old panel, open **Sync controls** and choose **Copy sync key**. Pair the new copy, paste the sync key in its sync controls and choose **Use**. Confirm it can open your sessions before you remove the old pairing and disable the old copy.
+- **Before you rebuild or reload, copy your sync key.** In the old panel, open **Sync controls** and choose **Copy sync key**. Keep it somewhere private. Earlier unpacked builds used an ID based on their folder. If the ID changes, the new copy starts with empty settings. To keep both copies available, build in a different folder. Pair the new copy, paste the key in its sync controls and choose **Use**. Confirm it can open your sessions before you remove the old pairing and disable the old copy.
 
 ## Install from source
 

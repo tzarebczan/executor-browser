@@ -128,7 +128,7 @@ export const SESSION_SYNC_DEFAULTS: SessionSyncPolicy = Object.freeze({
   what: { cookiesAndAuth: true, openTabs: true, siteStorage: true, indexedDb: false },
   // Nobody chose single places here, and the panel says who can open what before anything is sent.
   sharedAccessConfirmed: true,
-  // The user's own browsers count as much as a Browser-TEE, so nothing asks for one by default.
+  // The user can choose to require a browser on verified hardware.
   requireVerifiedHardware: false,
   workspaceId: "default",
   workspaces: [

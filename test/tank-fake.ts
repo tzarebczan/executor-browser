@@ -129,7 +129,7 @@ export class FakeTank {
 
   /** Stores these, in place of everything. */
   keep(bundles: readonly SealedSessionBundle[]): void {
-    this.#records = [];
+    this.#forget(() => true);
     for (const sealed of bundles) {
       const { schema: _schema, salt, iv, ciphertext, ...header } = sealed;
       const envelope = {

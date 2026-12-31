@@ -48,7 +48,7 @@ const plural = (count: number) => `${count} site${count === 1 ? "" : "s"}`;
 /** Show the start of long workspace IDs in the compact label. */
 export const workspaceName = (id: string): string =>
   /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(id)
-    ? `Workspace ${id.slice(0, 8)}`
+    ? id.slice(0, 8)
     : /^[a-z]+$/.test(id)
       ? id.charAt(0).toUpperCase() + id.slice(1)
       : id;
@@ -995,7 +995,7 @@ export function SessionSyncCard({
             {synced?.otherWorkspaces.map(({ id, count }) => (
               <div key={id} className="flex items-center justify-between gap-2 text-xs">
                 <span className="min-w-0 truncate text-muted-foreground" title={id}>
-                  {workspaceName(id)} · {count} more
+                  Workspace {workspaceName(id)} · {count} more
                 </span>
                 <Button
                   type="button"
