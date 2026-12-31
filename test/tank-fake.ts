@@ -209,12 +209,18 @@ export class FakeTank {
       }
       return this.#refuse(405, "method_not_allowed");
     }
-    const id = /^\/v1\/computer\/browser-sessions\/(bsess_[a-f0-9]{32})$/.exec(request.url)?.[1];
+    const id = /^\/v1\/computer\/browser-sessions\/(bsess_[a-f0-9]{32})$/.exec(path)?.[1];
     if (!id) return this.#refuse(404, "not_found");
+    // As in Tank: a removal names the version it means, and nothing else takes a query.
+    const version = Number(/^expectedVersion=([1-9][0-9]*)$/.exec(query ?? "")?.[1]);
+    if (request.method === "DELETE" ? !Number.isSafeInteger(version) : query !== undefined) {
+      return invalid();
+    }
     const found = this.#records.find((record) => record.id === id);
     if (!found) return this.#refuse(404, "browser_sessions.not_found");
     if (request.method === "GET") return this.#answer({ bundle: found });
     if (request.method !== "DELETE") return this.#refuse(405, "method_not_allowed");
+    if (found.version !== version) return this.#refuse(409, "browser_sessions.version_conflict");
     this.drop(id);
     return this.#answer({ deleted: true, id });
   }

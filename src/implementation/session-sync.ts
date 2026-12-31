@@ -282,7 +282,7 @@ export class SessionSync extends Context.Service<
     /** Takes one site out of the workspace in Tank. Chrome stays as it is. */
     readonly removeSynced: (
       binding: SyncBinding,
-      site: Pick<SyncedSite, "id" | "origin">,
+      site: Pick<SyncedSite, "id" | "version" | "origin">,
     ) => Effect.Effect<RemovalOutcome, SessionSyncError>;
     /** Takes every site of this one workspace out of Tank, and says how many there were. */
     readonly clearSynced: (binding: SyncBinding) => Effect.Effect<number, SessionSyncError>;
@@ -1034,6 +1034,7 @@ export const SessionSyncLive = Layer.effect(
             .filter((bundle) => bundle.workspaceId === workspaceId)
             .map((bundle) => ({
               id: bundle.id,
+              version: bundle.version,
               origin: bundle.origin,
               host: new URL(bundle.origin).host,
               updatedAt: bundle.updatedAt,
@@ -1049,7 +1050,7 @@ export const SessionSyncLive = Layer.effect(
     // choice goes once the site is gone, and nothing is deleted when the choices can't be read.
     const removeSynced = (
       binding: SyncBinding,
-      { id, origin }: Pick<SyncedSite, "id" | "origin">,
+      { id, version, origin }: Pick<SyncedSite, "id" | "version" | "origin">,
     ) =>
       Effect.gen(function* () {
         const settings = yield* connectedFor(binding, manageableFor);
@@ -1060,7 +1061,9 @@ export const SessionSyncLive = Layer.effect(
           Effect.map(({ bundles }): RemovalOutcome | "here" => {
             const same = bundles.filter((bundle) => bundle.origin === origin);
             if (same.length === 0) return "absent";
-            return same.some((bundle) => bundle.id === id) ? "here" : "replaced";
+            return same.some((bundle) => bundle.id === id && bundle.version === version)
+              ? "here"
+              : "replaced";
           }),
         );
         const found = yield* look;
@@ -1083,10 +1086,13 @@ export const SessionSyncLive = Layer.effect(
           return found;
         }
         yield* stored(choiceIn(settings));
-        const removed = yield* tank.remove(id).pipe(
+        // Tank compares the version in the removal itself, so a newer copy always stays.
+        const removed = yield* tank.remove(id, version).pipe(
           Effect.as(true),
           Effect.catch((error) =>
-            error.code === "not_found" ? Effect.succeed(false) : Effect.fail(error),
+            error.code === "not_found" || error.code === "conflict"
+              ? Effect.succeed(false)
+              : Effect.fail(error),
           ),
         );
         if (!removed && (yield* look) !== "absent") return "replaced";

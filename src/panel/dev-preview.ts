@@ -570,6 +570,9 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 sessionSync.workspaceId,
                 allowed.map((origin, index) => ({
                   id: `bsess_${String(index).padStart(32, "0")}`,
+                  version:
+                    (onTank.get(sessionSync.workspaceId)?.find((item) => item.origin === origin)
+                      ?.version ?? 0) + 1,
                   origin,
                   host: new URL(origin).host,
                   updatedAt: Date.now(),
@@ -629,9 +632,17 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                   .map(([id, sites]) => ({ id, count: sites.length })),
               };
             },
-            RemoveSynced: ({ id, workspaceId }) => {
-              const left = (onTank.get(workspaceId) ?? []).filter((item) => item.id !== id);
-              setOnTank(workspaceId, left);
+            RemoveSynced: ({ id, version, origin, workspaceId }) => {
+              const sites = onTank.get(workspaceId) ?? [];
+              const there = sites.find((item) => item.origin === origin);
+              if (!there) return { ok: true as const, outcome: "absent" as const };
+              if (there.id !== id || there.version !== version) {
+                return { ok: true as const, outcome: "replaced" as const };
+              }
+              setOnTank(
+                workspaceId,
+                sites.filter((item) => item !== there),
+              );
               return { ok: true as const, outcome: "removed" as const };
             },
             ClearSynced: ({ workspaceId }) => {

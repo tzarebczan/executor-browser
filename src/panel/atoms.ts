@@ -2,7 +2,12 @@ import { Effect, Layer } from "effect";
 import { Atom } from "effect/reactivity";
 import { ExtensionRpcError } from "../contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
-import type { SessionSyncPatch, SyncBinding, SyncErrorCode } from "../contracts/session-sync.ts";
+import type {
+  SessionSyncPatch,
+  SyncBinding,
+  SyncedSite,
+  SyncErrorCode,
+} from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
 
 export interface ConnectInput {
@@ -222,7 +227,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   );
 
   const removeSyncedAtom = runtime.fn(
-    (input: SyncBinding & { readonly id: string; readonly origin: string }, get) =>
+    (input: SyncBinding & Pick<SyncedSite, "id" | "version" | "origin">, get) =>
       Effect.gen(function* () {
         const client = yield* ExtensionClient;
         const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));

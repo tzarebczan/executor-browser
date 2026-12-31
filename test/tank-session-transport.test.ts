@@ -149,7 +149,7 @@ describe("Tank's browser sessions over HTTP", () => {
       version: 2,
     });
     // Stored again after a delete, it starts above what was deleted.
-    await call((sessions) => sessions.remove(first.bundle.id));
+    await call((sessions) => sessions.remove(first.bundle.id, 2));
     expect(await failure(put({ expectedVersion: 2 }))).toMatchObject({ code: "conflict" });
     const again = await put({ expectedVersion: 0 });
     expect(again.bundle.version).toBe(3);
@@ -178,9 +178,12 @@ describe("Tank's browser sessions over HTTP", () => {
     const both = await list({ workspaceId: "work", origin: "https://github.com" });
     expect(both.count).toBe(1);
 
-    const { id } = both.bundles[0]!;
-    expect(await call((sessions) => sessions.remove(id))).toMatchObject({ deleted: true, id });
-    expect((await failure(call((sessions) => sessions.remove(id)))).code).toBe("not_found");
+    const { id, version } = both.bundles[0]!;
+    const remove = (expected: number) => call((sessions) => sessions.remove(id, expected));
+    // Only the version that is stored goes; Tank says so, and nothing is taken away.
+    expect((await failure(remove(version + 1))).code).toBe("conflict");
+    expect(await remove(version)).toMatchObject({ deleted: true, id });
+    expect((await failure(remove(version))).code).toBe("not_found");
     expect((await failure(call((sessions) => sessions.get(id)))).code).toBe("not_found");
     const work = await call((sessions) => sessions.clear({ workspaceId: "work" }));
     expect(work.deletedCount).toBe(1);
@@ -191,8 +194,9 @@ describe("Tank's browser sessions over HTTP", () => {
       `GET ${TANK_PATH}?workspaceId=work`,
       `GET ${TANK_PATH}?origin=https%3A%2F%2Fgithub.com`,
       `GET ${TANK_PATH}?workspaceId=work&origin=https%3A%2F%2Fgithub.com`,
-      `DELETE ${TANK_PATH}/${id}`,
-      `DELETE ${TANK_PATH}/${id}`,
+      `DELETE ${TANK_PATH}/${id}?expectedVersion=${version + 1}`,
+      `DELETE ${TANK_PATH}/${id}?expectedVersion=${version}`,
+      `DELETE ${TANK_PATH}/${id}?expectedVersion=${version}`,
       `GET ${TANK_PATH}/${id}`,
       `DELETE ${TANK_PATH}?workspaceId=work`,
       `DELETE ${TANK_PATH}?all=true`,
@@ -207,7 +211,7 @@ describe("Tank's browser sessions over HTTP", () => {
     const { bundle } = await call((sessions) => sessions.put(sent));
     await call((sessions) => sessions.list({ workspaceId: "work" }));
     await call((sessions) => sessions.get(bundle.id));
-    await call((sessions) => sessions.remove(bundle.id));
+    await call((sessions) => sessions.remove(bundle.id, bundle.version));
     await call((sessions) => sessions.clear({ workspaceId: "work" }));
     await call((sessions) => sessions.clear({ all: true }));
     expect(requests.map(({ method }) => method).join()).toBe("PUT,GET,GET,DELETE,DELETE,DELETE");
@@ -233,7 +237,7 @@ describe("Tank's browser sessions over HTTP", () => {
       (sessions) => sessions.list(),
       (sessions) => sessions.get(id),
       (sessions) => sessions.put(sent),
-      (sessions) => sessions.remove(id),
+      (sessions) => sessions.remove(id, 1),
       (sessions) => sessions.clear({ all: true }),
     ];
     const broken = () =>
@@ -292,7 +296,13 @@ describe("Tank's browser sessions over HTTP", () => {
     }
     for (const id of ["", "bsess_1", "../session", `bsess_${"a".repeat(32)}?all=true`]) {
       expect((await failure(call((sessions) => sessions.get(id)))).code).toBe("invalid");
-      expect((await failure(call((sessions) => sessions.remove(id)))).code).toBe("invalid");
+      expect((await failure(call((sessions) => sessions.remove(id, 1)))).code).toBe("invalid");
+    }
+    for (const version of [0, -1, 1.5, Number.NaN, 2 ** 53, undefined, "1&all=true"]) {
+      const remove = call((sessions) =>
+        sessions.remove(`bsess_${"a".repeat(32)}`, version as number),
+      );
+      expect((await failure(remove)).code).toBe("invalid");
     }
     const list = call((sessions) => sessions.list({ workspaceId: "a b" }));
     expect((await failure(list)).code).toBe("invalid");

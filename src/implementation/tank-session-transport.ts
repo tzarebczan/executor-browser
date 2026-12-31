@@ -40,7 +40,8 @@ export interface TankSessionTransport {
    * Older servers can reuse a version after deleting a record.
    */
   readonly put: (input: TankSessionPut) => Answer<TankSessionPutAnswer>;
-  readonly remove: (id: string) => Answer<TankSessionRemoveAnswer>;
+  /** Removes it only while it still has this version. */
+  readonly remove: (id: string, expectedVersion: number) => Answer<TankSessionRemoveAnswer>;
   readonly clear: (filter: TankSessionClearFilter) => Answer<TankSessionClearAnswer>;
 }
 
@@ -284,12 +285,12 @@ export function makeTankSessionTransport(
           (expectedVersion === 0 || bundle.version === expectedVersion + 1),
       );
     },
-    remove: (id) =>
-      isId(id)
+    remove: (id, expectedVersion) =>
+      isId(id) && Number.isSafeInteger(expectedVersion) && expectedVersion > 0
         ? send(
             {
               method: "DELETE",
-              path: `${BROWSER_SESSIONS_PATH}/${id}`,
+              path: `${BROWSER_SESSIONS_PATH}/${id}?expectedVersion=${expectedVersion}`,
               maxAnswer: MAX_SMALL_BYTES,
             },
             decodeTank.removeAnswer,

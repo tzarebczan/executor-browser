@@ -38,13 +38,13 @@ function replay<A>(response: { readonly status: number; readonly body: unknown }
   return { asked, answer };
 }
 
-const { id } = success.get.response.body.bundle;
+const { id, version } = success.get.response.body.bundle;
 const uses: Record<keyof typeof success, Use<unknown>> = {
   put: (sessions) => sessions.put(success.put.request.body as TankSessionPut),
   replace: (sessions) => sessions.put(success.replace.request.body as TankSessionPut),
   list: (sessions) => sessions.list({ workspaceId: "work" }),
   get: (sessions) => sessions.get(id),
-  remove: (sessions) => sessions.remove(id),
+  remove: (sessions) => sessions.remove(id, version),
   clear: (sessions) => sessions.clear({ workspaceId: "work" }),
 };
 

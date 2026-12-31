@@ -377,7 +377,7 @@ function makeTestHarness(initial: ExtensionStatus) {
               const { removal } = control;
               control.synced =
                 removal === "replaced"
-                  ? control.synced.map((site) => (site.id === id ? { ...site, id: "new" } : site))
+                  ? control.synced.map((site) => (site.id === id ? { ...site, version: 5 } : site))
                   : control.synced.filter((site) => site.id !== id);
               return { ok: true as const, outcome: removal };
             },
@@ -1777,6 +1777,7 @@ describe("panel UI", () => {
 
   const onTank = (patch: Partial<SyncedSite> = {}): SyncedSite => ({
     id: "bsess_1",
+    version: 4,
     origin: "https://github.com",
     host: "github.com",
     updatedAt: Date.now(),
@@ -1805,12 +1806,7 @@ describe("panel UI", () => {
 
   test.each([
     ["absent", "github.com was already gone from Tank.", "status", []],
-    [
-      "replaced",
-      "github.com was synced again meanwhile, so it is still in Tank.",
-      "alert",
-      ["new"],
-    ],
+    ["replaced", "github.com was synced again meanwhile, so it is still in Tank.", "alert", [5]],
   ] as const)("a removal that finds the site %s says so", async (removal, text, role, left) => {
     const { calls, control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
     control.synced = [onTank()];
@@ -1820,7 +1816,7 @@ describe("panel UI", () => {
     const said = await screen.findByText((content) => content.startsWith(text));
     expect(said.getAttribute("role")).toBe(role);
     expect(screen.queryByText("Removed github.com from Tank.")).toBeNull();
-    expect(control.synced.map(({ id }) => id)).toEqual(left);
+    expect(control.synced.map(({ version }) => version)).toEqual(left);
     // The new list is on screen: the next press is about what is there now.
     if (removal === "replaced") {
       control.removal = "removed";
@@ -1828,7 +1824,11 @@ describe("panel UI", () => {
       await press("Remove github.com from Tank");
       await screen.findByText("Removed github.com from Tank.");
       const asked = calls.filter((call) => call._tag === "RemoveSynced");
-      expect(asked.map((call) => call.id)).toEqual(["bsess_1", "new"]);
+      // Each press names the version that was on screen.
+      expect(asked.map(({ id, version }) => [id, version])).toEqual([
+        ["bsess_1", 4],
+        ["bsess_1", 5],
+      ]);
     }
   });
 
@@ -2016,6 +2016,7 @@ describe("panel UI", () => {
     control.synced = [
       {
         id: "bsess_1",
+        version: 4,
         origin: "https://github.com",
         host: "github.com",
         updatedAt: Date.now(),
@@ -2088,6 +2089,7 @@ describe("panel UI", () => {
     control.synced = [
       {
         id: "bsess_1",
+        version: 4,
         origin: "https://github.com",
         host: "github.com",
         updatedAt: Date.now(),
@@ -2122,6 +2124,7 @@ describe("panel UI", () => {
     control.synced = [
       {
         id: "bsess_1",
+        version: 4,
         origin: "https://github.com",
         host: "github.com",
         updatedAt: Date.now(),

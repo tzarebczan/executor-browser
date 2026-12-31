@@ -610,7 +610,8 @@ export function SessionSyncCard({
 
   const handleRemove = (site: SyncedSite) =>
     run("remove", async () => {
-      const exit = await removeSynced({ ...binding, id: site.id, origin: site.origin });
+      const { id, version, origin } = site;
+      const exit = await removeSynced({ ...binding, id, version, origin });
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       const replaced = exit.value === "replaced";
       if (!replaced) {
