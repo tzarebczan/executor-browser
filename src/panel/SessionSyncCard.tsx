@@ -12,6 +12,7 @@ import {
   type SyncReceipt,
   type SyncReceipts,
   type SyncSite,
+  type SyncBinding,
   type SyncedSite,
   type SyncedSites,
   type SyncWhat,
@@ -392,15 +393,13 @@ type Operation = "review" | "push" | "apply" | "key" | "list" | "remove" | "clea
 interface Notice {
   readonly text: string;
   readonly bad: boolean;
+  /** What went wrong after what `text` says was done. */
+  readonly problem?: string | undefined;
 }
 
-/** What a notice speaks about. Under another workspace, server or sign-in it says nothing. */
-const scopeOf = (settings: RedactedSettings): string =>
-  JSON.stringify([
-    settings.executorUrl,
-    settings.credentialGeneration,
-    settings.sessionSync.workspaceId,
-  ]);
+/** What an answer or a notice speaks about. Under another workspace, server or sign-in it is not shown. */
+const scopeOf = ({ executorUrl, credentialGeneration, workspaceId }: SyncBinding): string =>
+  JSON.stringify([executorUrl, credentialGeneration, workspaceId]);
 
 export function SessionSyncCard({
   atoms,
@@ -429,9 +428,9 @@ export function SessionSyncCard({
   const removeSynced = useAtomSet(atoms.removeSyncedAtom, { mode: "promiseExit" });
   const clearSynced = useAtomSet(atoms.clearSyncedAtom, { mode: "promiseExit" });
 
-  const [synced, setSynced] = useState<SyncedSites | null>(null);
-  /** Known here before the status says so; until then "Sync now" must not send them again. */
-  const [takenAway, setTakenAway] = useState<ReadonlySet<string>>(new Set());
+  const statusRead = useAtomSet(atoms.statusReadAtom, { mode: "promiseExit" });
+
+  const [listed, setListed] = useState<SyncedSites | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -444,7 +443,9 @@ export function SessionSyncCard({
   const lastSave = useRef<Promise<unknown>>(Promise.resolve());
 
   const binding = syncBinding(settings);
-  const scope = scopeOf(settings);
+  const scope = scopeOf(binding);
+  /** The one place that decides whether a list is of what the panel shows. */
+  const synced = listed && scopeOf(listed) === scope ? listed : null;
   const what = JSON.stringify(policy.what);
   const latest = useRef(settings);
   useEffect(() => {
@@ -457,8 +458,7 @@ export function SessionSyncCard({
     setReviewed({ binding, scope, what });
     if (reviewed.scope !== scope) {
       setNotice((current) => (current?.scope === null ? current : null));
-      setSynced(null);
-      setTakenAway(new Set());
+      setListed(null);
       setConfirmClear(false);
     }
     // Which sites are found, and which look signed in, depends on the kinds of data.
@@ -555,7 +555,7 @@ export function SessionSyncCard({
           text: "Sync settings changed meanwhile. Review the sites again.",
           bad: true,
           // It is about the change itself, so it belongs to what is shown now.
-          scope: scopeOf(latest.current),
+          scope: scopeOf(syncBinding(latest.current)),
         };
       }
       setSites(exit.value.sites);
@@ -573,29 +573,43 @@ export function SessionSyncCard({
       return next;
     });
 
-  /** What Tank has now, as long as the panel still shows the same workspace. */
-  const readSynced = async (): Promise<Notice | SyncedSites> => {
-    const exit = await listSynced(syncBinding(latest.current));
+  /** What Tank has now. Null when the panel has gone on to another workspace, which is not asked for here. */
+  const readSynced = async (): Promise<Notice | SyncedSites | null> => {
+    const now = syncBinding(latest.current);
+    if (scopeOf(now) !== scope) return null;
+    const exit = await listSynced(now);
     if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
-    if (scopeOf(latest.current) === scope) setSynced(exit.value);
+    setListed(exit.value);
     return exit.value;
+  };
+
+  /**
+   * After a confirmed removal: the rows go at once, and what is chosen and what is in Tank is read
+   * again. Until then the operation goes on, so "Sync now" can't send what was just taken out.
+   */
+  const readAfterRemoval = async (gone: (site: SyncedSite) => boolean) => {
+    setListed((list) => list && { ...list, sites: list.sites.filter((site) => !gone(site)) });
+    const [answer] = await Promise.all([readSynced(), statusRead()]);
+    return answer && "text" in answer
+      ? { problem: `The list could not be read again: ${answer.text}` }
+      : { sites: answer?.sites };
   };
 
   const handleList = () =>
     run("list", async () => {
       const answer = await readSynced();
-      return "text" in answer ? answer : null;
+      return answer && "text" in answer ? answer : null;
     });
 
   /** The question names the number, so it is asked for first. */
   const handleAskClear = () =>
     run("list", async () => {
       const answer = await readSynced();
-      if ("text" in answer) return answer;
+      if (!answer || "text" in answer) return answer;
       if (answer.sites.length === 0) {
         return { text: "Nothing is synced in this workspace.", bad: false };
       }
-      if (scopeOf(latest.current) === scope) setConfirmClear(true);
+      setConfirmClear(true);
       return null;
     });
 
@@ -605,12 +619,9 @@ export function SessionSyncCard({
       setConfirmClear(false);
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       // What was picked before must not go straight back with one more press.
-      if (scopeOf(latest.current) === scope) {
-        closeDrawer();
-        setTakenAway((gone) => new Set([...gone, ...chosen]));
-      }
-      await readSynced();
-      return { text: `Removed ${plural(exit.value)} from Tank.`, bad: false };
+      closeDrawer();
+      const { problem } = await readAfterRemoval(() => true);
+      return { text: `Removed ${plural(exit.value)} from Tank.`, bad: false, problem };
     });
 
   const handleRemove = (site: SyncedSite) =>
@@ -619,19 +630,21 @@ export function SessionSyncCard({
       const exit = await removeSynced({ ...binding, id, version, origin });
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       const replaced = exit.value === "replaced";
-      // The same site of another workspace stays chosen there.
-      if (!replaced && scopeOf(latest.current) === scope) {
-        setSelected((current) => new Set([...current].filter((origin) => origin !== site.origin)));
-        setTakenAway((gone) => new Set([...gone, site.origin]));
+      if (!replaced) setSelected((picked) => new Set([...picked].filter((one) => one !== origin)));
+      const now = await readAfterRemoval((other) => !replaced && other.origin === origin);
+      if (replaced) {
+        // Another browser may have taken that one out too, while the list was read.
+        const there = now.sites?.some((other) => other.origin === origin);
+        const text = there
+          ? `${site.host} was synced again meanwhile, so it is still in Tank. Press Remove again to take it out.`
+          : `${site.host} was synced again meanwhile, so it was not removed.`;
+        return { text, bad: there !== false, problem: now.problem };
       }
-      const answer = await readSynced();
-      if ("text" in answer) return answer;
-      const text = replaced
-        ? `${site.host} was synced again meanwhile, so it is still in Tank. Press Remove again to take it out.`
-        : exit.value === "absent"
+      const text =
+        exit.value === "absent"
           ? `${site.host} was already gone from Tank.`
           : `Removed ${site.host} from Tank.`;
-      return { text, bad: replaced };
+      return { text, bad: false, problem: now.problem };
     });
 
   const handlePush = (origins: readonly string[]) =>
@@ -639,11 +652,10 @@ export function SessionSyncCard({
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await push({ ...binding, origins });
-      setTakenAway((gone) => new Set([...gone].filter((origin) => !origins.includes(origin))));
       if (Exit.isFailure(exit)) return syncFailure(exit);
       closeDrawer();
-      // A list that is open would otherwise show how things were.
-      if (synced) await readSynced();
+      // A list that is open would otherwise show how things were, and "Sync now" send the old choice.
+      await Promise.all([synced && readSynced(), statusRead()]);
       const text = receiptNotice(exit.value);
       return text ? { text, bad: hasProblem(exit.value) } : null;
     });
@@ -687,10 +699,10 @@ export function SessionSyncCard({
     keySeen.current = keyChanges;
     if (!synced) return;
     const readAgain = async (): Promise<Notice | null> => {
-      setSynced(null);
+      setListed(null);
       setConfirmClear(false);
       const answer = await readSynced();
-      if (!("text" in answer)) return null;
+      if (!answer || !("text" in answer)) return null;
       const text = `The sync key changed, but the synced sessions could not be read again: ${answer.text}`;
       return { text, bad: true };
     };
@@ -702,7 +714,7 @@ export function SessionSyncCard({
   // An exclusion of the whole parent domain also protects its other sites, so it is not undone here.
   const wider = activeExclusions.find((domain) => domain !== activeHost);
   const ready = policy.enabled && policy.sharedAccessConfirmed;
-  const again = chosen.filter((origin) => !takenAway.has(origin) && policyAllows(origin, policy));
+  const again = chosen.filter((origin) => policyAllows(origin, policy));
 
   const dataLabels =
     WHAT.filter(([key]) => policy.what[key])
@@ -914,6 +926,11 @@ export function SessionSyncCard({
           className={cn("text-xs", notice.bad ? "text-destructive" : "text-muted-foreground")}
         >
           {notice.text}
+        </p>
+      )}
+      {notice?.problem && notice.scope === scope && (
+        <p role="alert" className="text-xs text-destructive">
+          {notice.problem}
         </p>
       )}
 

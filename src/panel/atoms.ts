@@ -41,6 +41,14 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     )
     .pipe(Atom.keepAlive);
 
+  /**
+   * Waits for the status that was asked for last. A refresh gives up the request before it, so after a
+   * change this is never an answer from before the change.
+   */
+  const statusReadAtom = runtime.fn((_: void, get) =>
+    get.result(statusAtom, { suspendOnWaiting: true }).pipe(Effect.asVoid),
+  );
+
   const detectAtom = runtime.fn((candidates: readonly string[], get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
@@ -303,6 +311,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
 
   return {
     statusAtom,
+    statusReadAtom,
     detectAtom,
     discoverOAuthAtom,
     startDeviceSignInAtom,

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { Effect, Layer, Match } from "effect";
 import { afterEach, describe, expect, test } from "vitest";
 import { BROWSER_TOOL_NAMES } from "../src/contracts/protocol.ts";
-import type { ExtensionRpcError } from "../src/contracts/errors.ts";
+import { ExtensionRpcError } from "../src/contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../src/contracts/rpc.ts";
 import {
   SESSION_SYNC_DEFAULTS,
@@ -162,6 +162,17 @@ function makeTestHarness(initial: ExtensionStatus) {
       changed();
     },
     synced: [] as SyncedSite[],
+    /** In workspaces that have a list of their own. */
+    syncedElsewhere: {} as Record<string, SyncedSite[]>,
+    listError: "",
+    statusFails: false,
+    /** Something is stored, so every panel asks for the status again. */
+    changed: () => changed(),
+    /** Another panel sends these sites. */
+    chooseElsewhere: (chosenSites: readonly string[]) => {
+      current = { ...current, chosenSites };
+      changed();
+    },
     otherWorkspaces: [] as Array<{ id: string; count: number }>,
     pauseFails: false,
     /** What the background says about a workspace that it could only forget in part. */
@@ -200,6 +211,12 @@ function makeTestHarness(initial: ExtensionStatus) {
       changed();
     },
   };
+  /** As the background does before Tank is asked. This one knows the choice of the workspace in use. */
+  const forget = (workspaceId: string, gone: (origin: string) => boolean) => {
+    if (workspaceId !== current.settings.sessionSync.workspaceId) return;
+    const chosenSites = (current.chosenSites ?? []).filter((origin) => !gone(origin));
+    current = { ...current, chosenSites };
+  };
   const layer = Layer.succeed(ExtensionClient, {
     call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
       Effect.gen(function* () {
@@ -214,6 +231,11 @@ function makeTestHarness(initial: ExtensionStatus) {
         }
         const gate = control.gates[request._tag];
         const early = gate ? syncBinding(current.settings) : null;
+        if (control.statusFails && request._tag === "GetStatus") {
+          return yield* new ExtensionRpcError({ message: "No answer." });
+        }
+        // A status says how things were when it was asked for.
+        const status = current;
         if (gate) yield* Effect.promise(() => gate);
         if (request._tag === "DiscoverSyncSites" && early) control.discoveredUnder = early;
         if (
@@ -228,7 +250,7 @@ function makeTestHarness(initial: ExtensionStatus) {
         }
         const result = Match.value(request as RuntimeRequest).pipe(
           Match.tagsExhaustive({
-            GetStatus: () => current,
+            GetStatus: () => status,
             SaveSettings: ({ settings }) => {
               current = {
                 ...current,
@@ -360,6 +382,7 @@ function makeTestHarness(initial: ExtensionStatus) {
               };
               current = {
                 ...current,
+                chosenSites: origins,
                 receiptsByWorkspace: { ...current.receiptsByWorkspace, [workspaceId]: receipt },
               };
               return { ok: true as const, receipt };
@@ -368,22 +391,27 @@ function makeTestHarness(initial: ExtensionStatus) {
               ok: false as const,
               error: "There is nothing newer to apply.",
             }),
-            ListSynced: ({ _tag, ...binding }) => ({
-              ok: true as const,
-              ...binding,
-              sites: control.synced,
-              otherWorkspaces: control.otherWorkspaces,
-            }),
-            RemoveSynced: ({ id }) => {
+            ListSynced: ({ _tag, ...binding }) =>
+              control.listError
+                ? { ok: false as const, error: control.listError }
+                : {
+                    ok: true as const,
+                    ...binding,
+                    sites: control.syncedElsewhere[binding.workspaceId] ?? control.synced,
+                    otherWorkspaces: control.otherWorkspaces,
+                  },
+            RemoveSynced: ({ id, origin, workspaceId }) => {
               const { removal, removalError } = control;
               if (removalError) return { ok: false as const, error: removalError };
+              if (removal !== "replaced") forget(workspaceId, (chosen) => chosen === origin);
               control.synced =
                 removal === "replaced"
                   ? control.synced.map((site) => (site.id === id ? { ...site, version: 5 } : site))
                   : control.synced.filter((site) => site.id !== id);
               return { ok: true as const, outcome: removal };
             },
-            ClearSynced: () => {
+            ClearSynced: ({ workspaceId }) => {
+              forget(workspaceId, () => true);
               const count = control.synced.length;
               control.synced = [];
               return { ok: true as const, count };
@@ -2187,30 +2215,189 @@ describe("panel UI", () => {
     expect(keysSent(calls)).toEqual([]);
   });
 
-  test("a removed site is out of Sync now before the status is read again", async () => {
-    // This status goes on naming both sites, as one that is still on its way would.
-    const { calls, control } = renderPanel(
-      makeStatus({ chosenSites: ["https://github.com", "https://linear.app"] }),
-    );
-    control.synced = [
-      {
-        id: "bsess_1",
-        version: 4,
-        origin: "https://github.com",
-        host: "github.com",
-        updatedAt: Date.now(),
-        bytes: 10,
-        from: "Laptop",
-        ownKey: true,
-      },
-    ];
+  const GITHUB = "https://github.com";
+  const LINEAR = "https://linear.app";
+  const pushed = (calls: readonly RuntimeRequest[]) =>
+    calls.flatMap((call) => (call._tag === "PushSessions" ? [call.origins] : []));
+
+  test.each(["Remove", "Clear"] as const)(
+    "after %s, Sync now waits for a status that was asked for after it",
+    async (what) => {
+      const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+      control.synced = [onTank()];
+      await press("Refresh");
+      await screen.findByText("github.com");
+      if (what === "Clear") await press("Clear synced sessions");
+      // One from before is still on its way, and names both sites.
+      const before = gate();
+      control.gates.GetStatus = before.promise;
+      act(() => control.changed());
+      const after = gate();
+      control.gates.GetStatus = after.promise;
+      await press(what === "Remove" ? "Remove github.com from Tank" : "Clear");
+      // The row goes at once.
+      await waitFor(() => expect(screen.queryByText("github.com")).toBeNull());
+      before.open();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      expect(isDisabled("Sync now")).toBe(true);
+      after.open();
+      await screen.findByText(/^Removed /);
+      if (what === "Clear") return void expect(screen.queryByText("Sync now")).toBeNull();
+      await press("Sync now");
+      await waitFor(() => expect(pushed(calls)).toEqual([[LINEAR]]));
+    },
+  );
+
+  test("a site that is chosen again in another panel is in Sync now again", async () => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB] }));
+    control.synced = [onTank()];
     await press("Refresh");
     await press("Remove github.com from Tank");
     await screen.findByText("Removed github.com from Tank.");
+    expect(screen.queryByText("Sync now")).toBeNull();
+    act(() => control.chooseElsewhere([GITHUB]));
     await press("Sync now");
-    await waitFor(() => {
-      const sent = calls.filter((call) => call._tag === "PushSessions");
-      expect(sent.map((call) => call.origins)).toEqual([["https://linear.app"]]);
-    });
+    await waitFor(() => expect(pushed(calls)).toEqual([[GITHUB]]));
+  });
+
+  test("without a status after a removal nothing is offered to sync now", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    control.synced = [onTank()];
+    await press("Refresh");
+    await screen.findByText("github.com");
+    control.statusFails = true;
+    await press("Remove github.com from Tank");
+    await screen.findByText("Removed github.com from Tank.");
+    await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+    expect(screen.queryByText("Sync now")).toBeNull();
+    control.statusFails = false;
+    act(() => control.changed());
+    await screen.findByText("Sync now");
+  });
+
+  test("a removed site is not still picked in an open review, and the others are", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    await press("Refresh");
+    await press("Choose sites to sync");
+    await press("Select signed-in (2)");
+    await press("Remove github.com from Tank");
+    await press("Sync 1 site");
+    await waitFor(() => expect(pushed(calls)).toEqual([[LINEAR]]));
+  });
+
+  test("after a sync, Sync now sends the new choice", async () => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    await press("Change sites");
+    await press("linear.app");
+    const held = gate();
+    control.gates.GetStatus = held.promise;
+    await press("Sync 1 site");
+    await waitFor(() => expect(isDisabled("Sync now")).toBe(true));
+    held.open();
+    await waitFor(() => expect(isDisabled("Sync now")).toBe(false));
+    await press("Sync now");
+    await waitFor(() => expect(pushed(calls)).toEqual([[GITHUB], [GITHUB]]));
+  });
+
+  test.each(["Remove", "Clear"] as const)(
+    "%s never puts the sites of another workspace on screen",
+    async (what) => {
+      const { calls, control } = renderPanel(makeStatus());
+      control.synced = [onTank()];
+      control.syncedElsewhere.work = [onTank({ origin: LINEAR, host: "linear.app" })];
+      await press("Refresh");
+      await screen.findByText("github.com");
+      if (what === "Clear") await press("Clear synced sessions");
+      const removal = gate();
+      control.gates[`${what}Synced`] = removal.promise;
+      await press(what === "Remove" ? "Remove github.com from Tank" : "Clear");
+      const list = gate();
+      control.gates.ListSynced = list.promise;
+      control.patchElsewhere({ addWorkspace: "work", workspaceId: "work" });
+      await waitFor(() => expect(workspacePicker().value).toBe("work"));
+      removal.open();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+      control.patchElsewhere({ workspaceId: "default" });
+      await waitFor(() => expect(workspacePicker().value).toBe("default"));
+      list.open();
+      await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+      expect(screen.queryByText("linear.app")).toBeNull();
+      const asked = calls.flatMap((call) => (call._tag === "ListSynced" ? [call.workspaceId] : []));
+      expect(new Set(asked)).toEqual(new Set(["default"]));
+    },
+  );
+
+  test("a list that comes after a switch is not shown in the other workspace", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    const list = gate();
+    control.gates.ListSynced = list.promise;
+    await press("Refresh");
+    control.patchElsewhere({ addWorkspace: "work", workspaceId: "work" });
+    await waitFor(() => expect(workspacePicker().value).toBe("work"));
+    list.open();
+    await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+    expect(screen.queryByText("github.com")).toBeNull();
+    await screen.findByText("Not read yet");
+  });
+
+  test("a newer copy that is gone by the time the list is read is not said to be in Tank", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    control.removal = "replaced";
+    await press("Refresh");
+    await screen.findByText("github.com");
+    const list = gate();
+    control.gates.ListSynced = list.promise;
+    await press("Remove github.com from Tank");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    // Cleared in another panel.
+    control.synced = [];
+    list.open();
+    const said = await screen.findByText(
+      "github.com was synced again meanwhile, so it was not removed.",
+    );
+    expect(said.getAttribute("role")).toBe("status");
+    expect(screen.queryByText(/still in Tank/)).toBeNull();
+  });
+
+  test.each(["Remove", "Clear"] as const)(
+    "%s takes the row away also when the list can't be read again, and says both",
+    async (what) => {
+      const { control } = renderPanel(makeStatus());
+      control.synced = [onTank()];
+      await press("Refresh");
+      await screen.findByText("github.com");
+      if (what === "Clear") await press("Clear synced sessions");
+      await screen.findByRole("button", { name: what === "Clear" ? "Clear" : "Refresh" });
+      control.listError = "Tank did not answer.";
+      await press(what === "Remove" ? "Remove github.com from Tank" : "Clear");
+      const said = await screen.findByText(
+        what === "Remove" ? "Removed github.com from Tank." : "Removed 1 site from Tank.",
+      );
+      expect(said.getAttribute("role")).toBe("status");
+      expect((await screen.findByRole("alert")).textContent).toBe(
+        "The list could not be read again: Tank did not answer.",
+      );
+      expect(screen.queryByText("github.com")).toBeNull();
+      // The next list takes its place.
+      control.listError = "";
+      await press("Refresh");
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    },
+  );
+
+  test("a newer copy stays in its row when the list can't be read again", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    control.removal = "replaced";
+    await press("Refresh");
+    await screen.findByText("github.com");
+    control.listError = "Tank did not answer.";
+    await press("Remove github.com from Tank");
+    await screen.findByText("github.com was synced again meanwhile, so it was not removed.");
+    await screen.findByText("The list could not be read again: Tank did not answer.");
+    expect(screen.queryByText("github.com")).toBeTruthy();
   });
 });
