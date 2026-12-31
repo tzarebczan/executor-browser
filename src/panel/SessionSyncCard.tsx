@@ -2,7 +2,7 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Exit } from "effect";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   SENSITIVE_DOMAINS,
   SESSION_SYNC_DEFAULTS,
@@ -431,7 +431,8 @@ export function SessionSyncCard({
   const statusRead = useAtomSet(atoms.statusReadAtom, { mode: "promiseExit" });
 
   const [listed, setListed] = useState<SyncedSites | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
+  /** The workspace that the question of "Clear" was asked in. It is shown only there. */
+  const [confirmClear, setConfirmClear] = useState<string | null>(null);
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   /** Its scope is null when it is about none of what is shown, so that a switch can't hide it. */
@@ -448,7 +449,8 @@ export function SessionSyncCard({
   const synced = listed && scopeOf(listed) === scope ? listed : null;
   const what = JSON.stringify(policy.what);
   const latest = useRef(settings);
-  useEffect(() => {
+  // Before anything else runs, so that no answer is taken for a workspace that has just been left.
+  useLayoutEffect(() => {
     latest.current = settings;
   }, [settings]);
 
@@ -459,7 +461,7 @@ export function SessionSyncCard({
     if (reviewed.scope !== scope) {
       setNotice((current) => (current?.scope === null ? current : null));
       setListed(null);
-      setConfirmClear(false);
+      setConfirmClear(null);
     }
     // Which sites are found, and which look signed in, depends on the kinds of data.
     if (!policy.enabled || reviewed.scope !== scope || reviewed.what !== what) {
@@ -609,15 +611,19 @@ export function SessionSyncCard({
       if (answer.sites.length === 0) {
         return { text: "Nothing is synced in this workspace.", bad: false };
       }
-      setConfirmClear(true);
+      setConfirmClear(scope);
       return null;
     });
 
   const handleClear = () =>
     run("clear", async () => {
       const exit = await clearSynced(binding);
-      setConfirmClear(false);
-      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      setConfirmClear(null);
+      if (Exit.isFailure(exit)) {
+        // The choice was forgotten before Tank was asked.
+        await statusRead();
+        return { text: failureText(exit), bad: true };
+      }
       // What was picked before must not go straight back with one more press.
       closeDrawer();
       const { problem } = await readAfterRemoval(() => true);
@@ -700,7 +706,7 @@ export function SessionSyncCard({
     if (!synced) return;
     const readAgain = async (): Promise<Notice | null> => {
       setListed(null);
-      setConfirmClear(false);
+      setConfirmClear(null);
       const answer = await readSynced();
       if (!answer || !("text" in answer)) return null;
       const text = `The sync key changed, but the synced sessions could not be read again: ${answer.text}`;
@@ -1037,7 +1043,7 @@ export function SessionSyncCard({
         </details>
       )}
 
-      {confirmClear && synced ? (
+      {confirmClear === scope && synced ? (
         <div
           role="group"
           aria-label="Confirm clearing"
@@ -1068,7 +1074,7 @@ export function SessionSyncCard({
               variant="outline"
               size="sm"
               disabled={busy}
-              onClick={() => setConfirmClear(false)}
+              onClick={() => setConfirmClear(null)}
             >
               Keep
             </Button>

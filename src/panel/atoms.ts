@@ -248,9 +248,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
       const { count } = yield* accepted(yield* client.call({ _tag: "ClearSynced", ...binding }));
-      get.refresh(statusAtom);
       return count;
-    }),
+      // Also after a failure: the choice of sites is forgotten before Tank is asked.
+    }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const setAgentsPausedAtom = runtime.fn(

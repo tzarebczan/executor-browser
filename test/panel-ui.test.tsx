@@ -165,6 +165,7 @@ function makeTestHarness(initial: ExtensionStatus) {
     /** In workspaces that have a list of their own. */
     syncedElsewhere: {} as Record<string, SyncedSite[]>,
     listError: "",
+    clearAnswerLost: false,
     statusFails: false,
     /** Something is stored, so every panel asks for the status again. */
     changed: () => changed(),
@@ -414,7 +415,9 @@ function makeTestHarness(initial: ExtensionStatus) {
               forget(workspaceId, () => true);
               const count = control.synced.length;
               control.synced = [];
-              return { ok: true as const, count };
+              return control.clearAnswerLost
+                ? { ok: false as const, error: "Tank did not answer." }
+                : { ok: true as const, count };
             },
             SetAgentsPaused: ({ paused }) => {
               if (control.pauseFails) {
@@ -2340,6 +2343,38 @@ describe("panel UI", () => {
     await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
     expect(screen.queryByText("github.com")).toBeNull();
     await screen.findByText("Not read yet");
+  });
+
+  test("the question of Clear is not asked in a workspace that is opened meanwhile", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    control.syncedElsewhere.work = [onTank({ origin: LINEAR, host: "linear.app" })];
+    const list = gate();
+    control.gates.ListSynced = list.promise;
+    await press("Clear synced sessions");
+    control.patchElsewhere({ addWorkspace: "work", workspaceId: "work" });
+    await waitFor(() => expect(workspacePicker().value).toBe("work"));
+    list.open();
+    await waitFor(() => expect(isDisabled("Refresh")).toBe(false));
+    await press("Refresh");
+    await screen.findByText("linear.app");
+    expect(screen.queryByRole("group", { name: "Confirm clearing" })).toBeNull();
+  });
+
+  test("after a Clear whose answer is lost, Sync now does not offer the old choice", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    control.synced = [onTank()];
+    control.clearAnswerLost = true;
+    await press("Clear synced sessions");
+    const status = gate();
+    control.gates.GetStatus = status.promise;
+    await press("Clear");
+    await waitFor(() => expect(control.synced).toEqual([]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(isDisabled("Sync now")).toBe(true);
+    status.open();
+    expect((await screen.findByText("Tank did not answer.")).getAttribute("role")).toBe("alert");
+    expect(screen.queryByRole("button", { name: "Sync now" })).toBeNull();
   });
 
   test("a newer copy that is gone by the time the list is read is not said to be in Tank", async () => {
