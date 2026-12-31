@@ -398,6 +398,19 @@ describe("Tank's browser sessions over HTTP", () => {
     }
     reply = { status: 404, body: "<html>" };
     expect((await list()).code).toBe("unsupported");
+    // The words of a failed removal are about removing, and an older Tank is named as the reason.
+    const remove = () => failure(call((s) => s.remove(`bsess_${"1".repeat(32)}`, 1)));
+    for (const [status, code] of cases) {
+      // Only a send meets the limit.
+      if (code === "browser_sessions.limit") continue;
+      reply = { status, body: JSON.stringify({ code }) };
+      const { message } = await remove();
+      expect(message, `${status} ${code}`).not.toMatch(/sync/i);
+      const older = [400, 405].includes(status) || code === "not_found";
+      expect(message === "This Tank can't remove one site yet. Update Tank, then try again.").toBe(
+        older,
+      );
+    }
     reply = { status: 302, body: "", headers: { location: "https://evil.example/" } };
     expect((await list()).code).toBe("unreachable");
   });

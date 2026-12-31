@@ -1086,7 +1086,8 @@ export const SessionSyncLive = Layer.effect(
           return found;
         }
         yield* stored(choiceIn(settings));
-        // Tank compares the version in the removal itself, so a newer copy always stays.
+        // Tank compares the version in the removal itself. One that lacks this check may still remove
+        // a copy that came after the look.
         const removed = yield* tank.remove(id, version).pipe(
           Effect.as(true),
           Effect.catch((error) =>

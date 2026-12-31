@@ -377,7 +377,10 @@ function SyncedRow({
         size="xs"
         aria-label={`Remove ${site.host} from Tank`}
         disabled={disabled}
-        onClick={onRemove}
+        // After the first click another copy or another site may be here, so a double click is one press.
+        onClick={(event) => {
+          if (event.detail <= 1) onRemove();
+        }}
       >
         Remove
       </Button>
@@ -602,8 +605,10 @@ export function SessionSyncCard({
       setConfirmClear(false);
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       // What was picked before must not go straight back with one more press.
-      closeDrawer();
-      setTakenAway((gone) => new Set([...gone, ...chosen]));
+      if (scopeOf(latest.current) === scope) {
+        closeDrawer();
+        setTakenAway((gone) => new Set([...gone, ...chosen]));
+      }
       await readSynced();
       return { text: `Removed ${plural(exit.value)} from Tank.`, bad: false };
     });
@@ -614,7 +619,8 @@ export function SessionSyncCard({
       const exit = await removeSynced({ ...binding, id, version, origin });
       if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
       const replaced = exit.value === "replaced";
-      if (!replaced) {
+      // The same site of another workspace stays chosen there.
+      if (!replaced && scopeOf(latest.current) === scope) {
         setSelected((current) => new Set([...current].filter((origin) => origin !== site.origin)));
         setTakenAway((gone) => new Set([...gone, site.origin]));
       }

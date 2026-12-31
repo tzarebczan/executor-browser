@@ -1500,7 +1500,7 @@ describe("apply from Tank", () => {
     };
     expect(await failure(run((sync) => apply(sync)))).toMatchObject({
       code: "store_unavailable",
-      message: "Tank can't read or save synced sessions right now.",
+      message: "Tank can't read or save its sessions right now.",
     });
     // The list and two bundles. The third was not asked for.
     expect(world.requests).toHaveLength(3);

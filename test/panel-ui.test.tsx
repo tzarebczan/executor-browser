@@ -173,6 +173,7 @@ function makeTestHarness(initial: ExtensionStatus) {
     },
     /** What a removal finds in Tank. */
     removal: "removed" as "removed" | "absent" | "replaced",
+    removalError: null as string | null,
     /** What the browser says about the shortcut: "" for none, null when it can't tell. */
     shortcut: "Alt+Shift+P" as string | null,
     /** Another press of the shortcut, or of the button in a second window. */
@@ -374,7 +375,8 @@ function makeTestHarness(initial: ExtensionStatus) {
               otherWorkspaces: control.otherWorkspaces,
             }),
             RemoveSynced: ({ id }) => {
-              const { removal } = control;
+              const { removal, removalError } = control;
+              if (removalError) return { ok: false as const, error: removalError };
               control.synced =
                 removal === "replaced"
                   ? control.synced.map((site) => (site.id === id ? { ...site, version: 5 } : site))
@@ -1831,6 +1833,75 @@ describe("panel UI", () => {
       ]);
     }
   });
+
+  test("a double click on Remove is one press, whatever is under the pointer by then", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    const remove = (host: string) =>
+      screen.getByRole("button", { name: `Remove ${host} from Tank` });
+    const removals = () => calls.filter((call) => call._tag === "RemoveSynced").length;
+    const linear = onTank({ id: "bsess_2", origin: "https://linear.app", host: "linear.app" });
+    control.synced = [onTank(), linear];
+    control.removal = "replaced";
+    await press("Refresh");
+    await screen.findByText("github.com");
+    fireEvent.click(remove("github.com"), { detail: 1 });
+    await screen.findByText(/github\.com was synced again meanwhile/);
+    await waitFor(() => expect(isDisabled("Remove github.com from Tank")).toBe(false));
+    // The newer copy is in the same row now.
+    fireEvent.click(remove("github.com"), { detail: 2 });
+    control.removal = "removed";
+    fireEvent.click(remove("github.com"), { detail: 1 });
+    await screen.findByText("Removed github.com from Tank.");
+    await waitFor(() => expect(isDisabled("Remove linear.app from Tank")).toBe(false));
+    // The next site has moved up.
+    fireEvent.click(remove("linear.app"), { detail: 2 });
+    expect(removals()).toBe(2);
+    expect(control.synced).toEqual([linear]);
+    // The keyboard has no count of clicks.
+    fireEvent.click(remove("linear.app"), { detail: 0 });
+    await screen.findByText("Removed linear.app from Tank.");
+  });
+
+  test("a removal that fails says why, and leaves the row and the choice", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+    control.synced = [onTank()];
+    control.removalError = "This Tank can't remove one site yet. Update Tank, then try again.";
+    await press("Refresh");
+    await press("Remove github.com from Tank");
+    expect((await screen.findByText(control.removalError)).getAttribute("role")).toBe("alert");
+    await waitFor(() => expect(isDisabled("Remove github.com from Tank")).toBe(false));
+    expect(isDisabled("Sync now")).toBe(false);
+  });
+
+  test.each(["Remove", "Clear"])(
+    "%s in one workspace takes no choice away in the one that is opened meanwhile",
+    async (what) => {
+      const { calls, control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+      control.synced = [onTank()];
+      const held = gate();
+      if (what === "Remove") {
+        await press("Refresh");
+        control.gates.RemoveSynced = held.promise;
+        await press("Remove github.com from Tank");
+      } else {
+        await press("Clear synced sessions");
+        control.gates.ClearSynced = held.promise;
+        await press("Clear");
+      }
+      await waitFor(() => expect(calls.at(-1)?._tag).toBe(`${what}Synced`));
+      control.patchElsewhere({ addWorkspace: "work", workspaceId: "work" });
+      await waitFor(() => expect(workspacePicker().value).toBe("work"));
+      held.open();
+      await waitFor(() => expect(isDisabled("Sync now")).toBe(false));
+      await press("Sync now");
+      await waitFor(() =>
+        expect(calls.find((call) => call._tag === "PushSessions")).toMatchObject({
+          workspaceId: "work",
+          origins: ["https://github.com"],
+        }),
+      );
+    },
+  );
 
   test("another sync key marks the listed sessions anew, without a refresh", async () => {
     const { calls, control } = renderPanel(makeStatus());
