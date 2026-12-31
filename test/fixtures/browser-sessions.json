@@ -194,7 +194,7 @@
     "remove": {
       "request": {
         "method": "DELETE",
-        "path": "/v1/computer/browser-sessions/bsess_6dd04a46f9f9977635ed999da699f25c"
+        "path": "/v1/computer/browser-sessions/bsess_6dd04a46f9f9977635ed999da699f25c?expectedVersion=2"
       },
       "response": {
         "status": 200,

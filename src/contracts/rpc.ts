@@ -20,6 +20,7 @@ import {
   SessionSyncPatch,
   SyncBinding,
   SyncReceipts,
+  SyncedSite,
   type RemovalOutcome,
   type SyncDiscovery,
   type SyncErrorCode,
@@ -133,6 +134,7 @@ export const RuntimeRequest = Schema.Union([
   Schema.Struct({
     _tag: Schema.Literal("RemoveSynced"),
     ...SyncBinding.fields,
+    version: SyncedSite.fields.version,
     id: Schema.String,
     origin: Schema.String,
   }),

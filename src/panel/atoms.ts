@@ -2,7 +2,12 @@ import { Effect, Layer } from "effect";
 import { Atom } from "effect/reactivity";
 import { ExtensionRpcError } from "../contracts/errors.ts";
 import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
-import type { SessionSyncPatch, SyncBinding, SyncErrorCode } from "../contracts/session-sync.ts";
+import type {
+  SessionSyncPatch,
+  SyncBinding,
+  SyncedSite,
+  SyncErrorCode,
+} from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
 
 export interface ConnectInput {
@@ -35,6 +40,14 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
       }),
     )
     .pipe(Atom.keepAlive);
+
+  /**
+   * Waits for the status that was asked for last. A refresh gives up the request before it, so after a
+   * change this is never an answer from before the change.
+   */
+  const statusReadAtom = runtime.fn((_: void, get) =>
+    get.result(statusAtom, { suspendOnWaiting: true }).pipe(Effect.asVoid),
+  );
 
   const detectAtom = runtime.fn((candidates: readonly string[], get) =>
     Effect.gen(function* () {
@@ -222,7 +235,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
   );
 
   const removeSyncedAtom = runtime.fn(
-    (input: SyncBinding & { readonly id: string; readonly origin: string }, get) =>
+    (input: SyncBinding & Pick<SyncedSite, "id" | "version" | "origin">, get) =>
       Effect.gen(function* () {
         const client = yield* ExtensionClient;
         const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
@@ -235,9 +248,9 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
       const { count } = yield* accepted(yield* client.call({ _tag: "ClearSynced", ...binding }));
-      get.refresh(statusAtom);
       return count;
-    }),
+      // Also after a failure: the choice of sites is forgotten before Tank is asked.
+    }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const setAgentsPausedAtom = runtime.fn(
@@ -298,6 +311,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
 
   return {
     statusAtom,
+    statusReadAtom,
     detectAtom,
     discoverOAuthAtom,
     startDeviceSignInAtom,

@@ -1500,7 +1500,7 @@ describe("apply from Tank", () => {
     };
     expect(await failure(run((sync) => apply(sync)))).toMatchObject({
       code: "store_unavailable",
-      message: "Tank can't read or save synced sessions right now.",
+      message: "Tank can't read or save its sessions right now.",
     });
     // The list and two bundles. The third was not asked for.
     expect(world.requests).toHaveLength(3);
@@ -1791,6 +1791,39 @@ describe("what Tank has", () => {
       expect(world.tank.records()).toHaveLength(anew ? 1 : 0);
       // What is still in Tank is still chosen; what is gone is not.
       expect(await chosen()).toEqual(anew ? ["https://github.com"] : []);
+      world.tank.keep([]);
+    }
+  });
+
+  test("a removal takes only the version on screen, and the next press the newer one", async () => {
+    for (const when of ["before the look", "between the look and the removal"]) {
+      await run((sync) => push(sync, SITES));
+      const seen = (await run(list)).sites.find(({ host }) => host === "github.com")!;
+      const { handle } = world.tank;
+      // Another browser sends the site again: the same id, one version more.
+      const newer = () => world.tank.bump("default", "https://github.com");
+      if (when === "before the look") newer();
+      else {
+        let once = true;
+        world.tank.handle = (request) => {
+          if (request.method === "DELETE" && once) {
+            once = false;
+            newer();
+          }
+          return handle.call(world.tank, request);
+        };
+      }
+      const remove = (site: typeof seen) => run((sync) => sync.removeSynced(binding(), site));
+      world.requests = [];
+      expect(await remove(seen), when).toBe("replaced");
+      expect(written()).toHaveLength(when === "before the look" ? 0 : 1);
+      world.tank.handle = handle;
+      const now = (await run(list)).sites.find(({ host }) => host === "github.com")!;
+      expect(now).toMatchObject({ id: seen.id, version: seen.version + 1 });
+      expect(await chosen()).toEqual(SITES);
+      expect(await remove(now), when).toBe("removed");
+      expect(world.tank.records().map(({ origin }) => origin)).toEqual(["https://news.example"]);
+      expect(await chosen()).toEqual(["https://news.example"]);
       world.tank.keep([]);
     }
   });

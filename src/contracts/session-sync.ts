@@ -241,6 +241,7 @@ export interface SyncDiscovery extends SyncBinding {
 /** One site as Tank has it, without what was sealed. */
 export const SyncedSite = Schema.Struct({
   id: Schema.String,
+  version: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
   origin: Schema.String,
   host: Schema.String,
   updatedAt: Schema.Number,
@@ -258,7 +259,7 @@ export interface SyncedSites extends SyncBinding {
   readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 
-/** "replaced": the site was synced again meanwhile, under a new id, and is still in Tank. */
+/** "replaced": the site was synced again meanwhile, so a copy that the user has not seen is in Tank. */
 export type RemovalOutcome = "removed" | "absent" | "replaced";
 
 export const SyncErrorCode = Schema.Literals([

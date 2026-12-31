@@ -1419,9 +1419,11 @@ const handleRequest = (request: RuntimeRequest) =>
           sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       ListSynced: ({ _tag, ...binding }) => answerSync((sync) => sync.listSynced(binding)),
-      RemoveSynced: ({ _tag, id, origin, ...binding }) =>
+      RemoveSynced: ({ _tag, id, version, origin, ...binding }) =>
         answerSync((sync) =>
-          sync.removeSynced(binding, { id, origin }).pipe(Effect.map((outcome) => ({ outcome }))),
+          sync
+            .removeSynced(binding, { id, version, origin })
+            .pipe(Effect.map((outcome) => ({ outcome }))),
         ),
       ClearSynced: ({ _tag, ...binding }) =>
         answerSync((sync) => sync.clearSynced(binding).pipe(Effect.map((count) => ({ count })))),

@@ -40,7 +40,8 @@ export interface TankSessionTransport {
    * Older servers can reuse a version after deleting a record.
    */
   readonly put: (input: TankSessionPut) => Answer<TankSessionPutAnswer>;
-  readonly remove: (id: string) => Answer<TankSessionRemoveAnswer>;
+  /** Removes it only while it still has this version. */
+  readonly remove: (id: string, expectedVersion: number) => Answer<TankSessionRemoveAnswer>;
   readonly clear: (filter: TankSessionClearFilter) => Answer<TankSessionClearAnswer>;
 }
 
@@ -121,8 +122,11 @@ const codeOf = (body: unknown): unknown =>
  */
 const REFUSED: ReadonlySet<number> = new Set([400, 401, 403, 404, 405, 409, 413, 415, 422, 429]);
 
-/** By the status and, where one status has two meanings, by Tank's own code. */
-function refusalOf(status: number, code: unknown): SessionSyncError {
+/**
+ * By the status and, where one status has two meanings, by Tank's own code. The words fit a list, a
+ * removal and a sync alike.
+ */
+function refusalOf(status: number, code: unknown, removesOne: boolean): SessionSyncError {
   if (code === "browser_sessions.version_conflict" && status === 409) {
     return syncError("conflict", "Another browser changed this session in Tank meanwhile.");
   }
@@ -136,13 +140,20 @@ function refusalOf(status: number, code: unknown): SessionSyncError {
     return syncError("forbidden", "This Tank does not accept requests from the extension yet.");
   }
   if (code === "browser_sessions.store_unavailable") {
-    return syncError("store_unavailable", "Tank can't read or save synced sessions right now.");
+    return syncError("store_unavailable", "Tank can't read or save its sessions right now.");
+  }
+  // What is asked is exact, so a Tank that takes it for a wrong request does not know the version.
+  if (removesOne && [400, 404, 405, 501].includes(status)) {
+    return syncError(
+      "unsupported",
+      "This Tank can't remove one site yet. Update Tank, then try again.",
+    );
   }
   switch (status) {
     case 401:
       return syncError("not_connected", "Tank did not accept this sign-in. Connect again.");
     case 403:
-      return syncError("forbidden", "Tank does not let this sign-in use synced sessions.");
+      return syncError("forbidden", "Tank does not let this sign-in use its sessions.");
     case 404:
     case 405:
     case 501:
@@ -151,8 +162,8 @@ function refusalOf(status: number, code: unknown): SessionSyncError {
       return syncError("too_large", "This session is too large for Tank.");
     default:
       return status >= 500
-        ? syncError("store_unavailable", `The server could not do the sync (${status}).`)
-        : syncError("failed", `The server refused the sync (${status}).`);
+        ? syncError("store_unavailable", `The server could not do that (${status}).`)
+        : syncError("failed", `The server refused that (${status}).`);
   }
 }
 
@@ -179,8 +190,11 @@ export function makeTankSessionTransport(
     const controller = new AbortController();
     /** The status of a refusal, known before its body, which may break off or never end. */
     let refused: number | null = null;
+    const removesOne = request.method === "DELETE" && request.path.includes("/bsess_");
     const unread = (message: string) =>
-      refused === null ? syncError("unreachable", message) : refusalOf(refused, undefined);
+      refused === null
+        ? syncError("unreachable", message)
+        : refusalOf(refused, undefined, removesOne);
     const exchange = Effect.gen(function* () {
       const response = yield* fetch(origin + request.path, {
         method: request.method,
@@ -206,6 +220,7 @@ export function makeTankSessionTransport(
         return yield* refusalOf(
           response.status,
           text === null ? undefined : codeOf(parseJson(text)),
+          removesOne,
         );
       }
       if (text === null) {
@@ -284,12 +299,12 @@ export function makeTankSessionTransport(
           (expectedVersion === 0 || bundle.version === expectedVersion + 1),
       );
     },
-    remove: (id) =>
-      isId(id)
+    remove: (id, expectedVersion) =>
+      isId(id) && Number.isSafeInteger(expectedVersion) && expectedVersion > 0
         ? send(
             {
               method: "DELETE",
-              path: `${BROWSER_SESSIONS_PATH}/${id}`,
+              path: `${BROWSER_SESSIONS_PATH}/${id}?expectedVersion=${expectedVersion}`,
               maxAnswer: MAX_SMALL_BYTES,
             },
             decodeTank.removeAnswer,
