@@ -177,7 +177,7 @@ With a Google client of the type "Desktop app", a sign-in ends on `http://127.0.
 DESK_ORIGINS=https://desk.example bun run build
 ```
 
-Name exact HTTPS origins, with commas between them. Anything else stops the build. Without the variable this is off, and so it is in the release archive. Name only a Desk that you trust: it gets the one-time codes of the sign-ins that it starts.
+Name exact HTTPS origins, with commas between them. Anything else stops the build. Without the variable this is off. The release archive is built with `--release`, which names no Desk whatever the variable says. Name only a Desk that you trust: it gets the one-time codes of the sign-ins that it starts.
 
 ### Connect
 

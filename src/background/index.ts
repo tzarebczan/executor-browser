@@ -1500,7 +1500,7 @@ chrome.tabs?.onUpdated?.addListener((tabId, _changeInfo, tab) => {
 
 if (chrome.storage?.session) {
   const signInReturn = signInReturns({
-    desks: import.meta.env.DESK_ORIGINS ?? [],
+    desks: (import.meta.env.DESK_ORIGINS ?? "").split(",").filter(Boolean),
     storage: chrome.storage.session,
     go: (tabId, url) => chrome.tabs.update(tabId, { url }),
     now: Date.now,

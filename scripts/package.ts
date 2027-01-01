@@ -16,18 +16,16 @@ const extensionDir = join(root, "extension");
 const distDir = join(root, "dist");
 const skipCheck = process.argv.includes("--skip-check");
 
-const stepCmd = skipCheck ? ["scripts/build.ts"] : ["run", "check"];
-const buildResult = spawnSync("bun", stepCmd, {
-  cwd: root,
-  stdio: "inherit",
-  // The release is for everybody: a setting of this computer stays out of it.
-  env: { ...process.env, DESK_ORIGINS: "" },
-});
-if (buildResult.error) {
-  throw buildResult.error;
-}
-if ((buildResult.status ?? 1) !== 0) {
-  process.exit(buildResult.status ?? 1);
+// The release build comes last, so nothing that the check built is in the archive.
+const steps = [...(skipCheck ? [] : [["run", "check"]]), ["scripts/build.ts", "--release"]];
+for (const step of steps) {
+  const result = spawnSync("bun", step, { cwd: root, stdio: "inherit" });
+  if (result.error) {
+    throw result.error;
+  }
+  if ((result.status ?? 1) !== 0) {
+    process.exit(result.status ?? 1);
+  }
 }
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string };

@@ -1,4 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { readDeskOrigins } from "../scripts/desk-origins.ts";
 import {
@@ -201,8 +205,43 @@ describe("DESK_ORIGINS, the build setting", () => {
     expect(() => readDeskOrigins(value)).toThrow("DESK_ORIGINS");
   });
 
-  test("never reaches the release", async () => {
+  describe("in a real build", () => {
+    let folder = "";
+    beforeEach(async () => {
+      folder = await mkdtemp(join(tmpdir(), "extension-build-"));
+      return () => rm(folder, { recursive: true });
+    });
+    /** The worker that `scripts/build.ts` makes. It starts in `folder`, where Bun looks for `.env`. */
+    async function worker(args: readonly string[], setting: Record<string, string>) {
+      const script = fileURLToPath(new URL("../scripts/build.ts", import.meta.url));
+      const { PATH = "", HOME = "" } = process.env;
+      const out = join(folder, "out");
+      const { status, stderr } = spawnSync("bun", [script, `--out=${out}`, ...args], {
+        cwd: folder,
+        env: { PATH, HOME, ...setting },
+        encoding: "utf8",
+      });
+      expect(status, stderr).toBe(0);
+      return readFile(join(out, "background.js"), "utf8");
+    }
+
+    test.each([
+      ["the environment", { DESK_ORIGINS: DESK }, ""],
+      ["a .env file", {}, `DESK_ORIGINS=${DESK}\n`],
+    ])(
+      "from %s is in a build of your own, and not in the release",
+      async (_, setting, file) => {
+        await writeFile(join(folder, ".env"), file);
+        expect(await worker([], setting)).toContain(DESK);
+        expect(await worker(["--release"], setting)).not.toContain(DESK);
+      },
+      60_000,
+    );
+  });
+
+  test("the archive holds the release build", async () => {
     const source = await readFile(new URL("../scripts/package.ts", import.meta.url), "utf8");
-    expect(source).toContain('env: { ...process.env, DESK_ORIGINS: "" }');
+    // The last step before the archive.
+    expect(source).toMatch(/\["scripts\/build\.ts", "--release"\],?\s*\];/);
   });
 });
