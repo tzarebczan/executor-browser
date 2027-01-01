@@ -5,7 +5,8 @@ import type { ExtensionStatus, RuntimeRequest } from "../contracts/rpc.ts";
 import type {
   SessionSyncPatch,
   SyncBinding,
-  SyncedSite,
+  SyncChoice,
+  SyncedCopy,
   SyncErrorCode,
 } from "../contracts/session-sync.ts";
 import { ExtensionClient } from "./client.ts";
@@ -46,7 +47,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
    * change this is never an answer from before the change.
    */
   const statusReadAtom = runtime.fn((_: void, get) =>
-    get.result(statusAtom, { suspendOnWaiting: true }).pipe(Effect.asVoid),
+    get.result(statusAtom, { suspendOnWaiting: true }),
   );
 
   const detectAtom = runtime.fn((candidates: readonly string[], get) =>
@@ -208,20 +209,28 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
-  const pushSessionsAtom = runtime.fn(
-    (input: SyncBinding & { readonly origins: readonly string[] }, get) =>
-      Effect.gen(function* () {
-        const client = yield* ExtensionClient;
-        const result = yield* accepted(yield* client.call({ _tag: "PushSessions", ...input }));
-        get.refresh(statusAtom);
-        return result.receipt;
-      }),
+  const pushSessionsAtom = runtime.fn((input: SyncBinding & SyncChoice, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(yield* client.call({ _tag: "PushSessions", ...input }));
+      return result.receipt;
+      // Also after a failure: the choice of sites is kept before anything is sent.
+    }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const applySessionsAtom = runtime.fn((binding: SyncBinding, get) =>
     Effect.gen(function* () {
       const client = yield* ExtensionClient;
       const result = yield* accepted(yield* client.call({ _tag: "ApplySessions", ...binding }));
+      get.refresh(statusAtom);
+      return result.receipt;
+    }),
+  );
+
+  const bringBackAtom = runtime.fn((input: SyncBinding & SyncedCopy, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const result = yield* accepted(yield* client.call({ _tag: "BringBack", ...input }));
       get.refresh(statusAtom);
       return result.receipt;
     }),
@@ -234,14 +243,13 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     }),
   );
 
-  const removeSyncedAtom = runtime.fn(
-    (input: SyncBinding & Pick<SyncedSite, "id" | "version" | "origin">, get) =>
-      Effect.gen(function* () {
-        const client = yield* ExtensionClient;
-        const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
-        get.refresh(statusAtom);
-        return outcome;
-      }),
+  const removeSyncedAtom = runtime.fn((input: SyncBinding & SyncedCopy, get) =>
+    Effect.gen(function* () {
+      const client = yield* ExtensionClient;
+      const { outcome } = yield* accepted(yield* client.call({ _tag: "RemoveSynced", ...input }));
+      return outcome;
+      // Also after a failure: the site leaves the choice before Tank is asked.
+    }).pipe(Effect.ensuring(Effect.sync(() => get.refresh(statusAtom)))),
   );
 
   const clearSyncedAtom = runtime.fn((binding: SyncBinding, get) =>
@@ -331,6 +339,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
     patchSessionSyncAtom,
     pushSessionsAtom,
     applySessionsAtom,
+    bringBackAtom,
     listSyncedAtom,
     removeSyncedAtom,
     clearSyncedAtom,

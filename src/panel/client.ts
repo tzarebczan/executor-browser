@@ -1,5 +1,5 @@
 import { Context, Effect, Layer } from "effect";
-import { ExtensionRpcError } from "../contracts/errors.ts";
+import { ExtensionRpcError, NO_ANSWER } from "../contracts/errors.ts";
 import { AGENT_USE_KEY } from "../contracts/activity.ts";
 import type { RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
 import { SYNC_KEY_STORAGE_KEY } from "../contracts/session-sync.ts";
@@ -34,7 +34,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           | { ok?: false; error?: string; code?: string }
           | undefined;
         if (response === undefined) {
-          throw new Error("Extension service worker did not respond");
+          throw new Error("no answer");
         }
         if (
           request._tag !== "StartDeviceSignIn" &&
@@ -58,7 +58,9 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
         error instanceof ExtensionRpcError
           ? error
           : new ExtensionRpcError({
-              message: error instanceof Error ? error.message : String(error),
+              // Chrome ended the worker, or could not reach it. Its own words are technical.
+              message: NO_ANSWER,
+              code: "no_answer",
             }),
     }),
   requestCookieAccess: () =>

@@ -12,6 +12,7 @@ import {
   Semaphore,
 } from "effect";
 import { AGENT_USE_KEY, type ActiveUse, type IconState } from "../contracts/activity.ts";
+import { NO_ANSWER } from "../contracts/errors.ts";
 import {
   BRIDGE_PROBE_PATH,
   type CredentialCheckResult,
@@ -1410,13 +1411,21 @@ const handleRequest = (request: RuntimeRequest) =>
             }),
           ),
         ),
-      PushSessions: ({ _tag, origins, ...binding }) =>
+      PushSessions: ({ _tag, origins, choiceId, ...binding }) =>
         answerSync((sync) =>
-          sync.pushSessions(binding, origins).pipe(Effect.map((receipt) => ({ receipt }))),
+          sync
+            .pushSessions(binding, { origins, choiceId })
+            .pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       ApplySessions: ({ _tag, ...binding }) =>
         answerSync((sync) =>
           sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
+      BringBack: ({ _tag, id, version, origin, ...binding }) =>
+        answerSync((sync) =>
+          sync
+            .bringBack(binding, { id, version, origin })
+            .pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       ListSynced: ({ _tag, ...binding }) => answerSync((sync) => sync.listSynced(binding)),
       RemoveSynced: ({ _tag, id, version, origin, ...binding }) =>
@@ -1575,7 +1584,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   appRuntime.runPromise(handleRequest(decoded.value)).then(
     (response) => sendResponse(response),
-    (error) => sendResponse({ ok: false, error: String(error) }),
+    // Its own words are technical.
+    () => sendResponse({ ok: false, error: NO_ANSWER, code: "no_answer" }),
   );
   return true;
 });

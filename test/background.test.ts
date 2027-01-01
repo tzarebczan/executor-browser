@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { ExtensionStatus, RuntimeRequest } from "../src/contracts/rpc.ts";
+import { syncBinding } from "../src/implementation/session-policy.ts";
 
 /** The real background worker, with a Chrome and a server that are not. */
 const ID = "a".repeat(32);
@@ -28,6 +29,8 @@ const world = {
   title: "",
   announced: [] as unknown[],
   saveFails: false,
+  /** So many reads are still answered. */
+  reads: Infinity,
   /** One key that Chrome does not store. */
   failingKey: "",
   saveGate: null as Promise<void> | null,
@@ -54,7 +57,10 @@ function installChrome() {
     },
     storage: {
       local: {
-        get: async (keys: string | string[]) => pick(world.store, keys),
+        get: async (keys: string | string[]) => {
+          if ((world.reads -= 1) < 0) throw new Error("Chrome's own words");
+          return pick(world.store, keys);
+        },
         set: async (items: Record<string, unknown>) => {
           if ("settings" in items) world.log.push("save");
           await world.saveGate;
@@ -193,17 +199,25 @@ describe("changes from two windows at once", () => {
 describe("forgetting a workspace", () => {
   const SITES = ["https://github.com"];
   const choices = () =>
-    (world.store.sessionSyncChoices as { origins: Record<string, unknown> }).origins;
+    (world.store.sessionSyncHistory as { choice: { origins: Record<string, unknown> } }).choice
+      .origins;
   const patch = (change: object) =>
     ask<{ ok: boolean; error?: string }>({ _tag: "PatchSessionSync", patch: change });
   const has = async (id: string) =>
     (await status()).settings.sessionSync.workspaces.some((workspace) => workspace.id === id);
 
   test("takes its chosen sites along only once the change is saved", async () => {
-    world.store.sessionSyncChoices = {
-      executorUrl: TANK,
-      credentialGeneration: 0,
-      origins: { work: SITES, personal: SITES },
+    world.store.sessionSyncHistory = {
+      browserId: "b",
+      at: null,
+      untold: false,
+      seen: {},
+      choice: {
+        id: "1",
+        executorUrl: TANK,
+        credentialGeneration: 0,
+        origins: { work: SITES, personal: SITES },
+      },
     };
     const refused = await patch({ removeWorkspace: "work", addWorkspace: "not an id" });
     expect(refused).toEqual({ ok: false, error: "That is not a workspace ID." });
@@ -223,7 +237,7 @@ describe("forgetting a workspace", () => {
     // The workspace is gone, so this is no failure, but the user hears what stayed behind.
     const warning =
       "The workspace is forgotten, but some local sync data for it could not be removed.";
-    world.failingKey = "sessionSyncChoices";
+    world.failingKey = "sessionSyncHistory";
     expect(await patch({ removeWorkspace: "personal" })).toEqual({ ok: true, warning });
     expect(await has("personal")).toBe(false);
 
@@ -232,6 +246,16 @@ describe("forgetting a workspace", () => {
     world.failingKey = "sessionSyncReceipts";
     expect(await patch({ removeWorkspace: "again" })).toEqual({ ok: true, warning });
   });
+});
+
+test("a request that ends without an answer is told in our own words", async () => {
+  const { settings } = await status();
+  // The sign-in is checked after the first read, and there the storage refuses twice.
+  world.reads = 1;
+  const answer = await ask({ _tag: "ApplySessions", ...syncBinding(settings) });
+  world.reads = Infinity;
+  const error = "The extension stopped before it answered.";
+  expect(answer).toEqual({ ok: false, error, code: "no_answer" });
 });
 
 describe("the pause in the background worker", () => {

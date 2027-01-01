@@ -10,6 +10,8 @@ import {
   SESSION_SYNC_DEFAULTS,
   type SessionSyncPatch,
   type SyncBinding,
+  type SyncChoice,
+  type SyncErrorCode,
   type SyncReceipt,
   type SyncedSite,
 } from "../src/contracts/session-sync.ts";
@@ -128,6 +130,10 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
   };
 }
 
+type Refusal = { readonly error: string; readonly code?: SyncErrorCode | "no_answer" };
+
+const chosen = (origins: readonly string[]): SyncChoice => ({ origins, choiceId: "choice" });
+
 const emptyReceipt = {
   direction: "push" as const,
   workspaceId: "default",
@@ -152,6 +158,11 @@ function makeTestHarness(initial: ExtensionStatus) {
     /** Makes a save end in a way that no answer can. */
     saveCrash: false,
     pushTooLarge: 0,
+    /** What else a receipt of a sync says. */
+    pushLeaves: {} as Partial<SyncReceipt>,
+    applyFailure: null as Refusal | null,
+    backFailure: null as Refusal | null,
+    backInPart: false,
     /** Another sign-in, made elsewhere. */
     signInAgain: () => {
       const { settings } = current;
@@ -170,8 +181,8 @@ function makeTestHarness(initial: ExtensionStatus) {
     /** Something is stored, so every panel asks for the status again. */
     changed: () => changed(),
     /** Another panel sends these sites. */
-    chooseElsewhere: (chosenSites: readonly string[]) => {
-      current = { ...current, chosenSites };
+    chooseElsewhere: (origins: readonly string[]) => {
+      choose(origins);
       changed();
     },
     otherWorkspaces: [] as Array<{ id: string; count: number }>,
@@ -200,6 +211,9 @@ function makeTestHarness(initial: ExtensionStatus) {
     },
     found: "",
     pushError: "",
+    /** The same, before the choice is saved. */
+    pushErrorEarly: "",
+    pushCode: undefined as Refusal["code"],
     cookieAccess: true,
     /** The background finds the access to cookies gone, although Chrome had just confirmed it. */
     cookiesLost: false,
@@ -212,11 +226,17 @@ function makeTestHarness(initial: ExtensionStatus) {
       changed();
     },
   };
+  const choiceId = () => current.chosenSites?.choiceId ?? "";
+  /** The choice has a new id once a site is taken out. */
+  const choose = (origins: readonly string[]) => {
+    const isLess = current.chosenSites?.origins.some((origin) => !origins.includes(origin));
+    const id = isLess ? `${choiceId()}+` : choiceId();
+    current = { ...current, chosenSites: { origins, choiceId: id } };
+  };
   /** As the background does before Tank is asked. This one knows the choice of the workspace in use. */
   const forget = (workspaceId: string, gone: (origin: string) => boolean) => {
     if (workspaceId !== current.settings.sessionSync.workspaceId) return;
-    const chosenSites = (current.chosenSites ?? []).filter((origin) => !gone(origin));
-    current = { ...current, chosenSites };
+    choose((current.chosenSites?.origins ?? []).filter((origin) => !gone(origin)));
   };
   const layer = Layer.succeed(ExtensionClient, {
     call: <K extends RuntimeRequest["_tag"]>(request: Extract<RuntimeRequest, { _tag: K }>) =>
@@ -352,6 +372,7 @@ function makeTestHarness(initial: ExtensionStatus) {
             DiscoverSyncSites: () => ({
               ok: true as const,
               ...(control.discoveredUnder ?? syncBinding(current.settings)),
+              choiceId: choiceId(),
               sites: [
                 {
                   origin: "https://github.com",
@@ -373,25 +394,49 @@ function makeTestHarness(initial: ExtensionStatus) {
                 },
               ],
             }),
-            PushSessions: ({ origins, workspaceId }) => {
-              if (control.pushError) return { ok: false as const, error: control.pushError };
+            PushSessions: ({ origins, workspaceId, choiceId: seen }) => {
+              if (seen !== choiceId()) {
+                const error = "The chosen sites changed meanwhile. Review them again.";
+                return { ok: false as const, error, code: "choice_changed" as const };
+              }
+              const fails = (error: string) => ({
+                ok: false as const,
+                error,
+                ...(control.pushCode ? { code: control.pushCode } : {}),
+              });
+              if (control.pushErrorEarly) return fails(control.pushErrorEarly);
+              choose(origins);
+              if (control.pushError) return fails(control.pushError);
               const receipt = {
                 ...emptyReceipt,
                 workspaceId,
                 origins: origins.length - control.pushTooLarge,
                 ...(control.pushTooLarge > 0 ? { tooLarge: control.pushTooLarge } : {}),
+                ...control.pushLeaves,
               };
               current = {
                 ...current,
-                chosenSites: origins,
                 receiptsByWorkspace: { ...current.receiptsByWorkspace, [workspaceId]: receipt },
               };
               return { ok: true as const, receipt };
             },
             ApplySessions: () => ({
               ok: false as const,
-              error: "There is nothing newer to apply.",
+              ...(control.applyFailure ?? { error: "There is nothing newer to apply." }),
             }),
+            BringBack: ({ workspaceId }) =>
+              control.backFailure
+                ? { ok: false as const, ...control.backFailure }
+                : {
+                    ok: true as const,
+                    receipt: {
+                      ...emptyReceipt,
+                      direction: "apply" as const,
+                      workspaceId,
+                      origins: control.backInPart ? 0 : 1,
+                      partial: control.backInPart ? 1 : 0,
+                    },
+                  },
             ListSynced: ({ _tag, ...binding }) =>
               control.listError
                 ? { ok: false as const, error: control.listError }
@@ -403,8 +448,8 @@ function makeTestHarness(initial: ExtensionStatus) {
                   },
             RemoveSynced: ({ id, origin, workspaceId }) => {
               const { removal, removalError } = control;
+              forget(workspaceId, (chosen) => chosen === origin);
               if (removalError) return { ok: false as const, error: removalError };
-              if (removal !== "replaced") forget(workspaceId, (chosen) => chosen === origin);
               control.synced =
                 removal === "replaced"
                   ? control.synced.map((site) => (site.id === id ? { ...site, version: 5 } : site))
@@ -814,6 +859,7 @@ describe("panel UI", () => {
               PatchSessionSync: () => ({ ok: true as const }),
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
+              BringBack: () => ({ ok: false as const, error: "unused" }),
               ListSynced: () => ({ ok: false as const, error: "unused" }),
               RemoveSynced: () => ({ ok: true as const, outcome: "removed" as const }),
               ClearSynced: () => ({ ok: true as const, count: 0 }),
@@ -949,6 +995,7 @@ describe("panel UI", () => {
               PatchSessionSync: () => ({ ok: true as const }),
               PushSessions: () => ({ ok: false as const, error: "unused" }),
               ApplySessions: () => ({ ok: false as const, error: "unused" }),
+              BringBack: () => ({ ok: false as const, error: "unused" }),
               ListSynced: () => ({ ok: false as const, error: "unused" }),
               RemoveSynced: () => ({ ok: true as const, outcome: "removed" as const }),
               ClearSynced: () => ({ ok: true as const, count: 0 }),
@@ -1242,6 +1289,7 @@ describe("panel UI", () => {
       _tag: "PushSessions",
       ...syncBinding(settings()),
       origins: ["https://linear.app"],
+      choiceId: "",
     });
   });
 
@@ -1410,51 +1458,36 @@ describe("panel UI", () => {
     }
   });
 
-  test("a review is dropped when Chrome takes the access to cookies back", async () => {
-    const { calls, control } = renderPanel(makeStatus());
-    await press("Choose sites to sync");
-    await press("Select signed-in (2)");
-    control.cookieAccess = false;
-    await press("Sync 2 sites");
-    await screen.findByText(/did not allow access to cookies/);
-    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
-    expect(calls.some(({ _tag }) => _tag === "PushSessions")).toBe(false);
-  });
-
-  test("a review is dropped on every way to learn that cookies are out of reach", async () => {
-    const { control } = renderPanel(makeStatus());
-    const review = () => screen.queryByRole("group", { name: "Review sites" });
-    for (const [lose, action] of [
-      [() => (control.cookieAccess = false), "Sync 2 sites"],
-      [() => (control.cookiesLost = true), "Sync 2 sites"],
-    ] as const) {
-      await press("Choose sites to sync");
-      await press("Select signed-in (2)");
-      expect(review()).toBeTruthy();
-      lose();
-      await press(action);
+  test.each(["cookieAccess", "cookiesLost"] as const)(
+    "a send without access to cookies (%s) keeps the review, and what was taken out of it",
+    async (lost) => {
+      const both = [GITHUB, "https://linear.app"];
+      const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen(both) }));
+      const lose = (now: boolean) => (control[lost] = lost === "cookiesLost" ? now : !now);
+      await press("Change sites");
+      await press("linear.app");
+      lose(true);
+      await press("Sync 1 site");
       expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
-      expect(review()).toBeNull();
+      expect(screen.queryByRole("group", { name: "Review sites" })).not.toBeNull();
+      lose(false);
+      await press("Sync 1 site");
+      await screen.findByText(/^Synced · 1 site/);
+      const sent = calls.flatMap((call) => (call._tag === "PushSessions" ? [call.origins] : []));
+      expect(sent.at(-1)).toEqual([GITHUB]);
+    },
+  );
 
-      // Finding sites is refused in the same way, and leaves no review behind.
+  test.each(["cookieAccess", "cookiesLost"] as const)(
+    "finding sites without access to cookies (%s) is refused, and opens no review",
+    async (lost) => {
+      const { control } = renderPanel(makeStatus());
+      control[lost] = lost === "cookiesLost";
       await press("Choose sites to sync");
       expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
-      expect(review()).toBeNull();
-      control.cookieAccess = true;
-      control.cookiesLost = false;
-      await waitFor(() => expect(isDisabled("Choose sites to sync")).toBe(false));
-    }
-  });
-
-  test("a failure for another reason keeps the review", async () => {
-    const { control } = renderPanel(makeStatus());
-    control.pushError = "Tank could not be reached.";
-    await press("Choose sites to sync");
-    await press("Select signed-in (2)");
-    await press("Sync 2 sites");
-    await screen.findByText("Tank could not be reached.");
-    expect(screen.getByText("2 of 3 sites selected")).toBeTruthy();
-  });
+      expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    },
+  );
 
   test("the live client passes on why the background refused", async () => {
     const scope = globalThis as unknown as { chrome?: unknown };
@@ -1555,9 +1588,9 @@ describe("panel UI", () => {
     expect(say({})).toBe("");
     expect(say({ tooLarge: 1 })).toBe("1 site left out: too much data.");
     for (const [patch, words] of [
-      [{ interrupted: 2 }, "2 sites not confirmed: the sync stopped early."],
+      [{ interrupted: 2 }, "Not confirmed: 2 sites."],
       [{ unopened: 1 }, "does not open with your sync key"],
-      [{ conflicts: 1 }, "another browser synced meanwhile"],
+      [{ conflicts: 1 }, "Changed meanwhile: 1 site."],
       [{ overLimit: 1 }, "Tank is full"],
       [{ failed: 1 }, "1 site not sent."],
     ] as const) {
@@ -1841,7 +1874,9 @@ describe("panel UI", () => {
     ["absent", "github.com was already gone from Tank.", "status", []],
     ["replaced", "github.com was synced again meanwhile, so it is still in Tank.", "alert", [5]],
   ] as const)("a removal that finds the site %s says so", async (removal, text, role, left) => {
-    const { calls, control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+    const { calls, control } = renderPanel(
+      makeStatus({ chosenSites: chosen(["https://github.com"]) }),
+    );
     control.synced = [onTank()];
     control.removal = removal;
     await press("Refresh");
@@ -1853,7 +1888,8 @@ describe("panel UI", () => {
     // The new list is on screen: the next press is about what is there now.
     if (removal === "replaced") {
       control.removal = "removed";
-      expect(screen.queryByRole("button", { name: "Sync now" })).toBeTruthy();
+      // It is out of what this browser sends, whatever Tank had.
+      expect(screen.queryByRole("button", { name: "Sync now" })).toBeNull();
       await press("Remove github.com from Tank");
       await screen.findByText("Removed github.com from Tank.");
       const asked = calls.filter((call) => call._tag === "RemoveSynced");
@@ -1893,21 +1929,220 @@ describe("panel UI", () => {
     await screen.findByText("Removed linear.app from Tank.");
   });
 
-  test("a removal that fails says why, and leaves the row and the choice", async () => {
-    const { control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+  test("a removal without a clear answer leaves the site out of Sync now, and shows what is there", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen(["https://github.com"]) }));
     control.synced = [onTank()];
-    control.removalError = "This Tank can't remove one site yet. Update Tank, then try again.";
+    control.removalError = "Not confirmed. Tank did not answer.";
     await press("Refresh");
+    control.synced = [onTank({ version: 5, from: "Desktop" })];
     await press("Remove github.com from Tank");
     expect((await screen.findByText(control.removalError)).getAttribute("role")).toBe("alert");
-    await waitFor(() => expect(isDisabled("Remove github.com from Tank")).toBe(false));
-    expect(isDisabled("Sync now")).toBe(false);
+    await screen.findByText(/Desktop/);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Sync now" })).toBeNull());
+  });
+
+  test("Bring back asks first, names the browser and the time, and asks for the copy on screen", async () => {
+    const { calls, control } = renderPanel(makeStatus());
+    const back = () => calls.filter((call) => call._tag === "BringBack");
+    control.synced = [onTank({ updatedAt: Date.now() - 3 * 3_600_000 })];
+    await press("Refresh");
+    await press("Bring back github.com…");
+    const question = await screen.findByRole("group", { name: "Bring back github.com" });
+    expect(question.textContent).toContain("sent by Laptop 3 h ago?");
+    expect(question.textContent).toContain("It replaces what this browser has");
+    await press("Cancel");
+    expect(back()).toEqual([]);
+    await press("Bring back github.com…");
+    await press("Bring back");
+    await screen.findByText("Brought github.com back into Chrome.");
+    expect(back()).toMatchObject([{ id: "bsess_1", version: 4, origin: "https://github.com" }]);
+    expect(control.cookieQuestions).toBe(1);
+    expect(screen.queryByRole("group", { name: "Bring back github.com" })).toBeNull();
+  });
+
+  test("the question of Bring back goes when another copy of the site is listed", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    await press("Refresh");
+    await press("Bring back github.com…");
+    await screen.findByRole("group", { name: "Bring back github.com" });
+    control.synced = [onTank({ version: 5, from: "Desktop" })];
+    await press("Refresh");
+    await screen.findByText(/Desktop/);
+    expect(screen.queryByRole("group", { name: "Bring back github.com" })).toBeNull();
+  });
+
+  test("Bring back says what came back only in part, and shows the new copy after a change", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    control.backInPart = true;
+    await press("Refresh");
+    await press("Bring back github.com…");
+    await press("Bring back");
+    await screen.findByText(/^In part: github.com\. Some of it did not come back\./);
+    control.backFailure = { error: "Another browser changed it meanwhile.", code: "conflict" };
+    control.synced = [onTank({ version: 5, from: "Desktop" })];
+    await press("Bring back github.com…");
+    await press("Bring back");
+    await screen.findByText("Another browser changed it meanwhile.");
+    await screen.findByText(/Desktop/);
+  });
+
+  test("a copy that this key can't open, or a paused sync, offers no Bring back", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank({ ownKey: false })];
+    await press("Refresh");
+    await screen.findByText("github.com");
+    expect(screen.queryByRole("button", { name: "Bring back github.com…" })).toBeNull();
+    control.synced = [onTank()];
+    await press("Refresh");
+    await screen.findByRole("button", { name: "Bring back github.com…" });
+    control.patchElsewhere({ enabled: false });
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Bring back github.com…" })).toBeNull(),
+    );
+  });
+
+  test.each([
+    [{ interrupted: 1 }, /^Not confirmed: 1 site\./],
+    [{ conflicts: 1 }, /^Changed meanwhile: 1 site\./],
+  ] as const)(
+    "a sync that leaves a site open (%o) shows what is in Tank",
+    async (leaves, words) => {
+      const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
+      control.pushLeaves = leaves;
+      control.synced = [onTank({ from: "Desktop" })];
+      await press("Sync now");
+      expect((await screen.findByText(words)).getAttribute("role")).toBe("alert");
+      const row = await screen.findByText(/Desktop/);
+      expect(row.closest("details")?.open).toBe(true);
+    },
+  );
+
+  test("a sync that fails reads the choice and the list again", async () => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
+    control.pushError = "Tank did not answer.";
+    control.synced = [onTank({ from: "Desktop" })];
+    await press("Sync now");
+    await screen.findByText("Tank did not answer.");
+    await screen.findByText(/Desktop/);
+    const after = calls.slice(calls.findIndex((call) => call._tag === "PushSessions"));
+    expect(after.map((call) => call._tag)).toEqual(
+      expect.arrayContaining(["ListSynced", "GetStatus"]),
+    );
+  });
+
+  test("a first send that fails closes the review, and the same sites go with one more press", async () => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([]) }));
+    control.pushError = "Tank did not answer.";
+    await press("Choose sites to sync");
+    await press("Select signed-in (2)");
+    await press("Sync 2 sites");
+    await screen.findByText("Tank did not answer.");
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    control.pushError = "";
+    await press("Sync now");
+    await screen.findByText(/^Synced · 2 sites/);
+    expect(calls.filter((call) => call._tag === "PushSessions")).toHaveLength(2);
+    expect(screen.queryByText(/changed meanwhile/)).toBeNull();
+  });
+
+  test.each(["cut_off", "no_answer"] as const)(
+    "a copy that is counted as taken but did not come back (%s) is offered in the list, which opens",
+    async (code) => {
+      const { control } = renderPanel(makeStatus());
+      control.synced = [onTank()];
+      const error = "It stopped." + (code === "no_answer" ? "" : " Press Bring back in the list.");
+      control.applyFailure = control.backFailure = { error, code };
+      await press("Bring updates back");
+      await screen.findByText("It stopped. Press Bring back in the list.");
+      expect((await screen.findByText("github.com")).closest("details")?.open).toBe(true);
+      control.synced = [onTank({ version: 5, from: "Desktop" })];
+      await press("Bring back github.com…");
+      await press("Bring back");
+      await screen.findByText(/Desktop/);
+      await screen.findByText("It stopped. Press Bring back in the list.");
+    },
+  );
+
+  test("a send that fails before its choice is saved keeps the review, and what was taken out of it", async () => {
+    const both = [GITHUB, "https://linear.app"];
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen(both) }));
+    control.pushErrorEarly = "It stopped.";
+    control.pushCode = "no_answer";
+    await press("Change sites");
+    await press("linear.app");
+    await press("Sync 1 site");
+    // Nothing was sent, as far as anybody knows, so nothing is promised about "Sync now".
+    await screen.findByText("It stopped.");
+    expect(screen.queryByRole("group", { name: "Review sites" })).not.toBeNull();
+    control.pushErrorEarly = "";
+    control.pushError = "It stopped.";
+    await press("Sync 1 site");
+    await screen.findByText(/^Not confirmed: 1 site\. It stopped\./);
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    control.pushError = "";
+    await press("Sync now");
+    await screen.findByText(/^Synced · 1 site/);
+    const sent = calls.flatMap((call) => (call._tag === "PushSessions" ? [call.origins] : []));
+    expect(sent).toEqual([[GITHUB], [GITHUB], [GITHUB]]);
+  });
+
+  test("a Clear without an answer reads the list again, and leaves no review open", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
+    control.synced = [onTank()];
+    control.clearAnswerLost = true;
+    await press("Change sites");
+    await press("Clear synced sessions");
+    await press("Clear");
+    await screen.findByText("Tank did not answer.");
+    await waitFor(() => expect(screen.queryByText("Laptop", { exact: false })).toBeNull());
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+  });
+
+  test("a worker that Chrome ended is named in our own words", async () => {
+    const stub = globalThis as unknown as { chrome?: unknown };
+    const before = stub.chrome;
+    const sendMessage = () =>
+      Promise.reject(new Error("The message port closed before a response"));
+    stub.chrome = { runtime: { sendMessage } };
+    const asked = ExtensionClient.pipe(
+      Effect.flatMap((client) => client.call({ _tag: "GetStatus" })),
+      Effect.flip,
+      Effect.provide(ExtensionClientLive),
+    );
+    expect(await Effect.runPromise(asked)).toMatchObject({
+      message: "The extension stopped before it answered.",
+      code: "no_answer",
+    });
+    stub.chrome = before;
+  });
+
+  test("a review of a choice that changed elsewhere is not sent, and closes", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
+    await press("Change sites");
+    await screen.findByRole("group", { name: "Review sites" });
+    control.chooseElsewhere([]);
+    await press("Sync 1 site");
+    await screen.findByText("The chosen sites changed meanwhile. Review them again.");
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+  });
+
+  test("a browser that lost its history is sent to the list, which opens", async () => {
+    const { control } = renderPanel(makeStatus());
+    control.synced = [onTank()];
+    control.applyFailure = { error: "Nothing newer was found.", code: "history_lost" };
+    await press("Bring updates back");
+    await screen.findByText("Nothing newer was found.");
+    expect((await screen.findByText("github.com")).closest("details")?.open).toBe(true);
   });
 
   test.each(["Remove", "Clear"])(
     "%s in one workspace takes no choice away in the one that is opened meanwhile",
     async (what) => {
-      const { calls, control } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+      const { calls, control } = renderPanel(
+        makeStatus({ chosenSites: chosen(["https://github.com"]) }),
+      );
       control.synced = [onTank()];
       const held = gate();
       if (what === "Remove") {
@@ -2100,7 +2335,7 @@ describe("panel UI", () => {
   });
 
   test("Sync now sends the sites of the last time, without another review", async () => {
-    const { calls } = renderPanel(makeStatus({ chosenSites: ["https://github.com"] }));
+    const { calls } = renderPanel(makeStatus({ chosenSites: chosen(["https://github.com"]) }));
     await press("Sync now");
     await screen.findByText("Synced · 1 site · End-to-end encrypted");
     const sent = calls.filter((call) => call._tag === "PushSessions");
@@ -2226,7 +2461,7 @@ describe("panel UI", () => {
   test.each(["Remove", "Clear"] as const)(
     "after %s, Sync now waits for a status that was asked for after it",
     async (what) => {
-      const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+      const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB, LINEAR]) }));
       control.synced = [onTank()];
       await press("Refresh");
       await screen.findByText("github.com");
@@ -2252,7 +2487,7 @@ describe("panel UI", () => {
   );
 
   test("a site that is chosen again in another panel is in Sync now again", async () => {
-    const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB] }));
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
     control.synced = [onTank()];
     await press("Refresh");
     await press("Remove github.com from Tank");
@@ -2264,7 +2499,7 @@ describe("panel UI", () => {
   });
 
   test("without a status after a removal nothing is offered to sync now", async () => {
-    const { control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB, LINEAR]) }));
     control.synced = [onTank()];
     await press("Refresh");
     await screen.findByText("github.com");
@@ -2278,19 +2513,19 @@ describe("panel UI", () => {
     await screen.findByText("Sync now");
   });
 
-  test("a removed site is not still picked in an open review, and the others are", async () => {
+  test("a removal closes an open review, so nothing that was picked before it is sent", async () => {
     const { calls, control } = renderPanel(makeStatus());
     control.synced = [onTank()];
     await press("Refresh");
     await press("Choose sites to sync");
     await press("Select signed-in (2)");
     await press("Remove github.com from Tank");
-    await press("Sync 1 site");
-    await waitFor(() => expect(pushed(calls)).toEqual([[LINEAR]]));
+    await waitFor(() => expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull());
+    expect(pushed(calls)).toEqual([]);
   });
 
   test("after a sync, Sync now sends the new choice", async () => {
-    const { calls, control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB, LINEAR]) }));
     await press("Change sites");
     await press("linear.app");
     const held = gate();
@@ -2362,7 +2597,7 @@ describe("panel UI", () => {
   });
 
   test("after a Clear whose answer is lost, Sync now does not offer the old choice", async () => {
-    const { control } = renderPanel(makeStatus({ chosenSites: [GITHUB, LINEAR] }));
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB, LINEAR]) }));
     control.synced = [onTank()];
     control.clearAnswerLost = true;
     await press("Clear synced sessions");

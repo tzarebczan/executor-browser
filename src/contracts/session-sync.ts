@@ -2,11 +2,10 @@ import { Schema } from "effect";
 
 export const SESSION_BUNDLE_SCHEMA = "tank/session-bundle/v1";
 export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
-export const SYNC_LEDGER_KEY = "sessionSyncLedger";
+/** What this browser remembers of its syncs, with the sites that "Sync now" sends again. */
+export const SYNC_HISTORY_KEY = "sessionSyncHistory";
 /** One receipt per workspace. */
 export const SYNC_RECEIPTS_KEY = "sessionSyncReceipts";
-/** The sites that "Sync now" sends again, for each workspace. */
-export const SYNC_CHOICES_KEY = "sessionSyncChoices";
 
 export const SyncWhat = Schema.Struct({
   cookiesAndAuth: Schema.Boolean,
@@ -160,6 +159,8 @@ export const SessionBundle = Schema.Struct({
   workspaceId: Schema.String,
   origin: Schema.String,
   capturedAt: Schema.Number,
+  /** The random id of the browser that sealed it. Other senders may give none. */
+  browserId: Schema.optionalKey(Schema.String),
   cookies: Schema.Array(PortableCookie),
   localStorage: StringRecord,
   sessionStorage: StringRecord,
@@ -181,7 +182,10 @@ export const SealedSessionBundle = Schema.Struct({
   schema: Schema.Literal(SESSION_BUNDLE_SCHEMA),
   workspaceId: shortText(64),
   origin: shortText(2_048),
-  /** Grows with every new state of this origin, so an old one can't be played back. */
+  /**
+   * The version in Tank that it replaces, plus one, so it is the version that Tank gives it. Only the
+   * first copy of a site is sealed as 1 and may get another one.
+   */
   bundleVersion: Schema.Number,
   keyId: shortText(128),
   salt: shortText(128),
@@ -191,13 +195,13 @@ export const SealedSessionBundle = Schema.Struct({
 });
 export type SealedSessionBundle = typeof SealedSessionBundle.Type;
 
-/** Counts and digests only: no site names, no values. */
+/** Counts, digests and a fixed sentence only: no site names, no values. */
 export const SyncReceipt = Schema.Struct({
   direction: Schema.Literals(["push", "apply"]),
   workspaceId: Schema.String,
   /** Sites that Tank took into the shared workspace, or that were restored in full. */
   origins: Schema.Number,
-  /** Restored in part, or with data that Chrome can't take back. They are offered again. */
+  /** Restored in part, or with data that Chrome can't take back. Only "Bring back" tries again. */
   partial: Schema.Number,
   /** Waiting for a tab of the site. They are offered again. */
   deferred: Schema.Number,
@@ -207,7 +211,7 @@ export const SyncReceipt = Schema.Struct({
   failed: Schema.Number,
   /** Not sent, because the site holds more than Tank takes. */
   tooLarge: Schema.optionalKey(Schema.Number),
-  /** Not known to be sent or restored, because the sync ended early. */
+  /** Not known to be sent, because no clear answer came, or not reached, because the sync ended. */
   interrupted: Schema.optionalKey(Schema.Number),
   /** Not sent, because what Tank has for the site does not open with the sync key used here. */
   unopened: Schema.optionalKey(Schema.Number),
@@ -215,6 +219,8 @@ export const SyncReceipt = Schema.Struct({
   conflicts: Schema.optionalKey(Schema.Number),
   /** Not sent, because Tank or the workspace is full. */
   overLimit: Schema.optionalKey(Schema.Number),
+  /** Why the first site that failed did, in its own words, with the way out. */
+  reason: Schema.optionalKey(Schema.String),
   digest: Schema.String,
   at: Schema.Number,
 });
@@ -233,8 +239,18 @@ export const SyncSite = Schema.Struct({
 });
 export type SyncSite = typeof SyncSite.Type;
 
+/**
+ * The sites to send. `choiceId` names the choice that was on screen: a site that was taken out
+ * meanwhile must not go back to Tank.
+ */
+export const SyncChoice = Schema.Struct({
+  origins: Schema.Array(Schema.String),
+  choiceId: Schema.String,
+});
+export type SyncChoice = typeof SyncChoice.Type;
+
 /** The sites found, and the policy they were found under. */
-export interface SyncDiscovery extends SyncBinding {
+export interface SyncDiscovery extends SyncBinding, Pick<SyncChoice, "choiceId"> {
   readonly sites: readonly SyncSite[];
 }
 
@@ -259,6 +275,9 @@ export interface SyncedSites extends SyncBinding {
   readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 
+/** What a button in the list is about: this copy, and no other one of the site. */
+export type SyncedCopy = Pick<SyncedSite, "id" | "version" | "origin">;
+
 /** "replaced": the site was synced again meanwhile, so a copy that the user has not seen is in Tank. */
 export type RemovalOutcome = "removed" | "absent" | "replaced";
 
@@ -281,7 +300,15 @@ export const SyncErrorCode = Schema.Literals([
   "wrong_workspace",
   "tampered",
   "stale",
+  /** The first list after a change of place passed something over, and nothing tells what is newer. */
+  "history_lost",
+  /** A copy counts as taken and is not back, whatever the reason. Only "Bring back" takes it again. */
+  "cut_off",
+  /** The version sealed in a copy is not the one that Tank shows it under. */
+  "wrong_version",
+  "unconfirmed",
   "changed",
+  "choice_changed",
   "invalid",
   "invalid_bundle",
   "invalid_response",
@@ -306,3 +333,35 @@ export class SessionSyncError extends Schema.TaggedError<SessionSyncError>()("Se
   code: SyncErrorCode,
   message: Schema.String,
 }) {}
+
+/** What was already done when something failed. It decides the one way out. */
+export type DoneBefore =
+  | "nothing"
+  /** Requests went out, and it is not known what Tank has. */
+  | "unconfirmed"
+  /** The copy is counted as taken, and Chrome has nothing of it, or a part. */
+  | "counted"
+  | "part"
+  /** One site, or all of them, left "Sync now" before Tank was asked. */
+  | "left_out"
+  | "all_left_out";
+
+/** The one place that says a failure: how many sites, the first reason in its own words, the way out. */
+export function failureSentence(reason: string, done: DoneBefore, sites = 1): string {
+  const count = `${sites} site${sites === 1 ? "" : "s"}`;
+  const first = sites > 1 ? `The first one: ${reason}` : reason;
+  switch (done) {
+    case "nothing":
+      return reason;
+    case "unconfirmed":
+      return `Not confirmed: ${count}. ${first} The list shows what arrived. Sync now sends the rest again.`;
+    case "counted":
+      return `${reason} Press Bring back in the list.`;
+    case "part":
+      return `${reason} Only a part came back. Press Bring back in the list.`;
+    case "left_out":
+      return `Not confirmed. ${reason} Sync now leaves this site out, and the list shows whether it is still in Tank.`;
+    case "all_left_out":
+      return `Not confirmed. ${reason} Sync now sends nothing until you choose sites again, and the list shows what is still in Tank.`;
+  }
+}
