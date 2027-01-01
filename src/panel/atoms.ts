@@ -47,7 +47,7 @@ export function createExtensionAtoms(clientLayer: Layer.Layer<ExtensionClient>) 
    * change this is never an answer from before the change.
    */
   const statusReadAtom = runtime.fn((_: void, get) =>
-    get.result(statusAtom, { suspendOnWaiting: true }).pipe(Effect.asVoid),
+    get.result(statusAtom, { suspendOnWaiting: true }),
   );
 
   const detectAtom = runtime.fn((candidates: readonly string[], get) =>

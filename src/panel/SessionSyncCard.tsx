@@ -96,8 +96,6 @@ const NEEDS_THE_LIST: ReadonlySet<unknown> = new Set([
   "history_lost",
   "conflict",
   "cut_off",
-  "cookie_failed",
-  "storage_failed",
   "no_answer",
 ]);
 
@@ -664,11 +662,16 @@ export function SessionSyncCard({
    * After an answer that leaves open what is in Tank: the list says it, so it is read again and
    * shown. What is chosen may have changed too.
    */
+  const readWhatIsThere = async () => {
+    const [answer, status] = await Promise.all([readSynced(), statusRead()]);
+    const problem = answer && "text" in answer ? unread(answer) : undefined;
+    if (!problem) setListOpen(true);
+    const chosen = Exit.isSuccess(status) ? status.value.chosenSites?.origins : undefined;
+    return { problem, chosen };
+  };
   const showWhatIsThere = async (): Promise<Pick<Notice, "problem">> => {
-    const [answer] = await Promise.all([readSynced(), statusRead()]);
-    if (answer && "text" in answer) return { problem: unread(answer) };
-    setListOpen(true);
-    return {};
+    const { problem } = await readWhatIsThere();
+    return { problem };
   };
 
   /**
@@ -743,15 +746,22 @@ export function SessionSyncCard({
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await push({ ...binding, ...sending });
-      // The choice is saved before anything is sent, so a review is over, however it went.
-      closeDrawer();
       if (Exit.isFailure(exit)) {
+        const { problem, chosen } = await readWhatIsThere();
+        // The review is over once its choice is saved. Until then only the review knows what was taken
+        // out, and "Sync now" would send the old choice. One of an old choice can only be refused.
+        const isSaved =
+          chosen?.length === sending.origins.length &&
+          sending.origins.every((origin) => chosen.includes(origin));
+        if (isSaved || codeOf(exit) === "choice_changed") closeDrawer();
+        const failure = syncFailure(exit);
         const text =
-          codeOf(exit) === "no_answer"
-            ? failureSentence(failureText(exit), "unconfirmed", sending.origins.length)
-            : failureText(exit);
-        return { text, bad: true, ...(await showWhatIsThere()) };
+          isSaved && codeOf(exit) === "no_answer"
+            ? failureSentence(failure.text, "unconfirmed", sending.origins.length)
+            : failure.text;
+        return { ...failure, text, problem };
       }
+      closeDrawer();
       const text = receiptNotice(exit.value);
       if (hasProblem(exit.value)) return { text, bad: true, ...(await showWhatIsThere()) };
       // A list that is open would otherwise show how things were, and "Sync now" send the old choice.

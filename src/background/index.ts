@@ -12,6 +12,7 @@ import {
   Semaphore,
 } from "effect";
 import { AGENT_USE_KEY, type ActiveUse, type IconState } from "../contracts/activity.ts";
+import { NO_ANSWER } from "../contracts/errors.ts";
 import {
   BRIDGE_PROBE_PATH,
   type CredentialCheckResult,
@@ -1583,7 +1584,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   appRuntime.runPromise(handleRequest(decoded.value)).then(
     (response) => sendResponse(response),
-    (error) => sendResponse({ ok: false, error: String(error) }),
+    // Its own words are technical.
+    () => sendResponse({ ok: false, error: NO_ANSWER, code: "no_answer" }),
   );
   return true;
 });

@@ -16,11 +16,16 @@ const EARLIER_KEYS = ["sessionSyncLedger", "sessionSyncChoices"] as const;
 const SyncHistory = Schema.Struct({
   /** Random. It is sealed into each copy, so that a browser knows its own again. */
   browserId: Schema.String,
-  /** A history before this one was lost. */
-  lost: Schema.Boolean,
   /**
-   * For each server and workspace, the highest version of each site that this browser took, replaced
-   * or was told to pass over. The versions are Tank's own, and Tank uses none of them twice.
+   * Where the last list was read: server, workspace and sign-in. Only there is `seen` up to date. Null
+   * in a browser that never read one, and empty once a history was lost.
+   */
+  at: Schema.NullOr(Schema.String),
+  /** The first list there passed something over, and the user has not been told yet. */
+  untold: Schema.Boolean,
+  /**
+   * For each such place, the highest version of each site that this browser took, replaced or passed
+   * over. The versions are Tank's own, and Tank uses none of them twice.
    */
   seen: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Number)),
   /** The sites that "Sync now" sends, for one server and sign-in. Its id is new once a site is taken out. */
@@ -36,9 +41,9 @@ const decodeHistory = Schema.decodeUnknownOption(SyncHistory);
 
 type Seen = Readonly<Record<string, number>>;
 
-/** One Tank has many spellings, and may have several addresses. Only the first is settled here. */
-const placeOf = ({ executorUrl, sessionSync }: ExtensionSettings) =>
-  JSON.stringify([originOf(executorUrl), sessionSync.workspaceId]);
+/** Each new sign-in is another place, because it may be of another account. */
+const placeOf = ({ executorUrl, credentialGeneration, sessionSync }: ExtensionSettings) =>
+  JSON.stringify([originOf(executorUrl), sessionSync.workspaceId, credentialGeneration]);
 
 const own = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
   Object.hasOwn(record, key) ? record[key] : undefined;
@@ -81,7 +86,8 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
     const syncKey = stored.syncKey ?? createSyncKey();
     const history: SyncHistory = stored.history ?? {
       browserId: randomId(),
-      lost: stored.syncKey !== null,
+      at: stored.syncKey === null ? null : "",
+      untold: false,
       seen: {},
       choice: { id: randomId(), executorUrl: "", credentialGeneration: 0, origins: {} },
     };
@@ -117,20 +123,30 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
     });
 
   /**
-   * The first list under an address or in a workspace, once this browser has a history of another one
-   * or lost the one it had. What is listed may be older than a sign-in here, and nothing tells: it may
-   * even be the same Tank under another address. So all of it counts as seen, and that is said once.
+   * For each list that is read, before anything is done with it. The first one after a change of place
+   * may be older than a sign-in here, also where this browser has been before: it may have taken and
+   * sent elsewhere since, even to the same Tank under another address. Nothing tells, so all of it
+   * counts as seen.
    */
-  const baseline = (settings: ExtensionSettings, bundles: readonly TankSessionSummary[]) =>
-    Effect.gen(function* () {
-      const { history } = yield* open;
-      const isFirst =
-        !Object.hasOwn(history.seen, placeOf(settings)) &&
-        (history.lost || Object.keys(history.seen).length > 0);
-      if (!isFirst) return { known: history, isFirst };
-      const versions = bundles.map(({ origin, version }) => [origin, version] as const);
-      return { known: yield* see(settings, versions), isFirst };
+  const arrive = (settings: ExtensionSettings, bundles: readonly TankSessionSummary[]) =>
+    change((history) => {
+      const at = placeOf(settings);
+      if (history.at === at) return history;
+      if (history.at === null) return { ...history, at };
+      const before = seenIn(history, settings);
+      const listed = bundles.map(
+        ({ origin, version }) => [origin, Math.max(version, seenVersion(before, origin))] as const,
+      );
+      return {
+        ...history,
+        at,
+        untold: bundles.length > 0,
+        seen: { ...history.seen, [at]: { ...before, ...Object.fromEntries(listed) } },
+      };
     });
+
+  /** The user hears of what was passed over, so it is not said again. */
+  const told = change((history) => (history.untold ? { ...history, untold: false } : history));
 
   const choose = (
     settings: ExtensionSettings,
@@ -161,5 +177,5 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
       yield* storage.set({ [SYNC_HISTORY_KEY]: { ...history, choice } });
     });
 
-  return { open, read, see, baseline, choose, forgetChoice } as const;
+  return { open, read, see, arrive, told, choose, forgetChoice } as const;
 };

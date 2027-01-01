@@ -17,6 +17,9 @@ export const TOOL_CODES = Object.freeze({
   userPaused: "USER_PAUSED",
 } as const);
 
+/** For a request that ended without an answer. Nobody knows how far it came. */
+export const NO_ANSWER = "The extension stopped before it answered.";
+
 export const AccessCode = Schema.Literals([
   ACCESS_CODES.advancedDisabled,
   ACCESS_CODES.sessionRequired,

@@ -1,5 +1,5 @@
 import { Context, Effect, Layer } from "effect";
-import { ExtensionRpcError } from "../contracts/errors.ts";
+import { ExtensionRpcError, NO_ANSWER } from "../contracts/errors.ts";
 import { AGENT_USE_KEY } from "../contracts/activity.ts";
 import type { RuntimeRequest, RuntimeResponses } from "../contracts/rpc.ts";
 import { SYNC_KEY_STORAGE_KEY } from "../contracts/session-sync.ts";
@@ -59,7 +59,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           ? error
           : new ExtensionRpcError({
               // Chrome ended the worker, or could not reach it. Its own words are technical.
-              message: "The extension stopped before it answered.",
+              message: NO_ANSWER,
               code: "no_answer",
             }),
     }),

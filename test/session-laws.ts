@@ -1,5 +1,5 @@
 /**
- * Five laws of session sync, tried in many orders of events: two browsers with one sync key, and a
+ * Seven laws of session sync, tried in many orders of events: two browsers with one sync key, and a
  * line to Tank that loses a request or its answer, delivers one late or twice, or is not the only one.
  * Chrome may also refuse a cookie or a write to its storage, and may end the worker at any of them.
  *
@@ -10,10 +10,14 @@
  * 4. One site in doubt never stops the others.
  * 5. "Bring updates back" never puts a copy over a sign-in of this browser that is newer than what it
  *    last took or sent, unless the copy is newer than that too.
+ * 6. A site that the person took out is never sent, until it is chosen again.
+ * 7. "Nothing newer" is never said while there is something that a first list passed over, and that
+ *    was not said yet.
  *
- * Left out: two operations at once. One lock holds them apart, and a worker has only one of it.
+ * Left out: the storage of pages, and two operations at once. One lock holds them apart, and a worker
+ * has only one of it.
  *
- * The tests are in three files, so that they run side by side.
+ * The tests are in several files, so that they run side by side.
  */
 import { Effect, Layer } from "effect";
 import { expect } from "vitest";
@@ -23,6 +27,7 @@ import {
   SESSION_BUNDLE_SCHEMA,
   SYNC_HISTORY_KEY,
   SYNC_KEY_STORAGE_KEY,
+  type SessionSyncError,
   type SyncedSite,
 } from "../src/contracts/session-sync.ts";
 import { SETTINGS_DEFAULTS, type ExtensionSettings } from "../src/contracts/settings.ts";
@@ -57,9 +62,9 @@ const ADDRESSES = {
 const SITES = ["https://one.example", "https://two.example"] as const;
 const NAMES = ["A", "B"] as const;
 type Name = (typeof NAMES)[number];
-const STEPS = ["login", "sync", "back", "look", "remove", "bring", "lose"] as const;
-/** The three addresses, another workspace, and back to where it began. */
-const MOVES = ["slash", "second", "other", "work", "home"] as const;
+const STEPS = ["login", "sync", "back", "look", "less", "remove", "bring", "lose"] as const;
+/** The three addresses, another workspace, another account, and back to where it began. */
+const MOVES = ["slash", "second", "other", "work", "account", "home"] as const;
 /**
  * All is cleared, the browser takes the other one of two keys, or a third sender is where the browser
  * is: one from before versions were sealed, or one that seals no id of a browser.
@@ -98,13 +103,16 @@ interface Browser {
   readonly cookies: Map<string, string>;
   screen: readonly SyncedSite[];
   readonly seen: Set<string>;
-  /**
-   * What it has taken, replaced or was told to pass over, by the rule: Tank's own version, for each
-   * address and workspace. Where it has been, every other one begins with its first list as known.
-   */
-  readonly numbers: Map<string, Map<string, number>>;
-  /** Its history was lost, so that also holds for where it is. */
-  lost: boolean;
+  /** Signed in with the second account, which has a Tank of its own at each address. */
+  isSecond: boolean;
+  /** What it has taken, replaced or passed over where it was last: Tank's own version of each site. */
+  numbers: Map<string, number>;
+  /** Where it read its last list: address, workspace and sign-in. Null: nowhere yet, ever. */
+  at: string | null;
+  /** A first list there passed something over, and the person has not been told. */
+  untold: boolean;
+  /** What the person took out of the choice, in each place. */
+  readonly out: Set<string>;
   /** When the person last signed in to a site here, and when it last took or sent the site. */
   readonly signedIn: Map<string, number>;
   readonly settled: Map<string, number>;
@@ -128,11 +136,12 @@ async function go({ steps, faults }: Order) {
   const eventsIn: Event[][] = [];
   const first = new FakeTank({ token: "key" });
   const second = new FakeTank({ token: "key" });
+  const third = new FakeTank({ token: "key" });
   let moment = 0;
   /** When each copy came to be in its Tank. */
   const made = new Map<string, number>();
   const copyOf = (tank: FakeTank, { id, version }: { id: string; version: number }) =>
-    `${tank === first} ${id} ${version}`;
+    `${[first, second, third].indexOf(tank)} ${id} ${version}`;
   const note = (tank: FakeTank) => {
     for (const record of tank.records()) {
       const copy = copyOf(tank, record);
@@ -150,7 +159,8 @@ async function go({ steps, faults }: Order) {
           [SYNC_KEY_STORAGE_KEY]: syncKey,
           [SYNC_HISTORY_KEY]: {
             browserId: name,
-            lost: false,
+            at: null,
+            untold: false,
             seen: {},
             choice: { id: "", executorUrl: "", credentialGeneration: 0, origins: {} },
           },
@@ -165,8 +175,11 @@ async function go({ steps, faults }: Order) {
         cookies: new Map(),
         screen: [],
         seen: new Set(),
+        isSecond: false,
         numbers: new Map(),
-        lost: false,
+        at: null,
+        untold: false,
+        out: new Set(),
         losses: 0,
         unsure: false,
         signedIn: new Map(),
@@ -236,14 +249,9 @@ async function go({ steps, faults }: Order) {
     const { executorUrl, sessionSync } = settingsOf(browser);
     const { workspaceId } = sessionSync;
     const address = new URL(executorUrl).origin;
-    const place = `${address} ${workspaceId}`;
-    const tank = address === ADDRESSES.other ? second : first;
+    const place = `${address} ${workspaceId} ${settingsOf(browser).credentialGeneration}`;
+    const tank = address === ADDRESSES.other ? second : browser.isSecond ? third : first;
     const here = () => tank.records().filter((record) => record.workspaceId === workspaceId);
-    const numbers = (): Map<string, number> => {
-      const known = browser.numbers.get(place) ?? new Map<string, number>();
-      browser.numbers.set(place, known);
-      return known;
-    };
     const opens = ({ keyFingerprint }: TankRecord) =>
       keyFingerprint === fingerprintOf(browser.store[SYNC_KEY_STORAGE_KEY] as string);
     const allowed = (origin: string) => {
@@ -424,12 +432,16 @@ async function go({ steps, faults }: Order) {
       Layer.provideMerge(makeFetchLayer(answer)),
       Layer.provideMerge(makeRuntimeLayer({ randomUuid: () => crypto.randomUUID() })),
     );
-    const run = <A, E>(use: (sync: SessionSync["Service"]) => Effect.Effect<A, E>) =>
+    let said: string | undefined;
+    const run = <A>(use: (sync: SessionSync["Service"]) => Effect.Effect<A, SessionSyncError>) =>
       Effect.runPromise(
         SessionSync.pipe(
           Effect.flatMap(use),
           Effect.provide(layer),
-          Effect.catch(() => Effect.succeed(null)),
+          Effect.catch((error) => {
+            said = error.code;
+            return Effect.succeed(null);
+          }),
         ),
         { signal: worker.signal },
       ).catch((error: unknown) => {
@@ -437,11 +449,14 @@ async function go({ steps, faults }: Order) {
         throw error;
       });
     const binding = syncBinding(settingsOf(browser));
-    /** It read its first list here, with a history of somewhere else or after a loss. */
-    const isFirst = !browser.numbers.has(place) && (browser.lost || browser.numbers.size > 0);
+    /** Its last list was of somewhere else, or is forgotten. */
+    const isFirst = browser.at !== null && browser.at !== place;
     const baseline = () => {
-      if (!isFirst || !listed) return;
-      for (const { origin, version } of inTank) numbers().set(origin, version);
+      if (!listed) return;
+      browser.at = place;
+      if (!isFirst) return;
+      browser.numbers = new Map(inTank.map(({ origin, version }) => [origin, version]));
+      browser.untold = inTank.length > 0;
     };
 
     if (what === "login") {
@@ -453,25 +468,30 @@ async function go({ steps, faults }: Order) {
         browser.signedIn.set(origin, ++moment);
       }
     } else if ((MOVES as readonly string[]).includes(what)) {
+      const isHome = what === "home";
       const to = what in ADDRESSES ? ADDRESSES[what as keyof typeof ADDRESSES] : null;
-      const executorUrl = what === "work" ? settingsOf(browser).executorUrl : (to ?? SERVER);
-      const workspace = to ? workspaceId : what === "work" ? "work" : "default";
+      const next = to ?? (isHome ? SERVER : executorUrl);
+      const isSecond = what === "account" || (!isHome && browser.isSecond);
+      // Each new sign-in counts one up. A workspace, or a slash at the end, takes none.
+      const isNew = new URL(next).origin !== address || isSecond !== browser.isSecond;
+      browser.isSecond = isSecond;
       const settings = browser.store.settings as Record<string, unknown>;
       browser.store.settings = {
         ...settings,
-        executorUrl,
-        credentialOrigin: new URL(executorUrl).origin,
-        credentialGeneration: ((settings.credentialGeneration as number | undefined) ?? 0) + 1,
+        executorUrl: next,
+        credentialOrigin: new URL(next).origin,
+        credentialGeneration: settingsOf(browser).credentialGeneration + Number(isNew),
         sessionSync: {
           ...normalizeSessionSyncPolicy(settings.sessionSync),
-          workspaceId: workspace,
+          workspaceId: isHome ? "default" : what === "work" ? "work" : workspaceId,
         },
       };
       browser.screen = [];
     } else if (what === "lose") {
       delete browser.store[SYNC_HISTORY_KEY];
       browser.numbers.clear();
-      browser.lost = true;
+      browser.at = "forgotten";
+      browser.out.clear();
       browser.losses += 1;
     } else if (what === "key") {
       const now = browser.store[SYNC_KEY_STORAGE_KEY];
@@ -521,19 +541,31 @@ async function go({ steps, faults }: Order) {
       if (row) await run((sync) => sync.removeSynced(binding, row));
     } else if (what === "bring") {
       if (row) await run((sync) => sync.bringBack(binding, row));
+      baseline();
       if (row && asked.some(({ method }) => method === "GET")) {
-        const known = numbers().get(row.origin) ?? 0;
-        numbers().set(row.origin, Math.max(known, row.version));
+        const known = browser.numbers.get(row.origin) ?? 0;
+        browser.numbers.set(row.origin, Math.max(known, row.version));
       }
-    } else if (what === "sync") {
+    } else if (what === "sync" || what === "less") {
       const chosen = await run((sync) => sync.chosenSites(settingsOf(browser)));
-      const wanted = (chosen?.origins.length ? chosen.origins : SITES).filter(allowed);
+      const again = chosen?.origins.length ? chosen.origins : null;
+      // "Sync now" sends what is chosen. Without a choice, and to take a site out, all are shown.
+      const wanted = (what === "less" ? SITES.slice(0, 1) : (again ?? SITES)).filter(allowed);
       const choiceId = chosen?.choiceId ?? "";
+      const [, second] = SITES;
+      if (what === "sync" && !again) browser.out.delete(`${place} ${second}`);
       if (wanted.length > 0) {
         await run((sync) => sync.pushSessions(binding, { origins: wanted, choiceId }));
       }
+      // Once Tank is asked, the review is over, and all that is left of it is the choice.
+      if (what === "less" && events.includes("request")) browser.out.add(`${place} ${second}`);
       baseline();
       const sent = asked.filter(({ method }) => method === "PUT").map(({ origin }) => origin);
+      for (const origin of sent) {
+        if (browser.out.has(`${place} ${origin}`)) {
+          breaches.push(`6: ${who} sent ${origin}, which was taken out`);
+        }
+      }
       if (sent.length > 0 && !gone && !browser.unsure && wanted.every(allowed)) {
         const closed = inTank.filter((record) => !opens(record)).map(({ origin }) => origin);
         const left = wanted.filter((origin) => !sent.includes(origin) && !closed.includes(origin));
@@ -541,18 +573,22 @@ async function go({ steps, faults }: Order) {
       }
       for (const origin of sent) {
         const replaced = inTank.find((record) => record.origin === origin)?.version ?? 0;
-        numbers().set(origin, Math.max(numbers().get(origin) ?? 0, replaced));
+        browser.numbers.set(origin, Math.max(browser.numbers.get(origin) ?? 0, replaced));
         browser.settled.set(origin, listedAt);
       }
     } else {
       await run((sync) => sync.applySessions(binding));
       baseline();
+      if (said === "history_lost") browser.untold = false;
+      if (said === "stale" && browser.untold && inTank.length > 0 && !browser.unsure) {
+        breaches.push(`7: ${who} heard "nothing newer" before what was passed over`);
+      }
       const got = new Set(asked.map(({ origin }) => origin));
       const offered = inTank.filter(
         (record) =>
           opens(record) &&
           madeBy.get(record.envelope.ciphertextB64 as string)?.name !== who &&
-          record.version > (browser.numbers.get(place)?.get(record.origin) ?? 0),
+          record.version > (browser.numbers.get(record.origin) ?? 0),
       );
       if (listed && !gone && !browser.unsure && !isFirst && SITES.every(allowed)) {
         const left = offered.filter(({ origin }) => !got.has(origin)).map(({ origin }) => origin);
@@ -562,7 +598,7 @@ async function go({ steps, faults }: Order) {
         if (got.has(origin) && browser.cookies.get(`${origin} session`)) {
           // A newer one may have come between the list and the copy.
           const taken = Math.max(version, fetched.get(origin)?.version ?? 0);
-          if (origin !== faulty) numbers().set(origin, taken);
+          if (origin !== faulty) browser.numbers.set(origin, taken);
         }
       }
     }
@@ -633,37 +669,36 @@ export async function* shortOrders(begins: Name): AsyncGenerator<Order> {
   }
 }
 
-/** A take, one or two moves, a new sign-in at any point of it, and "Bring updates back" after each. */
-export function* moveOrders(): Generator<Order> {
-  const moves = MOVES.map((move) => `${move} A` as Step);
-  const begins: ReadonlyArray<readonly Step[]> = [
-    [...START, "sync B", "back A"],
-    [...START, "sync B", "look A", "bring A"],
-    [...START, "sync A", "back B", "sync B"],
-    // The first thing that A ever does is to send what its Tank does not have.
-    ["login B", "other B", "sync B", "login A", "sync A"],
-    // Something is in both Tanks and in both workspaces.
-    [
-      ...START,
-      "sync B",
-      "other B",
-      "sync B",
-      "work B",
-      "sync B",
-      "home B",
-      "work B",
-      "sync B",
-      "back A",
-    ],
+/**
+ * Three things that either browser does, in every order and at every place, then a new sign-in of A, and
+ * A goes somewhere and presses "Bring updates back". In parts, which run side by side.
+ */
+export function* moveOrders(part: number, parts: number): Generator<Order> {
+  const visits = MOVES.map((move): readonly Step[] => [`${move} A`, "back A"]);
+  const acts: ReadonlyArray<readonly Step[]> = [
+    ...visits,
+    ["login A"],
+    ["look A"],
+    ["back A"],
+    ["sync A"],
+    ["less A"],
+    ["home A", "sync A"],
+    ["sync B"],
+    ["other B", "sync B", "home B"],
+    ["work B", "sync B", "home B"],
+    ["account B", "sync B", "home B"],
   ];
-  for (const begin of begins) {
-    yield { steps: [...begin, "login A", "back A"], faults: [] };
-    for (const one of moves) {
-      for (const two of moves) {
-        for (const at of [0, 1, 2, 3]) {
-          const steps: Step[] = [one, "back A", two, "back A"];
-          steps.splice(at, 0, "login A");
-          yield { steps: [...begin, ...steps], faults: [] };
+  let index = 0;
+  for (const one of acts) {
+    for (const two of acts) {
+      for (const three of acts) {
+        for (const visit of visits) {
+          // The same thing twice, or a sign-in right before the last one, says nothing new.
+          if (one === two || two === three || three[0] === "login A") continue;
+          index += 1;
+          if (index % parts !== part) continue;
+          const steps = [...START, ...one, ...two, ...three, "login A", ...visit] as const;
+          yield { steps, faults: [] };
         }
       }
     }

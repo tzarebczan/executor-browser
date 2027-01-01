@@ -211,6 +211,9 @@ function makeTestHarness(initial: ExtensionStatus) {
     },
     found: "",
     pushError: "",
+    /** The same, before the choice is saved. */
+    pushErrorEarly: "",
+    pushCode: undefined as Refusal["code"],
     cookieAccess: true,
     /** The background finds the access to cookies gone, although Chrome had just confirmed it. */
     cookiesLost: false,
@@ -396,8 +399,14 @@ function makeTestHarness(initial: ExtensionStatus) {
                 const error = "The chosen sites changed meanwhile. Review them again.";
                 return { ok: false as const, error, code: "choice_changed" as const };
               }
+              const fails = (error: string) => ({
+                ok: false as const,
+                error,
+                ...(control.pushCode ? { code: control.pushCode } : {}),
+              });
+              if (control.pushErrorEarly) return fails(control.pushErrorEarly);
               choose(origins);
-              if (control.pushError) return { ok: false as const, error: control.pushError };
+              if (control.pushError) return fails(control.pushError);
               const receipt = {
                 ...emptyReceipt,
                 workspaceId,
@@ -2043,7 +2052,7 @@ describe("panel UI", () => {
     expect(screen.queryByText(/changed meanwhile/)).toBeNull();
   });
 
-  test.each(["cut_off", "cookie_failed", "storage_failed", "no_answer"] as const)(
+  test.each(["cut_off", "no_answer"] as const)(
     "a copy that is counted as taken but did not come back (%s) is offered in the list, which opens",
     async (code) => {
       const { control } = renderPanel(makeStatus());
@@ -2060,6 +2069,29 @@ describe("panel UI", () => {
       await screen.findByText("It stopped. Press Bring back in the list.");
     },
   );
+
+  test("a send that fails before its choice is saved keeps the review, and what was taken out of it", async () => {
+    const both = [GITHUB, "https://linear.app"];
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen(both) }));
+    control.pushErrorEarly = "It stopped.";
+    control.pushCode = "no_answer";
+    await press("Change sites");
+    await press("linear.app");
+    await press("Sync 1 site");
+    // Nothing was sent, as far as anybody knows, so nothing is promised about "Sync now".
+    await screen.findByText("It stopped.");
+    expect(screen.queryByRole("group", { name: "Review sites" })).not.toBeNull();
+    control.pushErrorEarly = "";
+    control.pushError = "It stopped.";
+    await press("Sync 1 site");
+    await screen.findByText(/^Not confirmed: 1 site\. It stopped\./);
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    control.pushError = "";
+    await press("Sync now");
+    await screen.findByText(/^Synced · 1 site/);
+    const sent = calls.flatMap((call) => (call._tag === "PushSessions" ? [call.origins] : []));
+    expect(sent).toEqual([[GITHUB], [GITHUB], [GITHUB]]);
+  });
 
   test("a Clear without an answer reads the list again, and leaves no review open", async () => {
     const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));

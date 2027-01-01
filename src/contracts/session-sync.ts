@@ -300,9 +300,9 @@ export const SyncErrorCode = Schema.Literals([
   "wrong_workspace",
   "tampered",
   "stale",
-  /** The first list here, so this browser can't tell what is newer. */
+  /** The first list after a change of place passed something over, and nothing tells what is newer. */
   "history_lost",
-  /** It ended after the copy was counted as taken. Only "Bring back" takes it again. */
+  /** A copy counts as taken and is not back, whatever the reason. Only "Bring back" takes it again. */
   "cut_off",
   /** The version sealed in a copy is not the one that Tank shows it under. */
   "wrong_version",

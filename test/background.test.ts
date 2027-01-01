@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { ExtensionStatus, RuntimeRequest } from "../src/contracts/rpc.ts";
+import { syncBinding } from "../src/implementation/session-policy.ts";
 
 /** The real background worker, with a Chrome and a server that are not. */
 const ID = "a".repeat(32);
@@ -28,6 +29,8 @@ const world = {
   title: "",
   announced: [] as unknown[],
   saveFails: false,
+  /** So many reads are still answered. */
+  reads: Infinity,
   /** One key that Chrome does not store. */
   failingKey: "",
   saveGate: null as Promise<void> | null,
@@ -54,7 +57,10 @@ function installChrome() {
     },
     storage: {
       local: {
-        get: async (keys: string | string[]) => pick(world.store, keys),
+        get: async (keys: string | string[]) => {
+          if ((world.reads -= 1) < 0) throw new Error("Chrome's own words");
+          return pick(world.store, keys);
+        },
         set: async (items: Record<string, unknown>) => {
           if ("settings" in items) world.log.push("save");
           await world.saveGate;
@@ -203,7 +209,8 @@ describe("forgetting a workspace", () => {
   test("takes its chosen sites along only once the change is saved", async () => {
     world.store.sessionSyncHistory = {
       browserId: "b",
-      lost: false,
+      at: null,
+      untold: false,
       seen: {},
       choice: {
         id: "1",
@@ -239,6 +246,16 @@ describe("forgetting a workspace", () => {
     world.failingKey = "sessionSyncReceipts";
     expect(await patch({ removeWorkspace: "again" })).toEqual({ ok: true, warning });
   });
+});
+
+test("a request that ends without an answer is told in our own words", async () => {
+  const { settings } = await status();
+  // The sign-in is checked after the first read, and there the storage refuses twice.
+  world.reads = 1;
+  const answer = await ask({ _tag: "ApplySessions", ...syncBinding(settings) });
+  world.reads = Infinity;
+  const error = "The extension stopped before it answered.";
+  expect(answer).toEqual({ ok: false, error, code: "no_answer" });
 });
 
 describe("the pause in the background worker", () => {
