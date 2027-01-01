@@ -72,6 +72,7 @@ import {
 } from "../implementation/oauth.ts";
 import { SessionSync, SessionSyncLive } from "../implementation/session-sync.ts";
 import { SettingsStore, SettingsStoreLive } from "../implementation/settings-store.ts";
+import { signInReturns } from "../implementation/sign-in-return.ts";
 
 const REMEMBERED_LIMIT = 5;
 const OAUTH_DISCOVERY_OK_CACHE_MS = 60_000;
@@ -1496,6 +1497,16 @@ chrome.tabs?.onUpdated?.addListener((tabId, _changeInfo, tab) => {
     )
     .catch(() => {});
 });
+
+if (chrome.storage?.session) {
+  const signInReturn = signInReturns({
+    desks: (import.meta.env.DESK_ORIGINS ?? "").split(",").filter(Boolean),
+    storage: chrome.storage.session,
+    go: (tabId, url) => chrome.tabs.update(tabId, { url }),
+    now: Date.now,
+  });
+  chrome.tabs?.onUpdated?.addListener((tabId, { url }) => void signInReturn(tabId, url));
+}
 
 chrome.tabs?.onDetached?.addListener((tabId) => {
   appRuntime

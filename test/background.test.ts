@@ -27,6 +27,8 @@ const world = {
   log: [] as string[],
   icons: [] as string[],
   title: "",
+  /** The tabs that were led to another address. */
+  led: [] as unknown[],
   announced: [] as unknown[],
   saveFails: false,
   /** So many reads are still answered. */
@@ -41,6 +43,8 @@ const world = {
 };
 let onMessage: Message = () => {};
 let onCommand: (command: string) => void = () => {};
+type Updated = (tabId: number, change: { url?: string }, tab: unknown) => void;
+const onUpdated: Updated[] = [];
 
 const pick = (store: Record<string, unknown>, keys: string | readonly string[]) =>
   Object.fromEntries([keys].flat().flatMap((key) => (key in store ? [[key, store[key]]] : [])));
@@ -93,8 +97,11 @@ function installChrome() {
     tabs: {
       query: async () => [tab],
       get: async () => tab,
-      update: async () => tab,
-      onUpdated: none,
+      update: async (tabId: number, { url }: { url?: string }) => {
+        world.led.push([tabId, url]);
+        return tab;
+      },
+      onUpdated: { addListener: (listener: Updated) => onUpdated.push(listener) },
     },
     tabGroups: {
       get: async (id: number) => ({ id }),
@@ -165,6 +172,7 @@ const send = (id: string, tool: string, args: Record<string, unknown> = {}) => {
 };
 
 beforeAll(async () => {
+  vi.stubEnv("DESK_ORIGINS", "https://other.example,https://desk.example");
   installChrome();
   installServer();
   await import("../src/background/index.ts");
@@ -329,5 +337,26 @@ describe("the pause in the background worker", () => {
     onCommand("toggle-agents");
     await vi.waitFor(() => expect(world.icons.at(-1)).toBe("live"));
     expect(world.title).not.toMatch(/could not save/);
+  });
+});
+
+describe("a Google sign-in that a Desk of this build started", () => {
+  test("comes back to that Desk in its own tab, by the addresses that Chrome reports", async () => {
+    const state = `desk.${"a".repeat(43)}`;
+    const answer = new URLSearchParams({ state, code: "4/0made-up_code" });
+    const google = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
+      redirect_uri: "http://127.0.0.1:47615",
+      state,
+    })}`;
+    const visit = (tabId: number, url: string) => {
+      for (const listener of onUpdated) listener(tabId, { url }, { ...PAGE, id: tabId, url });
+    };
+    world.led = [];
+    visit(7, `https://desk.example/oauth/start#${new URLSearchParams({ to: google })}`);
+    visit(7, google);
+    visit(8, `http://127.0.0.1:47615/?${answer}`);
+    visit(7, `http://127.0.0.1:47615/?${answer}`);
+    await vi.waitFor(() => expect(world.led.length).toBeGreaterThan(0));
+    expect(world.led).toEqual([[7, `https://desk.example/oauth/return#${answer}`]]);
   });
 });

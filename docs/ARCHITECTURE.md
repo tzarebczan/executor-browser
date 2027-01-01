@@ -42,6 +42,16 @@ Every screenshot and every PDF first asks each frame for its origin, whether a p
 
 `SessionSync` captures, seals and applies sessions on request from the side panel, one operation at a time. The panel sends the server, the credential generation, the workspace and the policy it showed with each request, finding sites included, and a request made under others is refused. The same is checked again before each request for a single site and each cookie or storage write. `tank-session-transport` carries the sealed bundles to Tank's `/v1/computer/browser-sessions` and back. Settings are changed by partial updates that are merged with the stored policy. See [SESSION-SYNC.md](SESSION-SYNC.md).
 
+## Google sign-in return
+
+`sign-in-return.ts` is off unless the build names a Desk (`DESK_ORIGINS`, checked by `scripts/desk-origins.ts`). It uses only the addresses of tabs, which the `tabs` permission shows:
+
+1. Desk opens its own page `/oauth/start#to=<Google's address>` in the tab of the sign-in, and that page goes on to Google. The extension takes it only from a named Desk, only for Google's sign-in page and only with `http://127.0.0.1:47615` as the way back. It keeps the tab, the Desk, the `state` and the time in `chrome.storage.session`.
+2. When the same tab comes to `http://127.0.0.1:47615/` with the same `state` within 10 minutes, the entry is removed first. Then the tab goes to `/oauth/return#state=…&code=…` of that Desk. Only `state` and `code` (or `error`) are passed on, and never stored or logged.
+3. Desk takes only the `state` that it waits for, once.
+
+Every other address stays as it is. Nothing listens on that port.
+
 ## Security notes
 
 - No `externally_connectable` and no web-page messaging into the extension.
