@@ -1458,41 +1458,36 @@ describe("panel UI", () => {
     }
   });
 
-  test("a review is dropped when Chrome takes the access to cookies back", async () => {
-    const { calls, control } = renderPanel(makeStatus());
-    await press("Choose sites to sync");
-    await press("Select signed-in (2)");
-    control.cookieAccess = false;
-    await press("Sync 2 sites");
-    await screen.findByText(/did not allow access to cookies/);
-    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
-    expect(calls.some(({ _tag }) => _tag === "PushSessions")).toBe(false);
-  });
-
-  test("a review is dropped on every way to learn that cookies are out of reach", async () => {
-    const { control } = renderPanel(makeStatus());
-    const review = () => screen.queryByRole("group", { name: "Review sites" });
-    for (const [lose, action] of [
-      [() => (control.cookieAccess = false), "Sync 2 sites"],
-      [() => (control.cookiesLost = true), "Sync 2 sites"],
-    ] as const) {
-      await press("Choose sites to sync");
-      await press("Select signed-in (2)");
-      expect(review()).toBeTruthy();
-      lose();
-      await press(action);
+  test.each(["cookieAccess", "cookiesLost"] as const)(
+    "a send without access to cookies (%s) keeps the review, and what was taken out of it",
+    async (lost) => {
+      const both = [GITHUB, "https://linear.app"];
+      const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen(both) }));
+      const lose = (now: boolean) => (control[lost] = lost === "cookiesLost" ? now : !now);
+      await press("Change sites");
+      await press("linear.app");
+      lose(true);
+      await press("Sync 1 site");
       expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
-      expect(review()).toBeNull();
+      expect(screen.queryByRole("group", { name: "Review sites" })).not.toBeNull();
+      lose(false);
+      await press("Sync 1 site");
+      await screen.findByText(/^Synced · 1 site/);
+      const sent = calls.flatMap((call) => (call._tag === "PushSessions" ? [call.origins] : []));
+      expect(sent.at(-1)).toEqual([GITHUB]);
+    },
+  );
 
-      // Finding sites is refused in the same way, and leaves no review behind.
+  test.each(["cookieAccess", "cookiesLost"] as const)(
+    "finding sites without access to cookies (%s) is refused, and opens no review",
+    async (lost) => {
+      const { control } = renderPanel(makeStatus());
+      control[lost] = lost === "cookiesLost";
       await press("Choose sites to sync");
       expect((await screen.findByRole("alert")).textContent).toMatch(/access to cookies/);
-      expect(review()).toBeNull();
-      control.cookieAccess = true;
-      control.cookiesLost = false;
-      await waitFor(() => expect(isDisabled("Choose sites to sync")).toBe(false));
-    }
-  });
+      expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    },
+  );
 
   test("the live client passes on why the background refused", async () => {
     const scope = globalThis as unknown as { chrome?: unknown };

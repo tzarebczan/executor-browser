@@ -1538,6 +1538,24 @@ describe("apply from Tank", () => {
     expect(seenOf("https://github.com")).toBe(version);
   });
 
+  test("what was seen under an earlier sign-in to Tank goes, and the other workspaces of this one stay", async () => {
+    const places = () =>
+      Object.keys((world.store[SYNC_HISTORY_KEY] as { seen: object }).seen).map((one) =>
+        JSON.parse(one).slice(1),
+      );
+    world.store[SYNC_HISTORY_KEY] = { ...historyOf("this"), at: "" };
+    await run(list);
+    setPolicy({ workspaceId: "work" });
+    await run(list);
+    expect(places()).toEqual([
+      ["default", 0],
+      ["work", 0],
+    ]);
+    Object.assign(world.store.settings as object, { credentialGeneration: 10 });
+    await run(list);
+    expect(places()).toEqual([["work", 10]]);
+  });
+
   test.each(["the list", "a send", "a copy brought back"])(
     "what a first list passed over is said once by Bring updates back, also after %s",
     async (what) => {
@@ -1600,6 +1618,21 @@ describe("apply from Tank", () => {
     );
     world.requests = [];
     expect(await failure(run((sync) => apply(sync)))).toMatchObject({ code: "cut_off" });
+    expect(await shownReceipt()).toMatchObject({ partial: 1, interrupted: 1 });
+
+    // Open tabs never come back, so "Bring back" gives nothing more, and is not named.
+    world.refusedCookies.clear();
+    world.status = 200;
+    const openTabs = [{ url: "https://github.com/", title: "" }];
+    keep(
+      await sealed(bundleFor("https://github.com", { openTabs })),
+      await sealed(bundleFor("https://later.example", { cookies: [later] })),
+    );
+    world.requests = [];
+    expect(await failure(run((sync) => apply(sync)))).toMatchObject({
+      code: "not_connected",
+      message: "Tank did not accept this sign-in. Connect again.",
+    });
     expect(await shownReceipt()).toMatchObject({ partial: 1, interrupted: 1 });
   });
 
@@ -1879,6 +1912,15 @@ describe("apply from Tank", () => {
     expect((await failure(run((sync) => apply(sync)))).code).toBe("wrong_key");
     expect(world.requests).toHaveLength(1);
     expect(world.cookiesSet).toEqual([]);
+
+    // Also where a first list passed it over, and what that list passed over is still said after it.
+    const key = world.store.sessionSyncKey;
+    delete world.store[SYNC_HISTORY_KEY];
+    for (const _ of ["once", "again"])
+      expect((await failure(run((sync) => apply(sync)))).code).toBe("wrong_key");
+    world.store.sessionSyncKey = other;
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("history_lost");
+    world.store.sessionSyncKey = key;
   });
 
   test("a bundle deleted meanwhile is passed over, and a lost connection ends it", async () => {

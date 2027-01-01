@@ -137,11 +137,15 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
       const listed = bundles.map(
         ({ origin, version }) => [origin, Math.max(version, seenVersion(before, origin))] as const,
       );
+      // An earlier sign-in never comes back, so its places go.
+      const seen = Object.entries(history.seen).filter(([place]) =>
+        place.endsWith(`,${settings.credentialGeneration}]`),
+      );
       return {
         ...history,
         at,
         untold: bundles.length > 0,
-        seen: { ...history.seen, [at]: { ...before, ...Object.fromEntries(listed) } },
+        seen: { ...Object.fromEntries(seen), [at]: { ...before, ...Object.fromEntries(listed) } },
       };
     });
 

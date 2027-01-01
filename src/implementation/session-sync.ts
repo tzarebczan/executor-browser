@@ -791,10 +791,10 @@ export const SessionSyncLive = Layer.effect(
           page = yield* restoreStorage(tab, bundle);
           if (page) onChange();
         }
-        if (!hasUnrestorable && done === cookies.length && page === hasStorage) {
-          return "applied" as const;
+        if (done === cookies.length && page === hasStorage) {
+          return hasUnrestorable ? ("partial" as const) : ("applied" as const);
         }
-        if (done > 0 || page) return "partial" as const;
+        if (done > 0 || page) return "incomplete" as const;
         return yield* cookies.length > 0
           ? syncError("cookie_failed", "Chrome did not take the cookies.")
           : syncError("storage_failed", "The site's storage could not be restored.");
@@ -828,6 +828,8 @@ export const SessionSyncLive = Layer.effect(
         };
         /** A copy counts as taken, and Chrome refused all of it. Whatever else is said, so is this. */
         let isUsedUp = false;
+        /** One came back without a cookie or its storage, which "Bring back" can still give. */
+        let isIncomplete = false;
         const doneBefore = (): DoneBefore => (isUsedUp ? "counted" : "nothing");
         if (!byHand && known.untold && offered.length > 0) refused.add("history_lost");
 
@@ -837,11 +839,12 @@ export const SessionSyncLive = Layer.effect(
             const { id, origin, keyFingerprint } = summary;
             // What the summary already rules out is not fetched.
             if (!isSyncableOrigin(origin, settings)) return skip("excluded");
-            const last = byHand ? 0 : seenVersion(seen, origin);
-            if (summary.version <= last) return skip("stale");
+            // Also for one that was passed over: nothing else can be done about it.
             if (keyFingerprint !== undefined && !ownPrints.has(keyFingerprint)) {
               return fail("wrong_key");
             }
+            const last = byHand ? 0 : seenVersion(seen, origin);
+            if (summary.version <= last) return skip("stale");
             yield* assertUnchanged(settings);
             const got = yield* tank.get(id).pipe(Effect.result);
             if (Result.isFailure(got)) {
@@ -879,7 +882,8 @@ export const SessionSyncLive = Layer.effect(
               }),
             );
             if (!outcome) return;
-            count[outcome] += 1;
+            if (outcome === "incomplete") isIncomplete = true;
+            count[outcome === "incomplete" ? "partial" : outcome] += 1;
             if (outcome === "deferred") refused.add("deferred");
             else digests.push(sealed.digest);
           });
@@ -908,7 +912,7 @@ export const SessionSyncLive = Layer.effect(
               return count.applied + count.partial > 0 ? receipt.pipe(Effect.ignore) : Effect.void;
             }),
             Effect.mapError((error) =>
-              error.code !== "cut_off" && (isUsedUp || count.partial > 0)
+              error.code !== "cut_off" && (isUsedUp || isIncomplete)
                 ? syncError("cut_off", failureSentence(error.message, "counted"))
                 : error,
             ),

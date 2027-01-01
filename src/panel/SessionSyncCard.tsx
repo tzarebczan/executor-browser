@@ -600,16 +600,20 @@ export function SessionSyncCard({
   };
 
   /** Chrome shows its question only right after a click, so nothing may be awaited before this. */
-  const cookieRefusal = async (): Promise<Notice | null> => {
+  const askForCookies = async (): Promise<Notice | null> => {
     if (!policy.what.cookiesAndAuth) return null;
     const exit = await requestCookieAccess();
     if (Exit.isSuccess(exit) && exit.value) return null;
-    // Sites on review were found with access to cookies that is gone now.
-    closeDrawer();
     return {
       text: "Chrome did not allow access to cookies. Try again and allow it, or turn off Sign-in sessions & cookies under Sync controls. Everything else keeps working.",
       bad: true,
     };
+  };
+  const cookieRefusal = async (): Promise<Notice | null> => {
+    const refusal = await askForCookies();
+    // Sites on review were found with access to cookies that is gone now.
+    if (refusal) closeDrawer();
+    return refusal;
   };
 
   /** The background may find the access to cookies gone after Chrome had just confirmed it. */
@@ -743,7 +747,8 @@ export function SessionSyncCard({
 
   const handlePush = (sending: SyncChoice) =>
     run("push", async () => {
-      const refusal = await cookieRefusal();
+      // Refused, the review stays: only it knows what was taken out.
+      const refusal = await askForCookies();
       if (refusal) return refusal;
       const exit = await push({ ...binding, ...sending });
       if (Exit.isFailure(exit)) {
@@ -754,12 +759,11 @@ export function SessionSyncCard({
           chosen?.length === sending.origins.length &&
           sending.origins.every((origin) => chosen.includes(origin));
         if (isSaved || codeOf(exit) === "choice_changed") closeDrawer();
-        const failure = syncFailure(exit);
         const text =
           isSaved && codeOf(exit) === "no_answer"
-            ? failureSentence(failure.text, "unconfirmed", sending.origins.length)
-            : failure.text;
-        return { ...failure, text, problem };
+            ? failureSentence(failureText(exit), "unconfirmed", sending.origins.length)
+            : failureText(exit);
+        return { text, bad: true, problem };
       }
       closeDrawer();
       const text = receiptNotice(exit.value);
