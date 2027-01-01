@@ -20,6 +20,8 @@ const stepCmd = skipCheck ? ["scripts/build.ts"] : ["run", "check"];
 const buildResult = spawnSync("bun", stepCmd, {
   cwd: root,
   stdio: "inherit",
+  // The release is for everybody: a setting of this computer stays out of it.
+  env: { ...process.env, DESK_ORIGINS: "" },
 });
 if (buildResult.error) {
   throw buildResult.error;

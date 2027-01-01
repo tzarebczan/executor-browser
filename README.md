@@ -129,6 +129,7 @@ The browser channel in current Executor releases accepts only the tool names and
 - **Screenshots and PDFs** are refused while a password field is focused or filled in, on sites excluded from session sync (also when one is embedded in another page), and when any frame of the page can't be checked. **Allow sensitive screenshots and PDFs** in the side panel lifts the first two, never an argument from an agent. A page that embeds the paired server, or that can't be checked in full, is always refused.
 - **`cookies` permission:** optional. Chrome asks for it the first time you press a session sync button while **Sign-in sessions & cookies** is on. Everything else works without it, and you can take it back in Chrome's extension settings.
 - No `externally_connectable`, no web-page messaging, and no local native messaging host.
+- **Google sign-in with your own "Desktop app" client:** off unless you [build it in](#google-sign-in-for-your-own-desk). It then watches the tab of a sign-in that one of your Desks started, until Google sends that tab back or 10 minutes have passed.
 - No remote scripts, stylesheets, or CDN fonts. Geist Sans and Geist Mono are vendored locally.
 - Navigation is restricted to `http:` and `https:` URLs, and access policy is enforced inside the extension on every tool call.
 - **Protected Executor origins:** Origins advertised by discovery, OAuth, and session open (`app`, `api`, `mcp`, AuthKit, and local server origins) are automatically excluded from tab access, frame scripting, CDP attachment, and post-redirect `navigate` / `tabs.open` landings.
@@ -167,6 +168,16 @@ bun run build
 ```
 
 Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select `extension/`.
+
+### Google sign-in for your own Desk
+
+With a Google client of the type "Desktop app", a sign-in ends on `http://127.0.0.1:47615`, a page that does not open, and you copy its address into Desk. A build that knows your Desk brings the answer back by itself:
+
+```bash
+DESK_ORIGINS=https://desk.example bun run build
+```
+
+Name exact HTTPS origins, with commas between them. Anything else stops the build. Without the variable this is off, and so it is in the release archive. Name only a Desk that you trust: it gets the one-time codes of the sign-ins that it starts.
 
 ### Connect
 
