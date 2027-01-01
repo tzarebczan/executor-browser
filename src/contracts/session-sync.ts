@@ -159,7 +159,7 @@ export const SessionBundle = Schema.Struct({
   workspaceId: Schema.String,
   origin: Schema.String,
   capturedAt: Schema.Number,
-  /** The random id of the browser that sealed it. Desk gives none. */
+  /** The random id of the browser that sealed it. Other senders may give none. */
   browserId: Schema.optionalKey(Schema.String),
   cookies: Schema.Array(PortableCookie),
   localStorage: StringRecord,
@@ -195,7 +195,7 @@ export const SealedSessionBundle = Schema.Struct({
 });
 export type SealedSessionBundle = typeof SealedSessionBundle.Type;
 
-/** Counts and digests only: no site names, no values. */
+/** Counts, digests and a fixed sentence only: no site names, no values. */
 export const SyncReceipt = Schema.Struct({
   direction: Schema.Literals(["push", "apply"]),
   workspaceId: Schema.String,
@@ -219,6 +219,8 @@ export const SyncReceipt = Schema.Struct({
   conflicts: Schema.optionalKey(Schema.Number),
   /** Not sent, because Tank or the workspace is full. */
   overLimit: Schema.optionalKey(Schema.Number),
+  /** Why the first site that failed did, in its own words, with the way out. */
+  reason: Schema.optionalKey(Schema.String),
   digest: Schema.String,
   at: Schema.Number,
 });
@@ -298,8 +300,10 @@ export const SyncErrorCode = Schema.Literals([
   "wrong_workspace",
   "tampered",
   "stale",
-  /** This browser lost its history, so it can't tell what is newer. */
+  /** The first list here, so this browser can't tell what is newer. */
   "history_lost",
+  /** It ended after the copy was counted as taken. Only "Bring back" takes it again. */
+  "cut_off",
   /** The version sealed in a copy is not the one that Tank shows it under. */
   "wrong_version",
   "unconfirmed",
@@ -329,3 +333,35 @@ export class SessionSyncError extends Schema.TaggedError<SessionSyncError>()("Se
   code: SyncErrorCode,
   message: Schema.String,
 }) {}
+
+/** What was already done when something failed. It decides the one way out. */
+export type DoneBefore =
+  | "nothing"
+  /** Requests went out, and it is not known what Tank has. */
+  | "unconfirmed"
+  /** The copy is counted as taken, and Chrome has nothing of it, or a part. */
+  | "counted"
+  | "part"
+  /** One site, or all of them, left "Sync now" before Tank was asked. */
+  | "left_out"
+  | "all_left_out";
+
+/** The one place that says a failure: how many sites, the first reason in its own words, the way out. */
+export function failureSentence(reason: string, done: DoneBefore, sites = 1): string {
+  const count = `${sites} site${sites === 1 ? "" : "s"}`;
+  const first = sites > 1 ? `The first one: ${reason}` : reason;
+  switch (done) {
+    case "nothing":
+      return reason;
+    case "unconfirmed":
+      return `Not confirmed: ${count}. ${first} The list shows what arrived. Sync now sends the rest again.`;
+    case "counted":
+      return `${reason} Press Bring back in the list.`;
+    case "part":
+      return `${reason} Only a part came back. Press Bring back in the list.`;
+    case "left_out":
+      return `Not confirmed. ${reason} Sync now leaves this site out, and the list shows whether it is still in Tank.`;
+    case "all_left_out":
+      return `Not confirmed. ${reason} Sync now sends nothing until you choose sites again, and the list shows what is still in Tank.`;
+  }
+}

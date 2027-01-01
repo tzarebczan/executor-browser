@@ -2,7 +2,7 @@ import { Effect, Option, Schema } from "effect";
 import type { ChromeApiError } from "../contracts/errors.ts";
 import type { ChromeStorage } from "../contracts/services.ts";
 import { SYNC_HISTORY_KEY, SYNC_KEY_STORAGE_KEY } from "../contracts/session-sync.ts";
-import type { ExtensionSettings } from "../contracts/settings.ts";
+import { type ExtensionSettings, originOf } from "../contracts/settings.ts";
 import type { TankSessionSummary } from "../contracts/tank-browser-sessions.ts";
 import { createSyncKey, regularSyncKey } from "./session-seal.ts";
 
@@ -16,14 +16,14 @@ const EARLIER_KEYS = ["sessionSyncLedger", "sessionSyncChoices"] as const;
 const SyncHistory = Schema.Struct({
   /** Random. It is sealed into each copy, so that a browser knows its own again. */
   browserId: Schema.String,
-  /** A history before this one was lost. The first list of each workspace is then its baseline. */
+  /** A history before this one was lost. */
   lost: Schema.Boolean,
   /**
    * For each server and workspace, the highest version of each site that this browser took, replaced
    * or was told to pass over. The versions are Tank's own, and Tank uses none of them twice.
    */
   seen: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Number)),
-  /** The sites that "Sync now" sends, for one server and sign-in. Each change gives it a new id. */
+  /** The sites that "Sync now" sends, for one server and sign-in. Its id is new once a site is taken out. */
   choice: Schema.Struct({
     id: Schema.String,
     executorUrl: Schema.String,
@@ -36,8 +36,9 @@ const decodeHistory = Schema.decodeUnknownOption(SyncHistory);
 
 type Seen = Readonly<Record<string, number>>;
 
+/** One Tank has many spellings, and may have several addresses. Only the first is settled here. */
 const placeOf = ({ executorUrl, sessionSync }: ExtensionSettings) =>
-  JSON.stringify([executorUrl, sessionSync.workspaceId]);
+  JSON.stringify([originOf(executorUrl), sessionSync.workspaceId]);
 
 const own = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
   Object.hasOwn(record, key) ? record[key] : undefined;
@@ -115,18 +116,21 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
       };
     });
 
-  /** After a loss, all that the first list has counts as seen. Nothing of it is known any more. */
+  /**
+   * The first list under an address or in a workspace, once this browser has a history of another one
+   * or lost the one it had. What is listed may be older than a sign-in here, and nothing tells: it may
+   * even be the same Tank under another address. So all of it counts as seen, and that is said once.
+   */
   const baseline = (settings: ExtensionSettings, bundles: readonly TankSessionSummary[]) =>
-    open.pipe(
-      Effect.flatMap(({ history }) =>
-        history.lost && !Object.hasOwn(history.seen, placeOf(settings))
-          ? see(
-              settings,
-              bundles.map(({ origin, version }) => [origin, version] as const),
-            )
-          : Effect.succeed(history),
-      ),
-    );
+    Effect.gen(function* () {
+      const { history } = yield* open;
+      const isFirst =
+        !Object.hasOwn(history.seen, placeOf(settings)) &&
+        (history.lost || Object.keys(history.seen).length > 0);
+      if (!isFirst) return { known: history, isFirst };
+      const versions = bundles.map(({ origin, version }) => [origin, version] as const);
+      return { known: yield* see(settings, versions), isFirst };
+    });
 
   const choose = (
     settings: ExtensionSettings,
@@ -141,10 +145,10 @@ export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: 
       const same =
         choice.executorUrl === executorUrl && choice.credentialGeneration === credentialGeneration;
       const origins = { ...(same ? choice.origins : {}), [sessionSync.workspaceId]: after };
-      return {
-        ...history,
-        choice: { id: randomId(), executorUrl, credentialGeneration, origins },
-      };
+      // Only a site that was taken out must not go back with a review from before.
+      const isLess = before.some((origin) => !after.includes(origin));
+      const id = isLess ? randomId() : choice.id;
+      return { ...history, choice: { id, executorUrl, credentialGeneration, origins } };
     });
 
   /** Forgets the choice in a workspace. Without a history there is none. */

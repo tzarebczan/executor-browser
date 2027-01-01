@@ -43,6 +43,8 @@ import { FakeTank, fingerprintOf } from "./tank-fake.ts";
 
 const SECRETS = ["gh-cookie-secret-1", "local-token-secret-2", "session-secret-3"] as const;
 const SERVER = "https://tank.example";
+const SITES = ["https://github.com", "https://news.example"];
+const NO_STORE = "The server could not do that (503).";
 
 type Cookie = chrome.cookies.Cookie;
 const cookie = (patch: Partial<Cookie> & { name: string; domain: string }): Cookie =>
@@ -236,6 +238,7 @@ const historyOf = (browserId: string) => ({
 });
 const push = (sync: SessionSync["Service"], origins: readonly string[]) =>
   sync.pushSessions(binding(), { origins, choiceId: choiceId() });
+const list = (sync: SessionSync["Service"]) => sync.listSynced(binding());
 const apply = (sync: SessionSync["Service"]) => sync.applySessions(binding());
 
 const failure = (promise: Promise<unknown>): Promise<SessionSyncError> =>
@@ -871,10 +874,19 @@ describe("pull into Tank", () => {
     expect(receipt).toMatchObject({ origins: 1, interrupted: 1, failed: 0 });
     // What the user reads names the reason, and it is not the size of a site.
     expect(receiptNotice(receipt)).toBe(
-      "Not confirmed: 1 site. The list shows what arrived. Sync now sends the rest again.",
+      `Not confirmed: 1 site. ${NO_STORE} The list shows what arrived. Sync now sends the rest again.`,
     );
     expect(syncStatusLine(SESSION_SYNC_DEFAULTS, { default: receipt })).toBe(
       "Synced · 1 site · Stopped early, 1 site not confirmed · End-to-end encrypted",
+    );
+  });
+
+  test("a Tank that refuses each send is quoted, and not only called unclear", async () => {
+    const refusal = { code: "connect.origin_refused", message: "x", retryable: false };
+    world.putAnswer = () => Response.json(refusal, { status: 403 });
+    const receipt = await run((sync) => push(sync, SITES));
+    expect(receiptNotice(receipt)).toBe(
+      "Not confirmed: 2 sites. The first one: This Tank does not accept requests from the extension yet. The list shows what arrived. Sync now sends the rest again.",
     );
   });
 
@@ -1084,6 +1096,25 @@ describe("pull into Tank", () => {
       "choice_changed",
     );
     expect(world.requests).toEqual([]);
+  });
+
+  test("neither a list, a copied key nor an own send that failed refuses the review on screen", async () => {
+    delete world.store.sessionSyncKey;
+    delete world.store[SYNC_HISTORY_KEY];
+    const { choiceId: shown } = await run((sync) => sync.discoverSites(binding()));
+    await run(list);
+    await run((sync) => sync.getSyncKey());
+    const send = (origins: readonly string[]) =>
+      run((sync) => sync.pushSessions(binding(), { origins, choiceId: shown }));
+    world.onRequest = () =>
+      void (world.status = world.requests.at(-1)?.method === "PUT" ? 503 : 200);
+    expect(await send(SITES.slice(0, 1))).toMatchObject({ interrupted: 1 });
+    world.onRequest = null;
+    world.status = 200;
+    expect(await send(SITES)).toMatchObject({ origins: 2 });
+    // One that takes a site out is a change, and what was shown before it does not go back.
+    await send(SITES.slice(1));
+    expect((await failure(send(SITES))).code).toBe("choice_changed");
   });
 
   test("a review for another server or sign-in finds, sends and applies nothing", async () => {
@@ -1429,8 +1460,10 @@ describe("apply from Tank", () => {
     delete world.store[SYNC_HISTORY_KEY];
     const error = await failure(run((sync) => apply(sync)));
     expect(error).toMatchObject({ code: "history_lost" });
-    expect(error.message).toContain("Choose a site under Synced sessions");
+    expect(error.message).toContain("Press Bring back in the list.");
     expect(world.cookiesSet).toEqual([]);
+    // Said once: from then on the browser does know what it had.
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("stale");
     // What comes later is new, and the first list of another workspace is a baseline of its own.
     keep(await sealed(bundleFor("https://github.com")));
     expect(await run((sync) => apply(sync))).toMatchObject({ origins: 1 });
@@ -1438,6 +1471,16 @@ describe("apply from Tank", () => {
     keep(await sealed(bundleFor("https://github.com", { workspaceId: "work" })));
     expect((await failure(run((sync) => apply(sync)))).code).toBe("history_lost");
     expect(world.cookiesSet).toHaveLength(1);
+  });
+
+  test("a lost history is said before an excluded site, and not at all when nothing is there", async () => {
+    setPolicy({ excludedDomains: ["github.com"] });
+    keep(await sealed(bundleFor("https://github.com")));
+    delete world.store[SYNC_HISTORY_KEY];
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("history_lost");
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("excluded");
+    setPolicy({ workspaceId: "work" });
+    expect((await failure(run((sync) => apply(sync)))).code).toBe("stale");
   });
 
   test("a browser knows its own copy again, also when it never heard that it arrived", async () => {
@@ -1506,33 +1549,37 @@ describe("apply from Tank", () => {
     ];
     const short = await sealed(bundle);
     const before = world.store.settings as Record<string, unknown>;
+    const CHANGED = "Settings changed during the sync.";
     const changes: ReadonlyArray<readonly [() => void, string]> = [
-      [() => setPolicy({ enabled: false }), "paused"],
-      [() => setPolicy({ excludedDomains: ["github.com"] }), "changed"],
-      [() => setPolicy({ workspaceId: "work" }), "changed"],
-      [() => void (world.store.settings = { ...before, credentialGeneration: 5 }), "changed"],
-      [() => void (world.store.settings = { ...before, executorUrl: "https://b.test" }), "changed"],
+      [() => setPolicy({ enabled: false }), "Session sync is paused."],
+      [() => setPolicy({ excludedDomains: ["github.com"] }), CHANGED],
+      [() => setPolicy({ workspaceId: "work" }), CHANGED],
+      [() => void (world.store.settings = { ...before, credentialGeneration: 5 }), CHANGED],
+      [() => void (world.store.settings = { ...before, executorUrl: "https://b.test" }), CHANGED],
     ];
-    for (const [change, code] of changes) {
+    for (const [change, reason] of changes) {
       world.cookiesSet = [];
       keep(...copies);
       world.onCookieSet = change;
-      expect((await failure(run((sync) => apply(sync)))).code).toBe(code);
+      expect(await failure(run((sync) => apply(sync)))).toMatchObject({
+        code: "cut_off",
+        message: `${reason} Only a part came back. Press Bring back in the list.`,
+      });
       expect(world.cookiesSet.map(({ name }) => name)).toEqual(["user_session"]);
       world.store.settings = before;
 
       // Between the last cookie and the storage.
       world.cookiesSet = [];
       keep(short, copies[1]!);
-      expect((await failure(run((sync) => apply(sync)))).code).toBe(code);
+      expect((await failure(run((sync) => apply(sync)))).code).toBe("cut_off");
       expect(world.cookiesSet).toHaveLength(1);
       world.store.settings = before;
 
-      // Between the search for a tab and the write into it.
+      // Between the search for a tab and the write into it, the copy is not counted as taken yet.
       world.onCookieSet = null;
       keep(...copies);
       world.onTabs = change;
-      expect((await failure(run((sync) => apply(sync)))).code).toBe(code);
+      expect((await failure(run((sync) => apply(sync)))).code).toMatch(/^(paused|changed)$/);
       world.onTabs = null;
       world.store.settings = before;
     }
@@ -1634,8 +1681,19 @@ describe("apply from Tank", () => {
     const news = await sealed(bundleFor("https://news.example"));
     const unknown = { ...news, keyId: undefined, bundleVersion: undefined, digest: undefined };
     const bank = await sealed(bundleFor("https://www.chase.com"));
+    const newsCookie = { ...second, domain: "news.example" };
     world.refusedCookies.add("user_session");
     expect(await code(github)).toBe("cookie_failed");
+    // The copy is used up, so the one way out is named, also beside a site that came back.
+    keep(github);
+    const refused = "Chrome did not take the cookies.";
+    expect((await failure(run((sync) => apply(sync)))).message).toBe(
+      `${refused} Nothing was applied: 1 failed. Press Bring back in the list.`,
+    );
+    keep(github, await sealed({ ...bundleFor("https://news.example"), cookies: [newsCookie] }));
+    expect(receiptNotice(await run((sync) => apply(sync)))).toContain(
+      `1 site could not be restored. ${refused} Press Bring back in the list.`,
+    );
     world.refusedCookies.clear();
 
     const execute = chrome.scripting.executeScript;
@@ -1756,8 +1814,6 @@ describe("apply from Tank", () => {
 });
 
 describe("what Tank has", () => {
-  const SITES = ["https://github.com", "https://news.example"];
-  const list = (sync: SessionSync["Service"]) => sync.listSynced(binding());
   const clear = (sync: SessionSync["Service"]) => sync.clearSynced(binding());
   const chosen = async () => (await run((sync) => sync.chosenSites(storedSettings()))).origins;
   const written = () => world.requests.filter(({ method }) => method !== "GET");
@@ -1963,6 +2019,20 @@ describe("what Tank has", () => {
         before,
       );
     }
+  });
+
+  test("a removal or a clearing that fails at its first request says what is left out already", async () => {
+    await run((sync) => push(sync, SITES));
+    const { sites } = await run(list);
+    world.status = 503;
+    const removal = await failure(run((sync) => sync.removeSynced(binding(), sites[0]!)));
+    expect(removal.message).toBe(
+      `Not confirmed. ${NO_STORE} Sync now leaves this site out, and the list shows whether it is still in Tank.`,
+    );
+    expect((await failure(run(clear))).message).toBe(
+      `Not confirmed. ${NO_STORE} Sync now sends nothing until you choose sites again, and the list shows what is still in Tank.`,
+    );
+    expect(await chosen()).toEqual([]);
   });
 
   test("a switch of workspace while the list is read stops a removal", async () => {

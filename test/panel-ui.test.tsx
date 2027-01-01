@@ -130,7 +130,7 @@ function makeStatus(overrides?: Partial<ExtensionStatus>): ExtensionStatus {
   };
 }
 
-type Refusal = { readonly error: string; readonly code?: SyncErrorCode };
+type Refusal = { readonly error: string; readonly code?: SyncErrorCode | "no_answer" };
 
 const chosen = (origins: readonly string[]): SyncChoice => ({ origins, choiceId: "choice" });
 
@@ -224,11 +224,11 @@ function makeTestHarness(initial: ExtensionStatus) {
     },
   };
   const choiceId = () => current.chosenSites?.choiceId ?? "";
-  /** Each change of the choice has a new id. */
+  /** The choice has a new id once a site is taken out. */
   const choose = (origins: readonly string[]) => {
-    const before = current.chosenSites;
-    if (JSON.stringify(before?.origins ?? []) === JSON.stringify(origins)) return;
-    current = { ...current, chosenSites: { origins, choiceId: `${choiceId()}+` } };
+    const isLess = current.chosenSites?.origins.some((origin) => !origins.includes(origin));
+    const id = isLess ? `${choiceId()}+` : choiceId();
+    current = { ...current, chosenSites: { origins, choiceId: id } };
   };
   /** As the background does before Tank is asked. This one knows the choice of the workspace in use. */
   const forget = (workspaceId: string, gone: (origin: string) => boolean) => {
@@ -396,8 +396,8 @@ function makeTestHarness(initial: ExtensionStatus) {
                 const error = "The chosen sites changed meanwhile. Review them again.";
                 return { ok: false as const, error, code: "choice_changed" as const };
               }
-              if (control.pushError) return { ok: false as const, error: control.pushError };
               choose(origins);
+              if (control.pushError) return { ok: false as const, error: control.pushError };
               const receipt = {
                 ...emptyReceipt,
                 workspaceId,
@@ -1485,16 +1485,6 @@ describe("panel UI", () => {
     }
   });
 
-  test("a failure for another reason keeps the review", async () => {
-    const { control } = renderPanel(makeStatus());
-    control.pushError = "Tank could not be reached.";
-    await press("Choose sites to sync");
-    await press("Select signed-in (2)");
-    await press("Sync 2 sites");
-    await screen.findByText("Tank could not be reached.");
-    expect(screen.getByText("2 of 3 sites selected")).toBeTruthy();
-  });
-
   test("the live client passes on why the background refused", async () => {
     const scope = globalThis as unknown as { chrome?: unknown };
     const before = scope.chrome;
@@ -1985,7 +1975,7 @@ describe("panel UI", () => {
     await press("Refresh");
     await press("Bring back github.com…");
     await press("Bring back");
-    await screen.findByText(/^In part: github.com\./);
+    await screen.findByText(/^In part: github.com\. Some of it did not come back\./);
     control.backFailure = { error: "Another browser changed it meanwhile.", code: "conflict" };
     control.synced = [onTank({ version: 5, from: "Desktop" })];
     await press("Bring back github.com…");
@@ -2036,6 +2026,69 @@ describe("panel UI", () => {
     expect(after.map((call) => call._tag)).toEqual(
       expect.arrayContaining(["ListSynced", "GetStatus"]),
     );
+  });
+
+  test("a first send that fails closes the review, and the same sites go with one more press", async () => {
+    const { calls, control } = renderPanel(makeStatus({ chosenSites: chosen([]) }));
+    control.pushError = "Tank did not answer.";
+    await press("Choose sites to sync");
+    await press("Select signed-in (2)");
+    await press("Sync 2 sites");
+    await screen.findByText("Tank did not answer.");
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+    control.pushError = "";
+    await press("Sync now");
+    await screen.findByText(/^Synced · 2 sites/);
+    expect(calls.filter((call) => call._tag === "PushSessions")).toHaveLength(2);
+    expect(screen.queryByText(/changed meanwhile/)).toBeNull();
+  });
+
+  test.each(["cut_off", "cookie_failed", "storage_failed", "no_answer"] as const)(
+    "a copy that is counted as taken but did not come back (%s) is offered in the list, which opens",
+    async (code) => {
+      const { control } = renderPanel(makeStatus());
+      control.synced = [onTank()];
+      const error = "It stopped." + (code === "no_answer" ? "" : " Press Bring back in the list.");
+      control.applyFailure = control.backFailure = { error, code };
+      await press("Bring updates back");
+      await screen.findByText("It stopped. Press Bring back in the list.");
+      expect((await screen.findByText("github.com")).closest("details")?.open).toBe(true);
+      control.synced = [onTank({ version: 5, from: "Desktop" })];
+      await press("Bring back github.com…");
+      await press("Bring back");
+      await screen.findByText(/Desktop/);
+      await screen.findByText("It stopped. Press Bring back in the list.");
+    },
+  );
+
+  test("a Clear without an answer reads the list again, and leaves no review open", async () => {
+    const { control } = renderPanel(makeStatus({ chosenSites: chosen([GITHUB]) }));
+    control.synced = [onTank()];
+    control.clearAnswerLost = true;
+    await press("Change sites");
+    await press("Clear synced sessions");
+    await press("Clear");
+    await screen.findByText("Tank did not answer.");
+    await waitFor(() => expect(screen.queryByText("Laptop", { exact: false })).toBeNull());
+    expect(screen.queryByRole("group", { name: "Review sites" })).toBeNull();
+  });
+
+  test("a worker that Chrome ended is named in our own words", async () => {
+    const stub = globalThis as unknown as { chrome?: unknown };
+    const before = stub.chrome;
+    const sendMessage = () =>
+      Promise.reject(new Error("The message port closed before a response"));
+    stub.chrome = { runtime: { sendMessage } };
+    const asked = ExtensionClient.pipe(
+      Effect.flatMap((client) => client.call({ _tag: "GetStatus" })),
+      Effect.flip,
+      Effect.provide(ExtensionClientLive),
+    );
+    expect(await Effect.runPromise(asked)).toMatchObject({
+      message: "The extension stopped before it answered.",
+      code: "no_answer",
+    });
+    stub.chrome = before;
   });
 
   test("a review of a choice that changed elsewhere is not sent, and closes", async () => {

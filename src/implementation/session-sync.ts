@@ -3,6 +3,8 @@ import {
   SESSION_BUNDLE_SCHEMA,
   SYNC_KEY_STORAGE_KEY,
   SessionSyncError,
+  failureSentence,
+  type DoneBefore,
   type PortableCookie,
   type SessionBundle,
   type SyncBinding,
@@ -185,7 +187,7 @@ const APPLY_FAILURES: ReadonlyArray<readonly [SyncErrorCode, string]> = [
   ["storage_failed", "The site's storage could not be restored."],
   [
     "wrong_version",
-    "The synced sessions are not in the order that Tank shows. Sync them again from their browser.",
+    "The synced sessions are not in the order that Tank shows. Sync them again from their browser. Update the extension there first.",
   ],
   ["conflict", "Another browser changed this session in Tank meanwhile."],
   ["unconfirmed", "Tank gave no clear answer for the synced sessions."],
@@ -200,6 +202,13 @@ const SITE_REFUSALS = ["too_large", "conflict", "limit", "unopened"] as const;
 type SiteRefusal = (typeof SITE_REFUSALS)[number];
 const isSiteRefusal = (code: SyncErrorCode): code is SiteRefusal =>
   (SITE_REFUSALS as readonly SyncErrorCode[]).includes(code);
+
+const reasonOf = (code: SyncErrorCode): string =>
+  APPLY_FAILURES.find(([known]) => known === code)?.[1] ??
+  "The synced session could not be applied.";
+/** A copy is counted as taken just before Chrome is asked, also when Chrome then refuses all of it. */
+const doneAt = (code: SyncErrorCode): DoneBefore =>
+  code === "cookie_failed" || code === "storage_failed" ? "counted" : "nothing";
 
 const unopened = () =>
   syncError(
@@ -385,7 +394,8 @@ export const SessionSyncLive = Layer.effect(
         const settings = yield* activeFor(binding);
         const [tabs, cookies] = yield* Effect.all([openTabs, wantedCookies(settings)]);
         yield* assertUnchanged(settings);
-        const { choiceId } = yield* chosenSites(settings);
+        // Made here if there is none, so that nothing later gives this review another id.
+        const choiceId = choiceIdOf((yield* stored(history.open)).history);
         const signedIn = cookies.filter(
           (cookie) => looksSignedIn(cookie) && !coversPublicSuffix(cookie),
         );
@@ -505,8 +515,7 @@ export const SessionSyncLive = Layer.effect(
     const listed = (settings: ExtensionSettings, tank: TankSessionTransport) =>
       Effect.gen(function* () {
         const answer = yield* tank.list({ workspaceId: settings.sessionSync.workspaceId });
-        const known = yield* stored(history.baseline(settings, answer.bundles));
-        return { answer, known };
+        return { answer, ...(yield* stored(history.baseline(settings, answer.bundles))) };
       });
 
     /**
@@ -569,6 +578,7 @@ export const SessionSyncLive = Layer.effect(
         let empty = 0;
         /** A PUT went out, and it is not known whether Tank has it. */
         let unconfirmed = 0;
+        let reason: string | undefined;
 
         yield* assertUnchanged(settings);
         // Before anything is sent, so that "Sync now" sends again what did not arrive.
@@ -603,8 +613,8 @@ export const SessionSyncLive = Layer.effect(
               return;
             }
             // The user chose the session of this browser, so the one in Tank is not offered here
-            // later, also when this one never arrives.
-            if (old) yield* stored(history.see(settings, [[origin, old.version]]));
+            // later, also when this one never arrives. A new site is noted too: it began here.
+            yield* stored(history.see(settings, [[origin, expectedVersion]]));
             yield* assertUnchanged(settings);
             const sending = tank.put({
               envelope: envelopeOfSealed(sealed),
@@ -623,6 +633,7 @@ export const SessionSyncLive = Layer.effect(
               refused[answer.failure.code] += 1;
             } else {
               unconfirmed += 1;
+              reason ??= answer.failure.message;
               yield* stillAnswers(settings, tank);
             }
           });
@@ -645,6 +656,7 @@ export const SessionSyncLive = Layer.effect(
             ...(refused.unopened > 0 ? { unopened: refused.unopened } : {}),
             ...(conflicts > 0 ? { conflicts } : {}),
             ...(overLimit > 0 ? { overLimit } : {}),
+            ...(reason === undefined ? {} : { reason }),
             digest: yield* digestOfAll(sent),
             at: now,
           });
@@ -653,24 +665,25 @@ export const SessionSyncLive = Layer.effect(
         for (const origin of allowed) {
           yield* sendSite(origin).pipe(
             // Tank keeps what it already has, or may have, so the receipt and the user hear of it.
-            Effect.tapError(() =>
-              sent.length + unconfirmed > 0 ? receipt.pipe(Effect.ignore) : Effect.void,
-            ),
-            Effect.mapError((error) =>
-              sent.length > 0
-                ? syncError(
-                    error.code,
-                    `${error.message} Sent before that: ${sent.length} of ${allowed.length}.`,
-                  )
-                : error,
-            ),
+            Effect.tapError((error) => {
+              reason ??= error.message;
+              return sent.length + unconfirmed > 0 ? receipt.pipe(Effect.ignore) : Effect.void;
+            }),
+            Effect.mapError(({ code, message }) => {
+              const before = `Sent before that: ${sent.length} of ${allowed.length}.`;
+              const words = sent.length > 0 ? `${message} ${before}` : message;
+              return syncError(
+                code,
+                unconfirmed > 0 ? failureSentence(words, "unconfirmed", unconfirmed) : words,
+              );
+            }),
           );
         }
         if (sent.length + unconfirmed > 0) return yield* receipt;
         if (refused.conflict > 0) {
           return yield* syncError(
             "conflict",
-            "Another browser synced these sites meanwhile. Nothing was replaced. Sync again to send yours.",
+            "Another browser synced these sites meanwhile. Nothing was replaced. Sync now sends yours.",
           );
         }
         if (refused.limit > 0) {
@@ -751,19 +764,28 @@ export const SessionSyncLive = Layer.effect(
         const tab = tabs.find((one) => one.id != null && originOfTab(one) === bundle.origin);
         if (cookies.length === 0 && !tab) return "deferred" as const;
 
+        // What the user changed until here leaves the copy as new as it was.
+        yield* assertUnchanged(settings);
         // Saved first: a copy that came back in part, or was cut off, comes again only by hand.
         yield* stored(history.see(settings, [[bundle.origin, version]]));
-        // The user may withdraw at any time, so every cookie, and the storage as a whole, asks again.
-        const restored = yield* Effect.forEach(cookies, (cookie) =>
-          assertUnchanged(settings).pipe(
-            Effect.andThen(restoreCookie(cookie)),
-            Effect.tap((done) => (done ? Effect.sync(onChange) : Effect.void)),
-          ),
-        );
-        const done = restored.filter(Boolean).length;
+        let done = 0;
         let page = false;
+        // The user may withdraw at any time, so every cookie, and the storage as a whole, asks again.
+        const asked = assertUnchanged(settings).pipe(
+          Effect.mapError(({ code, message }) => {
+            // "Try again" would find nothing newer.
+            const reason = code === "changed" ? "Settings changed during the sync." : message;
+            return syncError("cut_off", failureSentence(reason, done > 0 ? "part" : "counted"));
+          }),
+        );
+        for (const cookie of cookies) {
+          yield* asked;
+          if (!(yield* restoreCookie(cookie))) continue;
+          done += 1;
+          onChange();
+        }
         if (tab) {
-          yield* assertUnchanged(settings);
+          yield* asked;
           page = yield* restoreStorage(tab, bundle);
           if (page) onChange();
         }
@@ -796,8 +818,10 @@ export const SessionSyncLive = Layer.effect(
           refused.add(code);
           count.skipped += 1;
         };
-        const fail = (code: SyncErrorCode) => {
-          refused.add(code);
+        /** The first one is what the user hears of. */
+        let first: readonly [SyncErrorCode, string] | undefined;
+        const fail = (code: SyncErrorCode, reason = reasonOf(code)) => {
+          first ??= [code, reason];
           count.failed += 1;
         };
 
@@ -817,7 +841,7 @@ export const SessionSyncLive = Layer.effect(
             if (Result.isFailure(got)) {
               if (got.failure.code === "not_found") return skip("not_found");
               yield* stillAnswers(settings, tank);
-              return fail("unconfirmed");
+              return fail("unconfirmed", got.failure.message);
             }
             const { envelope, version, ...found } = got.success.bundle;
             // Another browser may have been faster. By hand, the user said yes to another copy.
@@ -863,6 +887,7 @@ export const SessionSyncLive = Layer.effect(
             origins,
             ...others,
             ...(interrupted > 0 ? { interrupted } : {}),
+            ...(first ? { reason: failureSentence(first[1], doneAt(first[0])) } : {}),
             digest: yield* digestOfAll(digests),
             at: yield* Clock.currentTimeMillis,
           });
@@ -880,23 +905,18 @@ export const SessionSyncLive = Layer.effect(
         if (digests.length > 0) return yield* receipt;
         // A bundle that can never be restored does not make the others less up to date.
         if (refused.has("stale")) refused.delete("nothing_to_restore");
-        const failure = APPLY_FAILURES.find(([code]) => refused.has(code));
-        if (!failure) {
-          return yield* known.lost
-            ? syncError(
-                "history_lost",
-                "Nothing newer was found. This browser no longer knows what it had before. Choose a site under Synced sessions to bring it back.",
-              )
-            : syncError("stale", "There is nothing newer to apply.");
-        }
+        const failure = first ?? APPLY_FAILURES.find(([code]) => refused.has(code));
+        if (!failure) return yield* syncError("stale", "There is nothing newer to apply.");
         const [code, reason] = failure;
-        if (byHand) return yield* syncError(code, `${reason} Nothing was applied.`);
+        const say = (words: string) =>
+          syncError(code, failureSentence(`${reason} ${words}`, doneAt(code)));
+        if (byHand) return yield* say("Nothing was applied.");
         const tally = [
           [count.failed, "failed"],
           [count.deferred, "waiting for an open tab"],
           [count.skipped, "skipped"],
         ].flatMap(([many, what]) => (many ? [`${many} ${what}`] : []));
-        return yield* syncError(code, `${reason} Nothing was applied: ${tally.join(", ")}.`);
+        return yield* say(`Nothing was applied: ${tally.join(", ")}.`);
       });
 
     /** Tank for putting something back into Chrome. */
@@ -910,7 +930,16 @@ export const SessionSyncLive = Layer.effect(
     const applySessions = (binding: SyncBinding) =>
       Effect.gen(function* () {
         const { settings, tank } = yield* forApply(binding);
-        const { answer, known } = yield* listed(settings, tank);
+        const { answer, known, isFirst } = yield* listed(settings, tank);
+        if (isFirst && answer.bundles.length > 0) {
+          return yield* syncError(
+            "history_lost",
+            failureSentence(
+              "Nothing came back: this browser can't tell yet which of these sessions are newer than its own.",
+              "counted",
+            ),
+          );
+        }
         return yield* applyCopies(settings, tank, answer.bundles, known, false);
       });
 
@@ -967,6 +996,20 @@ export const SessionSyncLive = Layer.effect(
         yield* stored(
           history.choose(settings, (origins) => origins.filter((chosen) => chosen !== origin)),
         );
+        return yield* removeFromTank(binding, tank, workspaceId, { id, version, origin }).pipe(
+          Effect.mapError(({ code, message }) =>
+            syncError(code, failureSentence(message, "left_out")),
+          ),
+        );
+      });
+
+    const removeFromTank = (
+      binding: SyncBinding,
+      tank: TankSessionTransport,
+      workspaceId: string,
+      { id, version, origin }: SyncedCopy,
+    ) =>
+      Effect.gen(function* () {
         // An id says nothing about its workspace, and only this one may be touched.
         const look = tank
           .list({ workspaceId })
@@ -981,14 +1024,11 @@ export const SessionSyncLive = Layer.effect(
         // a copy that came after the list.
         const answer = yield* tank.remove(id, version).pipe(Effect.result);
         if (Result.isFailure(answer)) {
-          const { code, message } = answer.failure;
+          const { code } = answer.failure;
           // That copy is gone, and another browser may have stored the site anew.
           if (code === "not_found") return (yield* look) ? "replaced" : "absent";
           if (code === "conflict") return "replaced" as const;
-          return yield* syncError(
-            code,
-            `Not confirmed. ${message} Sync now leaves this site out, and the list shows whether it is still in Tank.`,
-          );
+          return yield* answer.failure;
         }
         yield* settingsStore
           .pushActivity({ kind: "sync", message: "Removed 1 synced site from Tank" })
@@ -1002,7 +1042,13 @@ export const SessionSyncLive = Layer.effect(
         const { workspaceId } = settings.sessionSync;
         const tank = yield* tankOf(settings);
         yield* stored(history.choose(settings, () => []));
-        const { deletedCount } = yield* tank.clear({ workspaceId });
+        const { deletedCount } = yield* tank
+          .clear({ workspaceId })
+          .pipe(
+            Effect.mapError(({ code, message }) =>
+              syncError(code, failureSentence(message, "all_left_out")),
+            ),
+          );
         // The versions stay: an old bundle played back later must still be passed over.
         yield* removeSyncReceipt(workspaceId).pipe(
           Effect.provideService(ChromeStorage, storage),

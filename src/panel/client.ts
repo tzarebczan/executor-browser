@@ -34,7 +34,7 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
           | { ok?: false; error?: string; code?: string }
           | undefined;
         if (response === undefined) {
-          throw new Error("Extension service worker did not respond");
+          throw new Error("no answer");
         }
         if (
           request._tag !== "StartDeviceSignIn" &&
@@ -58,7 +58,9 @@ export const ExtensionClientLive = Layer.succeed(ExtensionClient, {
         error instanceof ExtensionRpcError
           ? error
           : new ExtensionRpcError({
-              message: error instanceof Error ? error.message : String(error),
+              // Chrome ended the worker, or could not reach it. Its own words are technical.
+              message: "The extension stopped before it answered.",
+              code: "no_answer",
             }),
     }),
   requestCookieAccess: () =>

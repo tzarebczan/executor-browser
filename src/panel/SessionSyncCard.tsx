@@ -6,6 +6,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import {
   SENSITIVE_DOMAINS,
   SESSION_SYNC_DEFAULTS,
+  failureSentence,
   type DomainChange,
   type SessionSyncPatch,
   type SessionSyncPolicy,
@@ -88,16 +89,28 @@ export function syncStatusLine(
   return `${verb} · ${plural(receipt.origins)}${partly}${early} · End-to-end encrypted`;
 }
 
+const IN_PART = "Some of it did not come back. Open tabs and database names never do.";
+
+/** What these leave behind is taken again only with "Bring back", so the list is shown. */
+const NEEDS_THE_LIST: ReadonlySet<unknown> = new Set([
+  "history_lost",
+  "conflict",
+  "cut_off",
+  "cookie_failed",
+  "storage_failed",
+  "no_answer",
+]);
+
 export function receiptNotice(receipt: SyncReceipt): string {
   const { direction, origins, partial, deferred, skipped, failed } = receipt;
+  const { reason = "Tank gave no clear answer." } = receipt;
   const { tooLarge = 0, interrupted = 0, unopened = 0, conflicts = 0, overLimit = 0 } = receipt;
   const parts =
     direction === "push"
       ? [
           skipped > 0 && `${plural(skipped)} left out: excluded, or with nothing to sync.`,
           tooLarge > 0 && `${plural(tooLarge)} left out: too much data.`,
-          interrupted > 0 &&
-            `Not confirmed: ${plural(interrupted)}. The list shows what arrived. Sync now sends the rest again.`,
+          interrupted > 0 && failureSentence(reason, "unconfirmed", interrupted),
           unopened > 0 &&
             `${plural(unopened)} not replaced: what Tank has does not open with your sync key.`,
           // Only in a receipt of an earlier version, which did not keep the reasons apart.
@@ -109,9 +122,10 @@ export function receiptNotice(receipt: SyncReceipt): string {
       : [
           `Brought ${plural(origins)} back into Chrome.`,
           partial > 0 &&
-            `In part: ${plural(partial)}. Open tabs and database names can't be put back. For anything else, press Bring back in the list.`,
+            `In part: ${plural(partial)}. ${IN_PART} For anything else, press Bring back in the list.`,
           deferred > 0 && `${plural(deferred)} must be open in a tab first.`,
-          failed > 0 && `${plural(failed)} could not be restored.`,
+          failed > 0 &&
+            `${plural(failed)} could not be restored. ${failed > 1 ? "The first one: " : ""}${reason}`,
           interrupted > 0 && `${plural(interrupted)} not reached: it stopped early.`,
         ];
   return parts.filter(Boolean).join(" ");
@@ -689,13 +703,11 @@ export function SessionSyncCard({
     run("clear", async () => {
       const exit = await clearSynced(binding);
       setConfirmClear(null);
-      if (Exit.isFailure(exit)) {
-        // The choice was forgotten before Tank was asked.
-        await statusRead();
-        return { text: failureText(exit), bad: true };
-      }
       // What was picked before must not go straight back with one more press.
       closeDrawer();
+      if (Exit.isFailure(exit)) {
+        return { text: failureText(exit), bad: true, ...(await showWhatIsThere()) };
+      }
       const { problem } = await readAfterRemoval(() => true);
       return { text: `Removed ${plural(exit.value)} from Tank.`, bad: false, problem };
     });
@@ -731,13 +743,15 @@ export function SessionSyncCard({
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await push({ ...binding, ...sending });
-      if (Exit.isFailure(exit)) {
-        const failure = syncFailure(exit);
-        // A review of an old choice can only be refused again.
-        if (codeOf(exit) === "choice_changed") closeDrawer();
-        return { ...failure, ...(await showWhatIsThere()) };
-      }
+      // The choice is saved before anything is sent, so a review is over, however it went.
       closeDrawer();
+      if (Exit.isFailure(exit)) {
+        const text =
+          codeOf(exit) === "no_answer"
+            ? failureSentence(failureText(exit), "unconfirmed", sending.origins.length)
+            : failureText(exit);
+        return { text, bad: true, ...(await showWhatIsThere()) };
+      }
       const text = receiptNotice(exit.value);
       if (hasProblem(exit.value)) return { text, bad: true, ...(await showWhatIsThere()) };
       // A list that is open would otherwise show how things were, and "Sync now" send the old choice.
@@ -745,19 +759,22 @@ export function SessionSyncCard({
       return text ? { text, bad: false } : null;
     });
 
+  const applyFailure = async (exit: Exit.Exit<unknown, unknown>): Promise<Notice> => {
+    const failure = syncFailure(exit);
+    const code = codeOf(exit);
+    // Nobody knows how far it came, so it may be counted as taken.
+    const text = code === "no_answer" ? failureSentence(failure.text, "counted") : failure.text;
+    return { ...failure, text, ...(NEEDS_THE_LIST.has(code) ? await showWhatIsThere() : {}) };
+  };
+
   const handleApply = () =>
     run("apply", async () => {
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await apply(binding);
-      if (Exit.isSuccess(exit)) {
-        return { text: receiptNotice(exit.value), bad: hasProblem(exit.value) };
-      }
-      const failure = syncFailure(exit);
-      // The words send the user to the list.
-      return codeOf(exit) === "history_lost"
-        ? { ...failure, ...(await showWhatIsThere()) }
-        : failure;
+      if (Exit.isFailure(exit)) return applyFailure(exit);
+      const said = { text: receiptNotice(exit.value), bad: hasProblem(exit.value) };
+      return said.bad ? { ...said, ...(await showWhatIsThere()) } : said;
     });
 
   const handleBringBack = (site: SyncedSite) =>
@@ -767,14 +784,11 @@ export function SessionSyncCard({
       const { id, version, origin } = site;
       const exit = await bringBack({ ...binding, id, version, origin });
       setAsking(null);
-      if (Exit.isFailure(exit)) {
-        const failure = syncFailure(exit);
-        return codeOf(exit) === "conflict" ? { ...failure, ...(await showWhatIsThere()) } : failure;
-      }
+      if (Exit.isFailure(exit)) return applyFailure(exit);
       const { partial } = exit.value;
       return partial > 0
         ? {
-            text: `In part: ${site.host}. Open tabs and database names can't be put back.`,
+            text: `In part: ${site.host}. ${IN_PART}`,
             bad: hasProblem(exit.value),
           }
         : { text: `Brought ${site.host} back into Chrome.`, bad: false };
