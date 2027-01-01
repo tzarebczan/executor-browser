@@ -6,6 +6,7 @@ import type { ExtensionStatus, RuntimeRequest, RuntimeResponses } from "../contr
 import {
   SESSION_SYNC_DEFAULTS,
   type SyncBinding,
+  type SyncChoice,
   type SyncReceipt,
   type SyncSite,
   type SyncedSite,
@@ -345,6 +346,7 @@ const site = (host: string, signedIn: boolean, open: boolean): SyncSite => ({
   signedIn,
   open,
 });
+const PREVIEW_CHOICE = "preview";
 const PREVIEW_SITES = [
   site("github.com", true, true),
   site("linear.app", true, false),
@@ -384,9 +386,14 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
       ? refuse("This server does not support session sync yet.")
       : null);
 
+  const choiceOf = (sites: readonly SyncedSite[]): SyncChoice => ({
+    origins: sites.map(({ origin }) => origin),
+    choiceId: PREVIEW_CHOICE,
+  });
+
   const setOnTank = (workspaceId: string, sites: readonly SyncedSite[]) => {
     onTank.set(workspaceId, sites);
-    state = { ...state, chosenSites: sites.map(({ origin }) => origin) };
+    state = { ...state, chosenSites: choiceOf(sites) };
     notify();
   };
 
@@ -531,9 +538,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               state = {
                 ...state,
                 settings: { ...state.settings, sessionSync },
-                chosenSites: (onTank.get(sessionSync.workspaceId) ?? []).map(
-                  ({ origin }) => origin,
-                ),
+                chosenSites: choiceOf(onTank.get(sessionSync.workspaceId) ?? []),
               };
               notify();
               return { ok: true as const };
@@ -544,6 +549,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 settingsRefusal(binding) ?? {
                   ok: true as const,
                   ...syncBinding(state.settings),
+                  choiceId: PREVIEW_CHOICE,
                   sites:
                     preset === "sync-empty"
                       ? []
@@ -551,7 +557,7 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
                 }
               );
             },
-            PushSessions: ({ origins, ...binding }) => {
+            PushSessions: ({ origins, choiceId: _choice, ...binding }) => {
               const refusal = syncRefusal(binding);
               if (refusal) return refusal;
               const { sessionSync } = state.settings;
@@ -604,13 +610,31 @@ export function createDevPreviewLayer(initial: DevPreset = "connected") {
               const { workspaceId } = state.settings.sessionSync;
               if (upToDate.has(workspaceId)) return refuse("There is nothing newer to apply.");
               const partial = preset === "sync-partial" ? 1 : 0;
-              // What came back only in part is offered again.
-              if (partial === 0) upToDate.add(workspaceId);
+              upToDate.add(workspaceId);
               return keepReceipt({
                 direction: "apply",
                 workspaceId,
                 origins: 2 - partial,
                 partial,
+                deferred: 0,
+                skipped: 0,
+                failed: 0,
+                digest: `sha256:${"0".repeat(64)}`,
+                at: Date.now(),
+              });
+            },
+            BringBack: ({ id, version, workspaceId, ...rest }) => {
+              const refusal = syncRefusal({ ...rest, workspaceId });
+              if (refusal) return refusal;
+              const copy = onTank.get(workspaceId)?.find((item) => item.id === id);
+              if (copy?.version !== version) {
+                return refuse("Another browser changed this session in Tank meanwhile.");
+              }
+              return keepReceipt({
+                direction: "apply",
+                workspaceId,
+                origins: 1,
+                partial: 0,
                 deferred: 0,
                 skipped: 0,
                 failed: 0,

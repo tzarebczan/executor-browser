@@ -546,7 +546,7 @@ export function PanelApp({
           settings={settings}
           receipts={status?.receiptsByWorkspace}
           // A status that could not be read says nothing of what is chosen now.
-          chosen={AsyncResult.isSuccess(statusResult) ? status?.chosenSites : undefined}
+          choice={AsyncResult.isSuccess(statusResult) ? status?.chosenSites : undefined}
           activeUrl={status?.activeTab?.url}
         />
       )}

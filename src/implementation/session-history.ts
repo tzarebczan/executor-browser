@@ -1,0 +1,161 @@
+import { Effect, Option, Schema } from "effect";
+import type { ChromeApiError } from "../contracts/errors.ts";
+import type { ChromeStorage } from "../contracts/services.ts";
+import { SYNC_HISTORY_KEY, SYNC_KEY_STORAGE_KEY } from "../contracts/session-sync.ts";
+import type { ExtensionSettings } from "../contracts/settings.ts";
+import type { TankSessionSummary } from "../contracts/tank-browser-sessions.ts";
+import { createSyncKey, regularSyncKey } from "./session-seal.ts";
+
+/** What earlier versions kept in place of the history. */
+const EARLIER_KEYS = ["sessionSyncLedger", "sessionSyncChoices"] as const;
+
+/**
+ * All that this browser remembers of its syncs. It is one item, so it is there as a whole or not at
+ * all, and it is made together with the sync key: with a key and without a history, it was lost.
+ */
+const SyncHistory = Schema.Struct({
+  /** Random. It is sealed into each copy, so that a browser knows its own again. */
+  browserId: Schema.String,
+  /** A history before this one was lost. The first list of each workspace is then its baseline. */
+  lost: Schema.Boolean,
+  /**
+   * For each server and workspace, the highest version of each site that this browser took, replaced
+   * or was told to pass over. The versions are Tank's own, and Tank uses none of them twice.
+   */
+  seen: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Number)),
+  /** The sites that "Sync now" sends, for one server and sign-in. Each change gives it a new id. */
+  choice: Schema.Struct({
+    id: Schema.String,
+    executorUrl: Schema.String,
+    credentialGeneration: Schema.Number,
+    origins: Schema.Record(Schema.String, Schema.Array(Schema.String)),
+  }),
+});
+export type SyncHistory = typeof SyncHistory.Type;
+const decodeHistory = Schema.decodeUnknownOption(SyncHistory);
+
+type Seen = Readonly<Record<string, number>>;
+
+const placeOf = ({ executorUrl, sessionSync }: ExtensionSettings) =>
+  JSON.stringify([executorUrl, sessionSync.workspaceId]);
+
+const own = <T>(record: Readonly<Record<string, T>>, key: string): T | undefined =>
+  Object.hasOwn(record, key) ? record[key] : undefined;
+
+export const seenIn = (history: SyncHistory, settings: ExtensionSettings): Seen =>
+  own(history.seen, placeOf(settings)) ?? {};
+
+export const seenVersion = (seen: Seen, origin: string): number => own(seen, origin) ?? 0;
+
+export const chosenIn = (
+  history: SyncHistory | null,
+  { executorUrl, credentialGeneration, sessionSync }: ExtensionSettings,
+): readonly string[] =>
+  history?.choice.executorUrl === executorUrl &&
+  history.choice.credentialGeneration === credentialGeneration
+    ? (own(history.choice.origins, sessionSync.workspaceId) ?? [])
+    : [];
+
+export const choiceIdOf = (history: SyncHistory | null): string => history?.choice.id ?? "";
+
+/** Each of these reads what is stored and writes it whole, so only one may run at a time. */
+export const makeSessionHistory = (storage: ChromeStorage["Service"], randomId: () => string) => {
+  const readAll = storage.get([SYNC_KEY_STORAGE_KEY, SYNC_HISTORY_KEY]).pipe(
+    Effect.map((all) => {
+      const saved = all[SYNC_KEY_STORAGE_KEY];
+      return {
+        // An earlier version also took other spellings. Such a key still opens what it sealed.
+        syncKey: typeof saved === "string" ? regularSyncKey(saved) : null,
+        history: Option.getOrNull(decodeHistory(all[SYNC_HISTORY_KEY])),
+      };
+    }),
+  );
+
+  /** The sync key and the history. What is missing is made. */
+  const open = Effect.gen(function* () {
+    const stored = yield* readAll;
+    if (stored.syncKey !== null && stored.history) {
+      return { syncKey: stored.syncKey, history: stored.history };
+    }
+    const syncKey = stored.syncKey ?? createSyncKey();
+    const history: SyncHistory = stored.history ?? {
+      browserId: randomId(),
+      lost: stored.syncKey !== null,
+      seen: {},
+      choice: { id: randomId(), executorUrl: "", credentialGeneration: 0, origins: {} },
+    };
+    yield* storage.set({
+      ...(stored.syncKey === null ? { [SYNC_KEY_STORAGE_KEY]: syncKey } : {}),
+      [SYNC_HISTORY_KEY]: history,
+    });
+    yield* storage.remove(EARLIER_KEYS).pipe(Effect.ignore);
+    return { syncKey, history };
+  });
+
+  const read = readAll.pipe(Effect.map(({ history }) => history));
+
+  const change = (next: (history: SyncHistory) => SyncHistory) =>
+    Effect.gen(function* () {
+      const { history } = yield* open;
+      const changed = next(history);
+      if (changed !== history) yield* storage.set({ [SYNC_HISTORY_KEY]: changed });
+      return changed;
+    });
+
+  /** Remembers versions, and never a lower one than before. */
+  const see = (settings: ExtensionSettings, versions: ReadonlyArray<readonly [string, number]>) =>
+    change((history) => {
+      const seen = seenIn(history, settings);
+      const now = versions.map(
+        ([origin, version]) => [origin, Math.max(version, seenVersion(seen, origin))] as const,
+      );
+      return {
+        ...history,
+        seen: { ...history.seen, [placeOf(settings)]: { ...seen, ...Object.fromEntries(now) } },
+      };
+    });
+
+  /** After a loss, all that the first list has counts as seen. Nothing of it is known any more. */
+  const baseline = (settings: ExtensionSettings, bundles: readonly TankSessionSummary[]) =>
+    open.pipe(
+      Effect.flatMap(({ history }) =>
+        history.lost && !Object.hasOwn(history.seen, placeOf(settings))
+          ? see(
+              settings,
+              bundles.map(({ origin, version }) => [origin, version] as const),
+            )
+          : Effect.succeed(history),
+      ),
+    );
+
+  const choose = (
+    settings: ExtensionSettings,
+    next: (origins: readonly string[]) => readonly string[],
+  ): Effect.Effect<SyncHistory, ChromeApiError> =>
+    change((history) => {
+      const { executorUrl, credentialGeneration, sessionSync } = settings;
+      const { choice } = history;
+      const before = chosenIn(history, settings);
+      const after = next(before);
+      if (JSON.stringify(after) === JSON.stringify(before)) return history;
+      const same =
+        choice.executorUrl === executorUrl && choice.credentialGeneration === credentialGeneration;
+      const origins = { ...(same ? choice.origins : {}), [sessionSync.workspaceId]: after };
+      return {
+        ...history,
+        choice: { id: randomId(), executorUrl, credentialGeneration, origins },
+      };
+    });
+
+  /** Forgets the choice in a workspace. Without a history there is none. */
+  const forgetChoice = (workspaceId: string) =>
+    Effect.gen(function* () {
+      const history = yield* read;
+      if (!history || !Object.hasOwn(history.choice.origins, workspaceId)) return;
+      const { [workspaceId]: _gone, ...origins } = history.choice.origins;
+      const choice = { ...history.choice, id: randomId(), origins };
+      yield* storage.set({ [SYNC_HISTORY_KEY]: { ...history, choice } });
+    });
+
+  return { open, read, see, baseline, choose, forgetChoice } as const;
+};

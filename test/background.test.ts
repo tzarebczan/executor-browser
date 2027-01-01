@@ -193,17 +193,24 @@ describe("changes from two windows at once", () => {
 describe("forgetting a workspace", () => {
   const SITES = ["https://github.com"];
   const choices = () =>
-    (world.store.sessionSyncChoices as { origins: Record<string, unknown> }).origins;
+    (world.store.sessionSyncHistory as { choice: { origins: Record<string, unknown> } }).choice
+      .origins;
   const patch = (change: object) =>
     ask<{ ok: boolean; error?: string }>({ _tag: "PatchSessionSync", patch: change });
   const has = async (id: string) =>
     (await status()).settings.sessionSync.workspaces.some((workspace) => workspace.id === id);
 
   test("takes its chosen sites along only once the change is saved", async () => {
-    world.store.sessionSyncChoices = {
-      executorUrl: TANK,
-      credentialGeneration: 0,
-      origins: { work: SITES, personal: SITES },
+    world.store.sessionSyncHistory = {
+      browserId: "b",
+      lost: false,
+      seen: {},
+      choice: {
+        id: "1",
+        executorUrl: TANK,
+        credentialGeneration: 0,
+        origins: { work: SITES, personal: SITES },
+      },
     };
     const refused = await patch({ removeWorkspace: "work", addWorkspace: "not an id" });
     expect(refused).toEqual({ ok: false, error: "That is not a workspace ID." });
@@ -223,7 +230,7 @@ describe("forgetting a workspace", () => {
     // The workspace is gone, so this is no failure, but the user hears what stayed behind.
     const warning =
       "The workspace is forgotten, but some local sync data for it could not be removed.";
-    world.failingKey = "sessionSyncChoices";
+    world.failingKey = "sessionSyncHistory";
     expect(await patch({ removeWorkspace: "personal" })).toEqual({ ok: true, warning });
     expect(await has("personal")).toBe(false);
 

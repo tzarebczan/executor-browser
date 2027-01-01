@@ -2,11 +2,10 @@ import { Schema } from "effect";
 
 export const SESSION_BUNDLE_SCHEMA = "tank/session-bundle/v1";
 export const SYNC_KEY_STORAGE_KEY = "sessionSyncKey";
-export const SYNC_LEDGER_KEY = "sessionSyncLedger";
+/** What this browser remembers of its syncs, with the sites that "Sync now" sends again. */
+export const SYNC_HISTORY_KEY = "sessionSyncHistory";
 /** One receipt per workspace. */
 export const SYNC_RECEIPTS_KEY = "sessionSyncReceipts";
-/** The sites that "Sync now" sends again, for each workspace. */
-export const SYNC_CHOICES_KEY = "sessionSyncChoices";
 
 export const SyncWhat = Schema.Struct({
   cookiesAndAuth: Schema.Boolean,
@@ -160,6 +159,8 @@ export const SessionBundle = Schema.Struct({
   workspaceId: Schema.String,
   origin: Schema.String,
   capturedAt: Schema.Number,
+  /** The random id of the browser that sealed it. Desk gives none. */
+  browserId: Schema.optionalKey(Schema.String),
   cookies: Schema.Array(PortableCookie),
   localStorage: StringRecord,
   sessionStorage: StringRecord,
@@ -181,7 +182,10 @@ export const SealedSessionBundle = Schema.Struct({
   schema: Schema.Literal(SESSION_BUNDLE_SCHEMA),
   workspaceId: shortText(64),
   origin: shortText(2_048),
-  /** Grows with every new state of this origin, so an old one can't be played back. */
+  /**
+   * The version in Tank that it replaces, plus one, so it is the version that Tank gives it. Only the
+   * first copy of a site is sealed as 1 and may get another one.
+   */
   bundleVersion: Schema.Number,
   keyId: shortText(128),
   salt: shortText(128),
@@ -197,7 +201,7 @@ export const SyncReceipt = Schema.Struct({
   workspaceId: Schema.String,
   /** Sites that Tank took into the shared workspace, or that were restored in full. */
   origins: Schema.Number,
-  /** Restored in part, or with data that Chrome can't take back. They are offered again. */
+  /** Restored in part, or with data that Chrome can't take back. Only "Bring back" tries again. */
   partial: Schema.Number,
   /** Waiting for a tab of the site. They are offered again. */
   deferred: Schema.Number,
@@ -207,7 +211,7 @@ export const SyncReceipt = Schema.Struct({
   failed: Schema.Number,
   /** Not sent, because the site holds more than Tank takes. */
   tooLarge: Schema.optionalKey(Schema.Number),
-  /** Not known to be sent or restored, because the sync ended early. */
+  /** Not known to be sent, because no clear answer came, or not reached, because the sync ended. */
   interrupted: Schema.optionalKey(Schema.Number),
   /** Not sent, because what Tank has for the site does not open with the sync key used here. */
   unopened: Schema.optionalKey(Schema.Number),
@@ -233,8 +237,18 @@ export const SyncSite = Schema.Struct({
 });
 export type SyncSite = typeof SyncSite.Type;
 
+/**
+ * The sites to send. `choiceId` names the choice that was on screen: a site that was taken out
+ * meanwhile must not go back to Tank.
+ */
+export const SyncChoice = Schema.Struct({
+  origins: Schema.Array(Schema.String),
+  choiceId: Schema.String,
+});
+export type SyncChoice = typeof SyncChoice.Type;
+
 /** The sites found, and the policy they were found under. */
-export interface SyncDiscovery extends SyncBinding {
+export interface SyncDiscovery extends SyncBinding, Pick<SyncChoice, "choiceId"> {
   readonly sites: readonly SyncSite[];
 }
 
@@ -259,6 +273,9 @@ export interface SyncedSites extends SyncBinding {
   readonly otherWorkspaces: ReadonlyArray<{ readonly id: string; readonly count: number }>;
 }
 
+/** What a button in the list is about: this copy, and no other one of the site. */
+export type SyncedCopy = Pick<SyncedSite, "id" | "version" | "origin">;
+
 /** "replaced": the site was synced again meanwhile, so a copy that the user has not seen is in Tank. */
 export type RemovalOutcome = "removed" | "absent" | "replaced";
 
@@ -281,7 +298,13 @@ export const SyncErrorCode = Schema.Literals([
   "wrong_workspace",
   "tampered",
   "stale",
+  /** This browser lost its history, so it can't tell what is newer. */
+  "history_lost",
+  /** The version sealed in a copy is not the one that Tank shows it under. */
+  "wrong_version",
+  "unconfirmed",
   "changed",
+  "choice_changed",
   "invalid",
   "invalid_bundle",
   "invalid_response",

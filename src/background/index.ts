@@ -1410,13 +1410,21 @@ const handleRequest = (request: RuntimeRequest) =>
             }),
           ),
         ),
-      PushSessions: ({ _tag, origins, ...binding }) =>
+      PushSessions: ({ _tag, origins, choiceId, ...binding }) =>
         answerSync((sync) =>
-          sync.pushSessions(binding, origins).pipe(Effect.map((receipt) => ({ receipt }))),
+          sync
+            .pushSessions(binding, { origins, choiceId })
+            .pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       ApplySessions: ({ _tag, ...binding }) =>
         answerSync((sync) =>
           sync.applySessions(binding).pipe(Effect.map((receipt) => ({ receipt }))),
+        ),
+      BringBack: ({ _tag, id, version, origin, ...binding }) =>
+        answerSync((sync) =>
+          sync
+            .bringBack(binding, { id, version, origin })
+            .pipe(Effect.map((receipt) => ({ receipt }))),
         ),
       ListSynced: ({ _tag, ...binding }) => answerSync((sync) => sync.listSynced(binding)),
       RemoveSynced: ({ _tag, id, version, origin, ...binding }) =>

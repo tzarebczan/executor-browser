@@ -13,6 +13,7 @@ import {
   type SyncReceipts,
   type SyncSite,
   type SyncBinding,
+  type SyncChoice,
   type SyncedSite,
   type SyncedSites,
   type SyncWhat,
@@ -96,19 +97,19 @@ export function receiptNotice(receipt: SyncReceipt): string {
           skipped > 0 && `${plural(skipped)} left out: excluded, or with nothing to sync.`,
           tooLarge > 0 && `${plural(tooLarge)} left out: too much data.`,
           interrupted > 0 &&
-            `${plural(interrupted)} not confirmed: the sync stopped early. Sync again to send the rest.`,
+            `Not confirmed: ${plural(interrupted)}. The list shows what arrived. Sync now sends the rest again.`,
           unopened > 0 &&
             `${plural(unopened)} not replaced: what Tank has does not open with your sync key.`,
           // Only in a receipt of an earlier version, which did not keep the reasons apart.
           failed > 0 && `${plural(failed)} not sent.`,
           conflicts > 0 &&
-            `${plural(conflicts)} not replaced: another browser synced meanwhile. Sync again to send yours.`,
+            `Changed meanwhile: ${plural(conflicts)}. Another browser synced, and nothing of it was replaced. Sync now sends yours.`,
           overLimit > 0 && `${plural(overLimit)} left out: Tank is full.`,
         ]
       : [
           `Brought ${plural(origins)} back into Chrome.`,
           partial > 0 &&
-            `${plural(partial)} only in part. Open tabs and database names can't be put back; anything else may work on another try.`,
+            `In part: ${plural(partial)}. Open tabs and database names can't be put back. For anything else, press Bring back in the list.`,
           deferred > 0 && `${plural(deferred)} must be open in a tab first.`,
           failed > 0 && `${plural(failed)} could not be restored.`,
           interrupted > 0 && `${plural(interrupted)} not reached: it stopped early.`,
@@ -127,15 +128,12 @@ const hasProblem = (receipt: SyncReceipt): boolean =>
     receipt.overLimit,
   ].some((count = 0) => count > 0);
 
-const lostCookieAccess = (exit: Exit.Exit<unknown, unknown>): boolean => {
+const codeOf = (exit: Exit.Exit<unknown, unknown>): unknown => {
   const error = errorOf(exit);
-  return (
-    error !== null &&
-    typeof error === "object" &&
-    "code" in error &&
-    error.code === "no_cookie_access"
-  );
+  return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 };
+
+const unread = ({ text }: { readonly text: string }) => `The list could not be read again: ${text}`;
 
 function Chip({
   pressed,
@@ -356,12 +354,51 @@ function WorkspacePicker({
 function SyncedRow({
   site,
   disabled,
+  asking,
+  onAsk,
+  onBringBack,
   onRemove,
 }: {
   readonly site: SyncedSite;
   readonly disabled: boolean;
+  /** Whether the question of "Bring back" is open. */
+  readonly asking: boolean;
+  /** Opens or closes that question. Without it this copy can't be brought back here. */
+  readonly onAsk: ((open: boolean) => void) | undefined;
+  readonly onBringBack: () => void;
   readonly onRemove: () => void;
 }) {
+  if (asking && onAsk) {
+    return (
+      <li>
+        <div
+          role="group"
+          aria-label={`Bring back ${site.host}`}
+          className="my-2 flex flex-col gap-2 rounded-md border border-border bg-muted p-2.5"
+        >
+          <p className="text-xs">
+            Bring back <span className="font-medium">{site.host}</span>, sent by{" "}
+            {site.from ?? "another browser"} {when(site.updatedAt)}? It replaces what this browser
+            has for the site now.
+          </p>
+          <div className="flex gap-2">
+            <Button type="button" size="xs" disabled={disabled} onClick={onBringBack}>
+              Bring back
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={disabled}
+              onClick={() => onAsk(false)}
+            >
+              Cancel
+            </Button>
+          </div>
+        </div>
+      </li>
+    );
+  }
   return (
     <li className="flex items-center justify-between gap-2 py-2">
       <div className="min-w-0">
@@ -372,30 +409,47 @@ function SyncedRow({
           {!site.ownKey && <span className="text-warning"> · Another sync key</span>}
         </p>
       </div>
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        aria-label={`Remove ${site.host} from Tank`}
-        disabled={disabled}
-        // After the first click another copy or another site may be here, so a double click is one press.
-        onClick={(event) => {
-          if (event.detail <= 1) onRemove();
-        }}
-      >
-        Remove
-      </Button>
+      <div className="flex shrink-0">
+        {onAsk && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            aria-label={`Bring back ${site.host}…`}
+            disabled={disabled}
+            onClick={() => onAsk(true)}
+          >
+            Bring back
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          aria-label={`Remove ${site.host} from Tank`}
+          disabled={disabled}
+          // After the first click another copy or another site may be here, so a double click is one press.
+          onClick={(event) => {
+            if (event.detail <= 1) onRemove();
+          }}
+        >
+          Remove
+        </Button>
+      </div>
     </li>
   );
 }
 
-type Operation = "review" | "push" | "apply" | "key" | "list" | "remove" | "clear";
+type Operation = "review" | "push" | "apply" | "back" | "key" | "list" | "remove" | "clear";
 interface Notice {
   readonly text: string;
   readonly bad: boolean;
   /** What went wrong after what `text` says was done. */
   readonly problem?: string | undefined;
 }
+
+/** One copy of a site. A newer one of the same site is another copy. */
+const copyOf = ({ id, version }: SyncedSite): string => JSON.stringify([id, version]);
 
 /** What an answer or a notice speaks about. Under another workspace, server or sign-in it is not shown. */
 const scopeOf = ({ executorUrl, credentialGeneration, workspaceId }: SyncBinding): string =>
@@ -405,14 +459,14 @@ export function SessionSyncCard({
   atoms,
   settings,
   receipts,
-  chosen = [],
+  choice,
   activeUrl,
 }: {
   readonly atoms: ExtensionAtoms;
   readonly settings: RedactedSettings;
   readonly receipts: SyncReceipts | null | undefined;
   /** The sites sent before in this workspace. "Sync now" sends them again. */
-  readonly chosen?: readonly string[] | undefined;
+  readonly choice?: SyncChoice | undefined;
   readonly activeUrl?: string | undefined;
 }) {
   const policy = settings.sessionSync;
@@ -425,6 +479,7 @@ export function SessionSyncCard({
   const setSyncKey = useAtomSet(atoms.setSyncKeyAtom, { mode: "promiseExit" });
 
   const listSynced = useAtomSet(atoms.listSyncedAtom, { mode: "promiseExit" });
+  const bringBack = useAtomSet(atoms.bringBackAtom, { mode: "promiseExit" });
   const removeSynced = useAtomSet(atoms.removeSyncedAtom, { mode: "promiseExit" });
   const clearSynced = useAtomSet(atoms.clearSyncedAtom, { mode: "promiseExit" });
 
@@ -433,7 +488,12 @@ export function SessionSyncCard({
   const [listed, setListed] = useState<SyncedSites | null>(null);
   /** The workspace that the question of "Clear" was asked in. It is shown only there. */
   const [confirmClear, setConfirmClear] = useState<string | null>(null);
+  /** The copy that "Bring back" asks about. Once another copy of the site is listed, it asks no more. */
+  const [asking, setAsking] = useState<string | null>(null);
+  const [listOpen, setListOpen] = useState(false);
   const [sites, setSites] = useState<readonly SyncSite[] | null>(null);
+  /** The choice that the review began with. */
+  const [reviewedChoice, setReviewedChoice] = useState("");
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   /** Its scope is null when it is about none of what is shown, so that a switch can't hide it. */
   const [notice, setNotice] = useState<(Notice & { readonly scope: string | null }) | null>(null);
@@ -542,7 +602,7 @@ export function SessionSyncCard({
 
   /** The background may find the access to cookies gone after Chrome had just confirmed it. */
   const syncFailure = (exit: Exit.Exit<unknown, unknown>): Notice => {
-    if (lostCookieAccess(exit)) closeDrawer();
+    if (codeOf(exit) === "no_cookie_access") closeDrawer();
     return { text: failureText(exit), bad: true };
   };
 
@@ -561,7 +621,8 @@ export function SessionSyncCard({
         };
       }
       setSites(exit.value.sites);
-      const before = new Set(chosen);
+      setReviewedChoice(exit.value.choiceId);
+      const before = new Set(choice?.origins);
       setSelected(
         new Set(exit.value.sites.flatMap(({ origin }) => (before.has(origin) ? [origin] : []))),
       );
@@ -586,15 +647,24 @@ export function SessionSyncCard({
   };
 
   /**
+   * After an answer that leaves open what is in Tank: the list says it, so it is read again and
+   * shown. What is chosen may have changed too.
+   */
+  const showWhatIsThere = async (): Promise<Pick<Notice, "problem">> => {
+    const [answer] = await Promise.all([readSynced(), statusRead()]);
+    if (answer && "text" in answer) return { problem: unread(answer) };
+    setListOpen(true);
+    return {};
+  };
+
+  /**
    * After a confirmed removal: the rows go at once, and what is chosen and what is in Tank is read
    * again. Until then the operation goes on, so "Sync now" can't send what was just taken out.
    */
   const readAfterRemoval = async (gone: (site: SyncedSite) => boolean) => {
     setListed((list) => list && { ...list, sites: list.sites.filter((site) => !gone(site)) });
     const [answer] = await Promise.all([readSynced(), statusRead()]);
-    return answer && "text" in answer
-      ? { problem: `The list could not be read again: ${answer.text}` }
-      : { sites: answer?.sites };
+    return answer && "text" in answer ? { problem: unread(answer) } : { sites: answer?.sites };
   };
 
   const handleList = () =>
@@ -634,9 +704,12 @@ export function SessionSyncCard({
     run("remove", async () => {
       const { id, version, origin } = site;
       const exit = await removeSynced({ ...binding, id, version, origin });
-      if (Exit.isFailure(exit)) return { text: failureText(exit), bad: true };
+      // What was picked before the site was taken out must not go back with one more press.
+      closeDrawer();
+      if (Exit.isFailure(exit)) {
+        return { text: failureText(exit), bad: true, ...(await showWhatIsThere()) };
+      }
       const replaced = exit.value === "replaced";
-      if (!replaced) setSelected((picked) => new Set([...picked].filter((one) => one !== origin)));
       const now = await readAfterRemoval((other) => !replaced && other.origin === origin);
       if (replaced) {
         // Another browser may have taken that one out too, while the list was read.
@@ -653,17 +726,23 @@ export function SessionSyncCard({
       return { text, bad: false, problem: now.problem };
     });
 
-  const handlePush = (origins: readonly string[]) =>
+  const handlePush = (sending: SyncChoice) =>
     run("push", async () => {
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
-      const exit = await push({ ...binding, origins });
-      if (Exit.isFailure(exit)) return syncFailure(exit);
+      const exit = await push({ ...binding, ...sending });
+      if (Exit.isFailure(exit)) {
+        const failure = syncFailure(exit);
+        // A review of an old choice can only be refused again.
+        if (codeOf(exit) === "choice_changed") closeDrawer();
+        return { ...failure, ...(await showWhatIsThere()) };
+      }
       closeDrawer();
+      const text = receiptNotice(exit.value);
+      if (hasProblem(exit.value)) return { text, bad: true, ...(await showWhatIsThere()) };
       // A list that is open would otherwise show how things were, and "Sync now" send the old choice.
       await Promise.all([synced && readSynced(), statusRead()]);
-      const text = receiptNotice(exit.value);
-      return text ? { text, bad: hasProblem(exit.value) } : null;
+      return text ? { text, bad: false } : null;
     });
 
   const handleApply = () =>
@@ -671,9 +750,34 @@ export function SessionSyncCard({
       const refusal = await cookieRefusal();
       if (refusal) return refusal;
       const exit = await apply(binding);
-      return Exit.isFailure(exit)
-        ? syncFailure(exit)
-        : { text: receiptNotice(exit.value), bad: hasProblem(exit.value) };
+      if (Exit.isSuccess(exit)) {
+        return { text: receiptNotice(exit.value), bad: hasProblem(exit.value) };
+      }
+      const failure = syncFailure(exit);
+      // The words send the user to the list.
+      return codeOf(exit) === "history_lost"
+        ? { ...failure, ...(await showWhatIsThere()) }
+        : failure;
+    });
+
+  const handleBringBack = (site: SyncedSite) =>
+    run("back", async () => {
+      const refusal = await cookieRefusal();
+      if (refusal) return refusal;
+      const { id, version, origin } = site;
+      const exit = await bringBack({ ...binding, id, version, origin });
+      setAsking(null);
+      if (Exit.isFailure(exit)) {
+        const failure = syncFailure(exit);
+        return codeOf(exit) === "conflict" ? { ...failure, ...(await showWhatIsThere()) } : failure;
+      }
+      const { partial } = exit.value;
+      return partial > 0
+        ? {
+            text: `In part: ${site.host}. Open tabs and database names can't be put back.`,
+            bad: hasProblem(exit.value),
+          }
+        : { text: `Brought ${site.host} back into Chrome.`, bad: false };
     });
 
   const handleCopyKey = () =>
@@ -720,7 +824,7 @@ export function SessionSyncCard({
   // An exclusion of the whole parent domain also protects its other sites, so it is not undone here.
   const wider = activeExclusions.find((domain) => domain !== activeHost);
   const ready = policy.enabled && policy.sharedAccessConfirmed;
-  const again = chosen.filter((origin) => policyAllows(origin, policy));
+  const again = (choice?.origins ?? []).filter((origin) => policyAllows(origin, policy));
 
   const dataLabels =
     WHAT.filter(([key]) => policy.what[key])
@@ -803,13 +907,13 @@ export function SessionSyncCard({
 
       {ready && sites === null && (
         <div className="flex flex-col gap-2">
-          {again.length > 0 && (
+          {choice && again.length > 0 && (
             <Button
               type="button"
               disabled={blocked}
               loading={operation === "push"}
               title={again.map((origin) => new URL(origin).host).join(", ")}
-              onClick={() => void handlePush(again)}
+              onClick={() => void handlePush({ origins: again, choiceId: choice.choiceId })}
             >
               Sync now
             </Button>
@@ -915,7 +1019,7 @@ export function SessionSyncCard({
               className="flex-1"
               disabled={blocked || selected.size === 0}
               loading={operation === "push"}
-              onClick={() => void handlePush([...selected])}
+              onClick={() => void handlePush({ origins: [...selected], choiceId: reviewedChoice })}
             >
               Sync {plural(selected.size)}
             </Button>
@@ -978,7 +1082,9 @@ export function SessionSyncCard({
       {!policy.problem && (
         <details
           className="group border-t border-border pt-2.5"
+          open={listOpen}
           onToggle={(event) => {
+            setListOpen(event.currentTarget.open);
             if (event.currentTarget.open && !synced) void handleList();
           }}
         >
@@ -1017,6 +1123,13 @@ export function SessionSyncCard({
                     key={site.id}
                     site={site}
                     disabled={blocked}
+                    asking={asking === copyOf(site)}
+                    onAsk={
+                      ready && site.ownKey
+                        ? (open) => setAsking(open ? copyOf(site) : null)
+                        : undefined
+                    }
+                    onBringBack={() => void handleBringBack(site)}
                     onRemove={() => void handleRemove(site)}
                   />
                 ))}

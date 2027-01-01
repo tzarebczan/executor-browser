@@ -19,6 +19,7 @@ import {
 import {
   SessionSyncPatch,
   SyncBinding,
+  SyncChoice,
   SyncReceipts,
   SyncedSite,
   type RemovalOutcome,
@@ -53,7 +54,7 @@ export const ExtensionStatus = Schema.Struct({
   activity: Schema.Array(ActivityEntry),
   receiptsByWorkspace: Schema.optionalKey(SyncReceipts),
   /** What "Sync now" would send again in the workspace in use. */
-  chosenSites: Schema.optionalKey(Schema.Array(Schema.String)),
+  chosenSites: Schema.optionalKey(SyncChoice),
   manifestVersion: Schema.String,
   /** Why the last change of the pause does not hold as it should. */
   pauseProblem: Schema.optionalKey(Schema.String),
@@ -72,6 +73,10 @@ const SettingsPatchSchema = Schema.Struct({
   sessionMinutes: Schema.optionalKey(Schema.Number),
   allowSensitiveScreenshots: Schema.optionalKey(Schema.Boolean),
 });
+
+/** The copy that a button in the list is about. */
+const { id, version, origin } = SyncedSite.fields;
+const COPY_FIELDS = { id, version, origin };
 
 export const RuntimeRequest = Schema.Union([
   Schema.Struct({ _tag: Schema.Literal("GetStatus") }),
@@ -127,17 +132,12 @@ export const RuntimeRequest = Schema.Union([
   Schema.Struct({
     _tag: Schema.Literal("PushSessions"),
     ...SyncBinding.fields,
-    origins: Schema.Array(Schema.String),
+    ...SyncChoice.fields,
   }),
   Schema.Struct({ _tag: Schema.Literal("ApplySessions"), ...SyncBinding.fields }),
   Schema.Struct({ _tag: Schema.Literal("ListSynced"), ...SyncBinding.fields }),
-  Schema.Struct({
-    _tag: Schema.Literal("RemoveSynced"),
-    ...SyncBinding.fields,
-    version: SyncedSite.fields.version,
-    id: Schema.String,
-    origin: Schema.String,
-  }),
+  Schema.Struct({ _tag: Schema.Literal("RemoveSynced"), ...SyncBinding.fields, ...COPY_FIELDS }),
+  Schema.Struct({ _tag: Schema.Literal("BringBack"), ...SyncBinding.fields, ...COPY_FIELDS }),
   Schema.Struct({ _tag: Schema.Literal("ClearSynced"), ...SyncBinding.fields }),
   Schema.Struct({
     _tag: Schema.Literal("SetAgentsPaused"),
@@ -181,6 +181,7 @@ export interface RuntimeResponses {
   readonly PatchSessionSync: OrRefused<{ readonly warning?: string }>;
   readonly PushSessions: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ApplySessions: OrRefused<{ readonly receipt: SyncReceipt }>;
+  readonly BringBack: OrRefused<{ readonly receipt: SyncReceipt }>;
   readonly ListSynced: OrRefused<SyncedSites>;
   readonly RemoveSynced: OrRefused<{ readonly outcome: RemovalOutcome }>;
   readonly ClearSynced: OrRefused<{ readonly count: number }>;
